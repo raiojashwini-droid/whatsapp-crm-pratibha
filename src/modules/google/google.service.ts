@@ -1,3 +1,4 @@
+import { applyNewLeadSettings } from '../leads/leadAutomation';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../../common/errors/AppError';
@@ -1161,6 +1162,7 @@ export class GoogleService {
           },
           strategy
         );
+        if (result.leadCreated) await applyNewLeadSettings(prisma, result.lead, { source: 'Google Places' });
 
         if (result.action === 'created') {
           imported += 1;

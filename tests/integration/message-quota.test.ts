@@ -89,7 +89,7 @@ function createDb(quota = 5) {
         const k = where.customerId_channel_externalContactId;
         let c = conversations.find((x) => x.customerId === k.customerId && x.externalContactId === k.externalContactId);
         if (!c) {
-          c = { id: uid(), optedOut: false, channel: 'WhatsApp', aiPaused: false, ...create };
+          c = { id: uid(), optedOut: false, channel: 'WhatsApp', aiPaused: false, lastInboundAt: new Date(), ...create };
           conversations.push(c);
         }
         return c;
@@ -400,7 +400,7 @@ describe('Inbox queueing', () => {
     seq = 0;
     db = createDb(2);
     db.conversations.push(
-      { id: 'c0000000-0000-4000-8000-000000000001', customerId: CUST, channel: 'WhatsApp', externalContactId: '+15550100001', optedOut: false },
+      { id: 'c0000000-0000-4000-8000-000000000001', customerId: CUST, channel: 'WhatsApp', externalContactId: '+15550100001', optedOut: false, lastInboundAt: new Date() },
       { id: 'c0000000-0000-4000-8000-000000000002', customerId: CUST, channel: 'Telegram', externalContactId: 'tg1', optedOut: false }
     );
     conversations = new ConversationsService(() => prismaOf(db), testEnv, undefined, new QuotaService(() => prismaOf(db)));

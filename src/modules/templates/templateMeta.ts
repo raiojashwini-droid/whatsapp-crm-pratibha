@@ -31,16 +31,17 @@ export interface TemplateContent {
 interface NormalizedHeader {
   format: string;
   text: string;
+  handle?: string;
 }
 
 function normalizeHeader(header: unknown): NormalizedHeader | null {
   if (!header || typeof header !== 'object') return null;
   // The UI stores { type: 'TEXT' }, Meta sync stores { format: 'TEXT' }
-  const raw = header as { type?: unknown; format?: unknown; text?: unknown };
+  const raw = header as { type?: unknown; format?: unknown; text?: unknown; handle?: unknown };
   const format = String(raw.format ?? raw.type ?? 'TEXT').toUpperCase();
   const text = typeof raw.text === 'string' ? raw.text.trim() : '';
   if (format === 'TEXT' && !text) return null;
-  return { format, text };
+  return { format, text, ...(typeof raw.handle === 'string' && raw.handle ? { handle: raw.handle } : {}) };
 }
 
 function normalizeButtons(buttons: unknown): Array<Record<string, unknown>> {
@@ -69,18 +70,42 @@ function countPlaceholders(text: string, label: string): number {
   return keys.length;
 }
 
+const MEDIA_HEADER_FORMATS = ['IMAGE', 'VIDEO', 'DOCUMENT'];
+
+/**
+ * Meta writes the text of authentication (OTP) templates itself; only the security line, the expiry
+ * and the copy-code button label are ours to choose.
+ */
+function buildAuthenticationComponents(tpl: TemplateContent): unknown[] {
+  const minutes = Number(/(\d+)\s*minute/i.exec(tpl.footer ?? '')?.[1]);
+  if (minutes && minutes > 90) throw new BadRequestError('Code expiry can be at most 90 minutes');
+  const label = normalizeButtons(tpl.buttons)[0]?.text;
+  return [
+    { type: 'BODY', add_security_recommendation: /do not share/i.test(tpl.body) },
+    ...(minutes ? [{ type: 'FOOTER', code_expiration_minutes: minutes }] : []),
+    {
+      type: 'BUTTONS',
+      buttons: [{ type: 'OTP', otp_type: 'COPY_CODE', ...(typeof label === 'string' ? { text: label } : {}) }],
+    },
+  ];
+}
+
 export function buildMetaTemplateComponents(tpl: TemplateContent): unknown[] {
+  if (tpl.category === 'Authentication') return buildAuthenticationComponents(tpl);
   const samples = sampleValues(tpl.variables);
   const sampleAt = (idx: number) => samples[idx]?.trim() || `Sample ${idx + 1}`;
   const components: unknown[] = [];
 
   const header = normalizeHeader(tpl.header);
-  if (header) {
-    if (header.format !== 'TEXT') {
-      throw new BadRequestError(
-        'Templates with an image, video, document or location header can only be changed in WhatsApp Manager'
-      );
+  if (header && header.format !== 'TEXT') {
+    if (!MEDIA_HEADER_FORMATS.includes(header.format)) {
+      throw new BadRequestError('This header type can only be changed in WhatsApp Manager');
     }
+    if (!header.handle) {
+      throw new BadRequestError(`Choose a sample ${header.format.toLowerCase()} file for the header`);
+    }
+    components.push({ type: 'HEADER', format: header.format, example: { header_handle: [header.handle] } });
+  } else if (header) {
     const headerVars = countPlaceholders(header.text, 'Header');
     if (headerVars > 1) {
       throw new BadRequestError('Template header can contain only one variable');
@@ -141,7 +166,11 @@ const EDITABLE_COMPONENTS = ['HEADER', 'BODY', 'FOOTER', 'BUTTONS'];
  * Meta replaces all components on edit, so anything this CRM does not store would be lost.
  * Refuse those templates instead of silently stripping them.
  */
-export function assertRemoteTemplateEditable(remote: MetaTemplateSummary, nextCategory: string): void {
+export function assertRemoteTemplateEditable(
+  remote: MetaTemplateSummary,
+  nextCategory: string,
+  nextHeader?: unknown
+): void {
   const status = (remote.status || '').toUpperCase();
   if (!EDITABLE_STATUSES.includes(status)) {
     throw new BadRequestError(
@@ -156,7 +185,9 @@ export function assertRemoteTemplateEditable(remote: MetaTemplateSummary, nextCa
   const unsupported = (remote.components ?? []).some((c) => {
     const type = c.type?.toUpperCase();
     if (!EDITABLE_COMPONENTS.includes(type)) return true;
-    return type === 'HEADER' && (c.format ?? 'TEXT').toUpperCase() !== 'TEXT';
+    // a media header survives an edit only if the new content carries the same kind of header
+    const format = (c.format ?? 'TEXT').toUpperCase();
+    return type === 'HEADER' && format !== 'TEXT' && normalizeHeader(nextHeader)?.format !== format;
   });
   if (unsupported || remote.category?.toUpperCase() === 'AUTHENTICATION') {
     throw new BadRequestError(

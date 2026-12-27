@@ -30,6 +30,7 @@ export function createTemplatesRouter(options: CreateTemplatesRouterOptions = {}
   router.get('/', asyncHandler(controller.list));
   router.post('/', asyncHandler(controller.create));
   router.post('/sync', asyncHandler(controller.syncFromMeta));
+  router.post('/media-sample', asyncHandler(controller.uploadHeaderSample));
   router.patch('/:id', asyncHandler(controller.update));
   router.post('/:id/submit', asyncHandler(controller.submit));
   router.delete('/:id', asyncHandler(controller.remove));

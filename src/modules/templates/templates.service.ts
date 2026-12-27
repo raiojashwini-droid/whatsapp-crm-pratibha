@@ -329,7 +329,7 @@ export class TemplatesService {
         templateId: metaTemplateId,
         accessToken,
       });
-      assertRemoteTemplateEditable(remote, content.category);
+      assertRemoteTemplateEditable(remote, content.category, content.header);
 
       const category = content.category.toUpperCase() as MetaCategory;
       await this.metaClient.editWhatsAppTemplate({
@@ -409,11 +409,6 @@ export class TemplatesService {
   }
 
   private async createOnMeta(tpl: WhatsAppTemplate) {
-    if (tpl.category === 'Authentication') {
-      throw new BadRequestError(
-        'Meta uses fixed text for authentication (OTP) templates. Create them in WhatsApp Manager, then sync.'
-      );
-    }
     const components = buildMetaTemplateComponents(tpl);
     const creds = await this.requireMetaCredentials(tpl.customerId);
     const language = normalizeTemplateLanguage(tpl.language);
@@ -440,6 +435,30 @@ export class TemplatesService {
         rejectionReason: null,
       },
     });
+  }
+
+  /** Uploads a media header sample to Meta; the handle is saved in the template header. */
+  async uploadHeaderSample(
+    dto: { customerId?: string; fileName: string; mimeType: string; dataBase64: string },
+    actor: TemplateActorContext
+  ) {
+    const customerId = this.resolveCustomerId(dto.customerId, actor);
+    const data = Buffer.from(dto.dataBase64, 'base64');
+    if (!data.length || data.length > 16 * 1024 * 1024) {
+      throw new BadRequestError('Sample file must be between 1 byte and 16 MB');
+    }
+    const { accessToken } = await this.requireMetaCredentials(customerId);
+    try {
+      const handle = await this.metaClient.uploadTemplateSample({
+        accessToken,
+        fileName: dto.fileName,
+        mimeType: dto.mimeType,
+        data,
+      });
+      return { handle };
+    } catch (err) {
+      throw toMetaBadRequest(err);
+    }
   }
 
   async syncFromMeta(actor: TemplateActorContext, requestedCustomerId?: string) {

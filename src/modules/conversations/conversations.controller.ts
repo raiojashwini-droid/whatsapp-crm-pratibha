@@ -1,3 +1,5 @@
+import { z } from 'zod';
+import { sendTemplateDtoSchema } from './conversations.dto';
 import type { Request, Response } from 'express';
 import { UnauthorizedError } from '../../common/errors/AppError';
 import { sendSuccess } from '../../common/responses/apiResponse';
@@ -63,9 +65,18 @@ export class ConversationsController {
   listMessages = async (req: Request, res: Response): Promise<void> => {
     const actor = getConversationActor(req);
     const { id } = conversationIdParamsSchema.parse(req.params);
-    const query = paginationQuerySchema.parse(req.query);
+    const query = paginationQuerySchema
+      .extend({ order: z.enum(['asc', 'desc']).default('asc') })
+      .parse(req.query);
     const result = await this.conversationsService.listMessages(id, query, actor);
     sendSuccess(res, result.items, 200, result.meta);
+  };
+
+  sendTemplate = async (req: Request, res: Response): Promise<void> => {
+    const actor = getConversationActor(req);
+    const { id } = conversationIdParamsSchema.parse(req.params);
+    const dto = sendTemplateDtoSchema.parse(req.body);
+    sendSuccess(res, await this.conversationsService.sendTemplate(id, dto, actor), 201);
   };
 
   sendMessage = async (req: Request, res: Response): Promise<void> => {

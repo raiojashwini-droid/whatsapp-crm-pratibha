@@ -1,3 +1,4 @@
+import { applyNewLeadSettings, isLeadAutomationEnabled } from '../leads/leadAutomation';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { DASHBOARD_TIERS, type ActiveRole, type DashboardTier } from '../../common/constants/roles';
 import {
@@ -53,6 +54,35 @@ export class LeadsService {
       conditions.push({ assignedTo: null, customerId: actor.tenantCustomerId });
     }
     return conditions;
+  }
+
+  /** LD-4 workspace setting (default OFF). */
+  async getAutomationSettings(customerId: string | undefined, actor: LeadActorContext) {
+    const id = this.resolveScopedCustomerId(customerId, actor);
+    if (!id) throw new BadRequestError('Select a workspace first');
+    return { enabled: await isLeadAutomationEnabled(this.getPrisma(), id) };
+  }
+
+  async updateAutomationSettings(
+    customerId: string | undefined,
+    enabled: boolean,
+    actor: LeadActorContext
+  ) {
+    const id = this.resolveScopedCustomerId(customerId, actor);
+    if (!id) throw new BadRequestError('Select a workspace first');
+    const prisma = this.getPrisma();
+    const customer = await prisma.customer.findFirst({
+      where: { id, deletedAt: null },
+      select: { brandingConfig: true },
+    });
+    if (!customer) throw new NotFoundError('Workspace not found');
+    const config = (customer.brandingConfig ?? {}) as Record<string, unknown>;
+    await prisma.customer.update({
+      where: { id },
+      // merged: other workspace settings live in the same column
+      data: { brandingConfig: { ...config, leadAutomation: enabled } as Prisma.InputJsonValue },
+    });
+    return { enabled };
   }
 
   private resolveScopedCustomerId(
@@ -173,6 +203,8 @@ export class LeadsService {
     );
 
     if (result.leadCreated) {
+      // the follow-up is fired just below
+      await applyNewLeadSettings(prisma, result.lead, { followUp: false });
       if (result.lead.customerId) {
         realtimeEmitter.emitToTenant(result.lead.customerId, 'lead:created', result.lead);
         if (this.automationsService) {
@@ -240,6 +272,10 @@ export class LeadsService {
         },
         strategy
       );
+
+      if (res.leadCreated) {
+        await applyNewLeadSettings(prisma, res.lead, { automations: this.automationsService });
+      }
 
       if (res.action === 'created') imported += 1;
       else if (res.action === 'updated') {

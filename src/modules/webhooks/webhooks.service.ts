@@ -1,3 +1,4 @@
+import { applyNewLeadSettings, type NewLead } from '../leads/leadAutomation';
 import {
   parseTelegramLinkToken,
   verifyTelegramLinkToken,
@@ -1329,6 +1330,8 @@ export class WebhooksService {
               }
             }
 
+            // LD-4: handled after the reply hook below, so this message does not cancel it
+            let newAdLead: NewLead | null = null;
             if (fromPhone && msg.referral && (msg.referral.ctwa_clid || msg.referral.source_id || msg.referral.source_url)) {
               const digits = fromPhone.replace(/\D/g, '');
               const normalizedPhone = digits ? `+${digits}` : fromPhone;
@@ -1360,6 +1363,7 @@ export class WebhooksService {
                   },
                   'merge_preserve'
                 ).catch(() => null);
+                if (upsertedLead?.leadCreated) newAdLead = upsertedLead.lead;
 
                 if (
                   upsertedLead?.lead?.id &&
@@ -1430,6 +1434,9 @@ export class WebhooksService {
                 customerId: channelAccount.customerId,
                 phone: fromPhone,
               }).catch(() => {});
+            }
+            if (newAdLead) {
+              await applyNewLeadSettings(prisma, newAdLead, { source: 'Click-to-WhatsApp' });
             }
 
             if (

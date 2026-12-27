@@ -1,3 +1,4 @@
+import { headerSampleDtoSchema } from './templates.dto';
 import type { Request, Response } from 'express';
 import { UnauthorizedError } from '../../common/errors/AppError';
 import { sendSuccess } from '../../common/responses/apiResponse';
@@ -51,6 +52,12 @@ export class TemplatesController {
     const { id } = templateIdParamsSchema.parse(req.params);
     const submitted = await this.templatesService.submit(id, actor);
     sendSuccess(res, submitted);
+  };
+
+  uploadHeaderSample = async (req: Request, res: Response): Promise<void> => {
+    const actor = getTemplateActor(req);
+    const dto = headerSampleDtoSchema.parse(req.body);
+    sendSuccess(res, await this.templatesService.uploadHeaderSample(dto, actor), 201);
   };
 
   syncFromMeta = async (req: Request, res: Response): Promise<void> => {

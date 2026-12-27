@@ -51,6 +51,14 @@ export const uploadMediaDtoSchema = z
   })
   .strict();
 
+export const sendTemplateDtoSchema = z
+  .object({
+    templateId: z.string().uuid(),
+    /** Keys: body placeholder numbers ("1"), header_text, header_media, button_<index>. */
+    values: z.record(z.string(), z.string().trim().max(2000)).default({}),
+  })
+  .strict();
+
 export const sendMessageDtoSchema = z
   .object({
     messageType: messageTypeEnum.default('text'),

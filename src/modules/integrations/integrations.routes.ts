@@ -285,6 +285,17 @@ export function createExternalIntegrationsRouter(
     const result = await service.listExternalMemberships(query, getActor(req));
     sendSuccess(res, result.items, 200, result.meta);
   }));
+  router.get('/failed-events', asyncHandler(async (req, res) => {
+    const actor = getActor(req);
+    if (!actor.tenantCustomerId) throw new UnauthorizedError('Workspace context required');
+    sendSuccess(res, await ingestService.listFailedEvents(actor.tenantCustomerId));
+  }));
+  router.post('/failed-events/:id/replay', asyncHandler(async (req, res) => {
+    const actor = getActor(req);
+    if (!actor.tenantCustomerId) throw new UnauthorizedError('Workspace context required');
+    const { id } = uuidParamsSchema.parse(req.params);
+    sendSuccess(res, await ingestService.replayFailedEvent(actor.tenantCustomerId, id));
+  }));
   router.get('/api-keys', asyncHandler(async (req, res) => {
     const actor = getActor(req);
     if (!actor.tenantCustomerId) throw new UnauthorizedError('Workspace context required');

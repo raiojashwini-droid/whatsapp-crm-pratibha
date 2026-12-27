@@ -183,6 +183,39 @@ export class MetaGraphClient {
     this.apiVersion = env.META_GRAPH_API_VERSION || DEFAULT_META_GRAPH_API_VERSION;
   }
 
+  /** Resumable upload of a template header sample; returns the `header_handle` Meta expects. */
+  async uploadTemplateSample(params: {
+    accessToken: string;
+    fileName: string;
+    mimeType: string;
+    data: Buffer;
+  }): Promise<string> {
+    const appId = this.env.META_APP_ID;
+    if (!appId) throw new MetaGraphError('META_APP_ID is not configured', 400);
+    const query = new URLSearchParams({
+      file_name: params.fileName,
+      file_length: String(params.data.length),
+      file_type: params.mimeType,
+    });
+    const session = await this.requestJson<{ id?: string }>(
+      this.buildUrl(`/${appId}/uploads?${query.toString()}`),
+      params.accessToken,
+      { method: 'POST' }
+    );
+    if (!session.id) throw new MetaGraphError('Meta did not open an upload session', 502);
+    const res = await this.fetchImpl(this.buildUrl(`/${session.id}`), {
+      method: 'POST',
+      signal: AbortSignal.timeout(60_000),
+      headers: { Authorization: `OAuth ${params.accessToken}`, file_offset: '0' },
+      body: new Uint8Array(params.data),
+    });
+    const json = (await res.json().catch(() => ({}))) as { h?: string; error?: { message?: string } };
+    if (!res.ok || !json.h) {
+      throw new MetaGraphError(json.error?.message || 'Sample file upload failed', res.status);
+    }
+    return json.h;
+  }
+
   private buildUrl(path: string): string {
     const cleanPath = path.startsWith('/') ? path : `/${path}`;
     return `https://graph.facebook.com/${this.apiVersion}${cleanPath}`;

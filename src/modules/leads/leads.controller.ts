@@ -1,4 +1,5 @@
 import type { Request, Response } from 'express';
+import { z } from 'zod';
 import { UnauthorizedError } from '../../common/errors/AppError';
 import { sendSuccess } from '../../common/responses/apiResponse';
 import {
@@ -12,6 +13,8 @@ import {
   updateLeadDtoSchema,
 } from './leads.dto';
 import type { LeadActorContext, LeadsService } from './leads.service';
+
+const automationSettingsQuerySchema = z.object({ customerId: z.string().uuid().optional() });
 
 function getLeadActor(req: Request): LeadActorContext {
   if (!req.user) {
@@ -29,6 +32,19 @@ function getLeadActor(req: Request): LeadActorContext {
 
 export class LeadsController {
   constructor(private readonly leadsService: LeadsService) {}
+
+  getAutomationSettings = async (req: Request, res: Response): Promise<void> => {
+    const actor = getLeadActor(req);
+    const { customerId } = automationSettingsQuerySchema.parse(req.query);
+    sendSuccess(res, await this.leadsService.getAutomationSettings(customerId, actor));
+  };
+
+  updateAutomationSettings = async (req: Request, res: Response): Promise<void> => {
+    const actor = getLeadActor(req);
+    const { customerId } = automationSettingsQuerySchema.parse(req.query);
+    const { enabled } = z.object({ enabled: z.boolean() }).strict().parse(req.body);
+    sendSuccess(res, await this.leadsService.updateAutomationSettings(customerId, enabled, actor));
+  };
 
   list = async (req: Request, res: Response): Promise<void> => {
     const actor = getLeadActor(req);

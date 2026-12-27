@@ -23,6 +23,8 @@ export interface AutomationRunJobData {
   scheduledJobId?: string;
   variables?: Record<string, string>;
   workflowResumeNodeId?: string;
+  /** When the workflow started; a later reply stops a lead follow-up. */
+  sequenceStartedAt?: string;
   replyText?: string;
   buttonPayload?: string;
   isTest?: boolean;

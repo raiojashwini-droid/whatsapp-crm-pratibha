@@ -1372,6 +1372,8 @@ model WorkspaceApiKey {
   signingSecretEncrypted String?  @db.Text
   /// INT-2: when true, unsigned requests for this key are rejected with 401.
   signatureRequired      Boolean  @default(false)
+  /// INT-2: allowed scopes (string array). Null = full access.
+  scopes                 Json?
 
   customer    Customer             @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
   integration ExternalIntegration? @relation(fields: [integrationId], references: [id], onDelete: SetNull, onUpdate: Cascade)

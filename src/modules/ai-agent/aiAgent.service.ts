@@ -3,6 +3,7 @@
 const pdfParse = require('pdf-parse/lib/pdf-parse') as (
   dataBuffer: Buffer
 ) => Promise<{ text?: string; numpages?: number }>;
+import { applyNewLeadSettings } from '../leads/leadAutomation';
 import crypto from 'node:crypto';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
@@ -1324,7 +1325,9 @@ export class AiAgentService {
           },
         },
         'merge_preserve'
-      ).catch(() => {});
+      )
+        .then((r) => (r.leadCreated ? applyNewLeadSettings(prisma, r.lead) : undefined))
+        .catch(() => {});
     }
 
     if (!this.whatsappDispatch) return;
@@ -1427,7 +1430,9 @@ export class AiAgentService {
           },
         },
         'merge_preserve'
-      ).catch(() => {});
+      )
+        .then((r) => (r.leadCreated ? applyNewLeadSettings(prisma, r.lead) : undefined))
+        .catch(() => {});
     }
 
     const account =

@@ -688,6 +688,7 @@ export class AutomationsService {
     replyText?: string;
     buttonPayload?: string;
     variables?: Record<string, string>;
+    sequenceStartedAt?: string;
     startNodeId?: string;
     isTest: boolean;
   }) {
@@ -768,6 +769,7 @@ export class AutomationsService {
               recipientPhone: normalizedPhone,
               recipientName: params.recipientName,
               workflowResumeNodeId: nextEdge.target,
+              sequenceStartedAt: params.sequenceStartedAt ?? new Date().toISOString(),
               replyText: params.replyText,
               buttonPayload: params.buttonPayload,
               variables: params.variables,
@@ -1634,6 +1636,19 @@ export class AutomationsService {
     };
   }
 
+  private async hasRepliedSince(customerId: string, phone: string, since: string): Promise<boolean> {
+    const digits = phone.replace(/\D/g, '');
+    const conversation = await this.getPrisma().conversation?.findFirst?.({
+      where: {
+        customerId,
+        externalContactId: { in: [digits, `+${digits}`] },
+        lastInboundAt: { gt: new Date(since) },
+      },
+      select: { id: true },
+    });
+    return Boolean(conversation);
+  }
+
   async cancelPendingFollowUpsForLead(params: {
     customerId: string;
     phone: string;
@@ -1947,7 +1962,17 @@ export class AutomationsService {
         const graph = workflowGraphSchema.parse(
           (automation.conditions as { workflowGraph: unknown }).workflowGraph
         );
+        // Only lead follow-ups stop on reply; reply-driven and appointment flows carry on.
+        const trigger = graph.nodes.find((n) => n.type === 'trigger');
+        if (
+          data.sequenceStartedAt &&
+          FOLLOW_UP_EVENT_TYPES.has(String(trigger?.config?.eventType ?? '')) &&
+          (await this.hasRepliedSince(data.customerId, data.recipientPhone, data.sequenceStartedAt))
+        ) {
+          return;
+        }
         await this.executeWorkflowGraph({
+          sequenceStartedAt: data.sequenceStartedAt,
           automation,
           graph,
           recipientName: data.recipientName,

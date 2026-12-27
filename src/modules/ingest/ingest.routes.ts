@@ -63,6 +63,7 @@ export function createIngestRouter(options: CreateIngestRouterOptions = {}): Rou
         getHeader: (name) => req.get(name),
         env,
       });
+      await service.assertKeyMayPushEvents(apiKey);
       const idempotencyHeader = req.get('x-idempotency-key')?.trim();
       const rawBody =
         req.body && typeof req.body === 'object' && !Array.isArray(req.body)

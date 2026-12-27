@@ -1,4 +1,6 @@
+import { applyNewLeadSettings } from '../leads/leadAutomation';
 import crypto from 'node:crypto';
+import { licenseBlockReason } from '../ingest/apiKeyAccess';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
@@ -339,7 +341,7 @@ export class IntegrationsService {
       ...license,
       assigned: true,
       isUsable:
-        license.status === 'Active' &&
+        !licenseBlockReason(license) &&
         license.customer?.status === 'Active',
     };
   }
@@ -2571,6 +2573,7 @@ export class IntegrationsService {
 
       if (upsertRes.leadCreated) {
         importedLeads += 1;
+        await applyNewLeadSettings(prisma, upsertRes.lead, { followUp: false });
         if (upsertRes.lead.customerId) {
           realtimeEmitter.emitToTenant(upsertRes.lead.customerId, 'lead:created', upsertRes.lead);
         } else {
