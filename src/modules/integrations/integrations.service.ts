@@ -193,6 +193,14 @@ export interface IntegrationActorContext {
   tenantCustomerId: string | null;
 }
 
+function readAdLocale(metadata: unknown): { currency: string | null; timeZone: string | null } {
+  const m = (metadata ?? {}) as Record<string, unknown>;
+  return {
+    currency: typeof m.currency === 'string' && m.currency ? m.currency : null,
+    timeZone: typeof m.timeZone === 'string' && m.timeZone ? m.timeZone : null,
+  };
+}
+
 export class IntegrationsService {
   private readonly metaClient: MetaGraphClient;
   private readonly googleAdsClient: GoogleAdsClient;
@@ -687,6 +695,7 @@ export class IntegrationsService {
         tokenExpiresAt: metaSource?.tokenExpiresAt ?? null,
         lastSyncAt: metaSource?.lastSyncAt ?? null,
         status: metaSource?.lastTestStatus ?? null,
+        ...readAdLocale(metaSource?.metadata),
       },
       google: {
         connected: Boolean(googleSource?.connected),
@@ -694,6 +703,7 @@ export class IntegrationsService {
         tokenExpiresAt: googleSource?.tokenExpiresAt ?? null,
         lastSyncAt: googleSource?.lastSyncAt ?? null,
         status: googleSource?.lastTestStatus ?? null,
+        ...readAdLocale(googleSource?.metadata),
       },
     };
 
@@ -801,6 +811,8 @@ export class IntegrationsService {
       adAccountId: selectedAccount.id,
       accountName: selectedAccount.name,
       currency: selectedAccount.currency,
+      timeZone: selectedAccount.timezone_name,
+      localeAccountId: selectedAccount.id,
       accountStatus: selectedAccount.account_status,
       ...(dto.pixelId ? { pixelId: dto.pixelId } : {}),
     };
@@ -1081,6 +1093,30 @@ export class IntegrationsService {
     return 'Sync Error';
   }
 
+  /** Stores the ad account's currency and time zone once per account. Never fails a sync. */
+  private async saveAdLocale(
+    customerId: string,
+    source: { sourceKey: string; metadata?: unknown },
+    accountId: string,
+    fetchLocale: () => Promise<{ currency?: string; timeZone?: string }>
+  ): Promise<void> {
+    const metadata = (source.metadata ?? {}) as Record<string, unknown>;
+    const known = readAdLocale(metadata);
+    if (known.currency && known.timeZone && metadata.localeAccountId === accountId) return;
+    try {
+      const { currency, timeZone } = await fetchLocale();
+      if (!currency && !timeZone) return;
+      await this.getPrisma().leadSource.update({
+        where: { customerId_sourceKey: { customerId, sourceKey: source.sourceKey } },
+        data: {
+          metadata: { ...metadata, currency, timeZone, localeAccountId: accountId } as Prisma.InputJsonValue,
+        },
+      });
+    } catch {
+      // the next sync tries again
+    }
+  }
+
   async syncAdsCampaigns(
     actor: IntegrationActorContext,
     options?: z.infer<typeof syncMetaAdsDtoSchema>
@@ -1166,6 +1202,13 @@ export class IntegrationsService {
             where: { customerId_sourceKey: { customerId, sourceKey: 'meta_ads' } },
             data: { lastSyncAt: new Date(), lastTestStatus: 'Synced' },
           });
+          await this.saveAdLocale(customerId, metaSource, metaAdAccountId, async () => {
+            const accounts = await this.metaClient.getAdAccounts({ accessToken: metaAccessToken });
+            const account = accounts.find(
+              (a) => a.id === metaAdAccountId || a.account_id === metaAdAccountId
+            );
+            return { currency: account?.currency, timeZone: account?.timezone_name };
+          });
         } catch (err) {
           const message = err instanceof Error ? err.message : 'Meta Ads sync failed';
           errors.push({ platform: 'meta', message });
@@ -1211,6 +1254,10 @@ export class IntegrationsService {
             where: { customerId_sourceKey: { customerId, sourceKey: 'google_ads' } },
             data: { lastSyncAt: new Date(), lastTestStatus: 'Synced' },
           });
+          const googleCustomerId = googleSource.externalAccountId;
+          await this.saveAdLocale(customerId, googleSource, googleCustomerId, () =>
+            this.googleAdsClient.getAccountLocale({ googleCustomerId, accessToken, developerToken })
+          );
         } catch (err) {
           const message =
             err instanceof GoogleAdsError || err instanceof Error
@@ -1663,7 +1710,10 @@ export class IntegrationsService {
 
     const customData =
       dto.value !== undefined
-        ? { value: dto.value, currency: (dto.currency || 'USD').toUpperCase() }
+        ? {
+            value: dto.value,
+            currency: (dto.currency || readAdLocale(metadata).currency || 'USD').toUpperCase(),
+          }
         : undefined;
 
     let result: { events_received?: number; fbtrace_id?: string } | null = null;
@@ -2847,11 +2897,34 @@ export class IntegrationsService {
     return { ok: true, sourceKey, status: 'Success', message: 'Configuration stored.' };
   }
 
+  /** Page selection must finish within this time after the Meta login. */
+  private sealMetaUserToken(token: string, customerId: string): string {
+    const expiresAt = Date.now() + 30 * 60 * 1000;
+    return encryptSecret(JSON.stringify({ use: 'meta-page-connect', token, customerId, expiresAt }), this.env);
+  }
+
+  private openMetaUserToken(sealed: string, customerId: string): string {
+    try {
+      const data = JSON.parse(decryptSecret(sealed, this.env)) as Record<string, unknown>;
+      if (
+        data.use === 'meta-page-connect' &&
+        data.customerId === customerId &&
+        typeof data.token === 'string' &&
+        Number(data.expiresAt) > Date.now()
+      ) {
+        return data.token;
+      }
+    } catch {
+      // not a handle issued by this server
+    }
+    throw new BadRequestError('Meta sign-in expired. Please connect Facebook again.');
+  }
+
   async discoverMetaPages(
     dto: z.infer<typeof metaOAuthPagesDtoSchema>,
     actor: IntegrationActorContext
   ) {
-    this.requireCustomerId(actor);
+    const customerId = this.requireCustomerId(actor);
     let userAccessToken = dto.accessToken || '';
     let expiresInSeconds: number | undefined;
     if (dto.code) {
@@ -2906,7 +2979,9 @@ export class IntegrationsService {
       : new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString();
 
     return {
-      userAccessToken,
+      // Not the Meta token: a sealed handle that only connectMetaPage can open. The field
+      // keeps its name so the existing page-connect screen works unchanged.
+      userAccessToken: this.sealMetaUserToken(userAccessToken, customerId),
       tokenExpiresAt,
       grantedPermissions,
       missingPermissions,
@@ -2925,7 +3000,8 @@ export class IntegrationsService {
   ) {
     const prisma = this.getPrisma();
     const customerId = this.requireCustomerId(actor);
-    const pages = await this.metaClient.listUserPages({ accessToken: dto.userAccessToken });
+    const userAccessToken = this.openMetaUserToken(dto.userAccessToken, customerId);
+    const pages = await this.metaClient.listUserPages({ accessToken: userAccessToken });
     const selectedPage = pages.find((p) => p.id === dto.pageId);
     if (!selectedPage) {
       throw new NotFoundError('Selected Facebook Page was not found for this Meta account');
@@ -2949,7 +3025,7 @@ export class IntegrationsService {
       }
     }
 
-    const pageAccessToken = selectedPage.access_token || dto.userAccessToken;
+    const pageAccessToken = selectedPage.access_token || userAccessToken;
     const subRes = await this.metaClient
       .subscribePageLeadgen({
         pageId: selectedPage.id,

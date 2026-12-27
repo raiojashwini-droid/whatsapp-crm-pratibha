@@ -965,11 +965,13 @@ export class MetaGraphClient {
 
   async getAdAccounts(params: {
     accessToken: string;
-  }): Promise<Array<{ id: string; account_id: string; name?: string; currency?: string; account_status?: number }>> {
+  }): Promise<
+    Array<{ id: string; account_id: string; name?: string; currency?: string; timezone_name?: string; account_status?: number }>
+  > {
     const res = await this.requestJson<{
-      data?: Array<{ id: string; account_id: string; name?: string; currency?: string; account_status?: number }>;
+      data?: Array<{ id: string; account_id: string; name?: string; currency?: string; timezone_name?: string; account_status?: number }>;
     }>(
-      this.buildUrl('/me/adaccounts?fields=id,account_id,name,currency,account_status&limit=50'),
+      this.buildUrl('/me/adaccounts?fields=id,account_id,name,currency,timezone_name,account_status&limit=50'),
       params.accessToken,
       { method: 'GET' }
     );

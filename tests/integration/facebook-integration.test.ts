@@ -364,7 +364,7 @@ describe('Facebook Page OAuth, Meta Ads OAuth, Lead Ads Webhook, CTWA Attributio
     const connectPageRes = await request(app)
       .post('/api/v1/lead-sources/meta_ads/connect-page')
       .set('Authorization', `Bearer ${adminToken}`)
-      .send({ userAccessToken: 'long-user-tok', pageId: 'page-101' });
+      .send({ userAccessToken: discoverRes.body.data.userAccessToken, pageId: 'page-101' });
     expect(connectPageRes.status).toBe(200);
     expect(db.leadSources[0].metadata.wabaId).toBe('waba-a-123');
     expect(db.leadSources[0].tokenExpiresAt).toBeInstanceOf(Date);

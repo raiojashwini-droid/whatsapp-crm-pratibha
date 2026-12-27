@@ -26,7 +26,7 @@ export const REASON_LABELS: Record<HandoverReason, string> = {
 /** Consecutive unresolved AI answers before an automatic handover. */
 export const AI_UNRESOLVED_THRESHOLD = 2;
 /** Consecutive AI generation/delivery failures before an automatic handover. */
-export const AI_FAILURE_THRESHOLD = 3;
+export const AI_FAILURE_THRESHOLD = 2;
 /** Minutes a handover may stay unassigned before admins are reminded once. */
 export const UNASSIGNED_REMINDER_MINUTES = 15;
 

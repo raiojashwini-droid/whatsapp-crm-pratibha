@@ -10,6 +10,8 @@ import {
   listFailedRecipientsQuerySchema,
   testSendCampaignDtoSchema,
   updateCampaignDtoSchema,
+  quietHoursQuerySchema,
+  updateQuietHoursDtoSchema,
 } from './campaigns.dto';
 import type { CampaignActorContext, CampaignsService } from './campaigns.service';
 
@@ -32,6 +34,18 @@ export class CampaignsController {
     const query = listCampaignsQuerySchema.parse(req.query);
     const result = await this.campaignsService.list(query, actor);
     sendSuccess(res, result.items, 200, result.meta);
+  };
+
+  getQuietHours = async (req: Request, res: Response): Promise<void> => {
+    const actor = getCampaignActor(req);
+    const { customerId } = quietHoursQuerySchema.parse(req.query);
+    sendSuccess(res, await this.campaignsService.getQuietHours(customerId, actor));
+  };
+
+  updateQuietHours = async (req: Request, res: Response): Promise<void> => {
+    const actor = getCampaignActor(req);
+    const dto = updateQuietHoursDtoSchema.parse(req.body);
+    sendSuccess(res, await this.campaignsService.updateQuietHours(dto, actor));
   };
 
   getById = async (req: Request, res: Response): Promise<void> => {

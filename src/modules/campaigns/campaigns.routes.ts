@@ -62,6 +62,8 @@ export function createCampaignsRouter(options: CreateCampaignsRouterOptions = {}
   router.get('/', asyncHandler(controller.list));
   router.post('/estimate', asyncHandler(controller.estimate));
   router.post('/test-send', testSendLimiter, asyncHandler(controller.testSend));
+  router.get('/quiet-hours', asyncHandler(controller.getQuietHours));
+  router.put('/quiet-hours', asyncHandler(controller.updateQuietHours));
   router.get('/:id', asyncHandler(controller.getById));
   router.post('/', asyncHandler(controller.create));
   router.patch('/:id', asyncHandler(controller.update));

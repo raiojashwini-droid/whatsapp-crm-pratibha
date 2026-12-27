@@ -407,6 +407,40 @@ export class GoogleService {
     };
   }
 
+  /**
+   * Square of side 2 x radius around the named location (Text Search restricts by rectangle
+   * only). Uses the same Places API as the search itself; null when the lookup fails.
+   */
+  private async lookupSearchArea(apiKey: string, location: string, radiusMeters: number) {
+    try {
+      const res = await this.fetchImpl('https://places.googleapis.com/v1/places:searchText', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Goog-Api-Key': apiKey,
+          'X-Goog-FieldMask': 'places.location',
+        },
+        body: JSON.stringify({ textQuery: location, maxResultCount: 1 }),
+      });
+      if (!res.ok) return null;
+      const json = (await res.json()) as {
+        places?: Array<{ location?: { latitude?: number; longitude?: number } }>;
+      };
+      const { latitude: lat, longitude: lng } = json.places?.[0]?.location ?? {};
+      if (typeof lat !== 'number' || typeof lng !== 'number') return null;
+      const dLat = radiusMeters / 111_320;
+      const dLng = dLat / Math.max(Math.cos((lat * Math.PI) / 180), 0.01);
+      // Longitudes wrap at 180; a box crossing it is valid (low > high).
+      const wrap = (value: number) => ((((value + 180) % 360) + 360) % 360) - 180;
+      return {
+        low: { latitude: Math.max(lat - dLat, -90), longitude: wrap(lng - dLng) },
+        high: { latitude: Math.min(lat + dLat, 90), longitude: wrap(lng + dLng) },
+      };
+    } catch {
+      return null;
+    }
+  }
+
   async searchPlaces(
     customerId: string | null,
     dto: z.infer<typeof googlePlacesSearchDtoSchema>
@@ -487,20 +521,32 @@ export class GoogleService {
       if (dto.location) queryParts.push(`in ${dto.location}`);
       const textQuery = queryParts.join(' ').trim();
 
-      try {
-        const apiRes = await this.fetchImpl('https://places.googleapis.com/v1/places:searchText', {
+      const apiKey = this.env.GOOGLE_PLACES_API_KEY;
+      const searchPlacesApi = (body: Record<string, unknown>) =>
+        this.fetchImpl('https://places.googleapis.com/v1/places:searchText', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'X-Goog-Api-Key': this.env.GOOGLE_PLACES_API_KEY,
+            'X-Goog-Api-Key': apiKey,
             'X-Goog-FieldMask':
               'places.id,places.displayName,places.formattedAddress,places.nationalPhoneNumber,places.internationalPhoneNumber,places.websiteUri,places.rating,places.userRatingCount,places.googleMapsUri,places.primaryTypeDisplayName',
           },
-          body: JSON.stringify({
-            textQuery,
-            maxResultCount: Math.min(dto.depth ?? 10, 20),
-          }),
+          body: JSON.stringify({ ...body, maxResultCount: Math.min(dto.depth ?? 10, 20) }),
         });
+
+      try {
+        const area =
+          dto.radiusMeters && dto.location
+            ? await this.lookupSearchArea(apiKey, dto.location, dto.radiusMeters)
+            : null;
+        let apiRes = area
+          ? await searchPlacesApi({
+              textQuery: queryParts.slice(0, -1).join(' ').trim(),
+              locationRestriction: { rectangle: area },
+            }).catch(() => null)
+          : null;
+        // No radius, or the area search failed: the normal search by location name.
+        if (!apiRes?.ok) apiRes = await searchPlacesApi({ textQuery });
 
         if (!apiRes.ok) {
           throw new Error(`Google Places API returned HTTP ${apiRes.status}`);

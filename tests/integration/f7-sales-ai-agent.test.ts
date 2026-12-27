@@ -577,7 +577,7 @@ describe('F7 Sales AI Agent Integration', () => {
       optedOut: false,
     });
     expect(conversations[0].aiPaused).toBe(false);
-    expect(capturedPrompts[1]).toContain('Where is India?');
+    expect(capturedPrompts[1]).toContain('Answer ONLY from the Business Knowledge Base');
 
     // 3. Failed WhatsApp dispatch logs Failed and does NOT increment aiRepliesLogged
     failNextDispatch = true;

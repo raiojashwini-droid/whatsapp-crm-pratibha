@@ -126,6 +126,7 @@ export const externalContactItemSchema = z
     label: z.string().trim().min(1).max(64).optional(),
     source: z.string().trim().min(1).max(64).optional(),
     externalId: z.string().trim().min(1).max(128).optional(),
+    consentStatus: z.enum(['Opted_In', 'Opted_Out']).optional(),
     dateOfBirth: isoDateSchema.optional(),
     description: z.string().trim().max(2000).optional(),
     preferredLanguage: z.string().trim().min(2).max(16).optional(),

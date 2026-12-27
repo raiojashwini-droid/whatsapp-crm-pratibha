@@ -30,6 +30,83 @@ export interface ExternalContactsPushContext {
   integrationId: string | null;
 }
 
+interface ExistingContact {
+  id: string;
+  phone: string;
+  consentStatus?: string | null;
+}
+
+/**
+ * Consent to store for an existing contact, or undefined to leave it alone. An opt-out is never
+ * lifted, and an opt-in given for one number does not follow the contact to another.
+ */
+async function resolveConsent(
+  tx: PrismaClient,
+  customerId: string,
+  existing: ExistingContact,
+  phone: string,
+  requested: 'Opted_In' | 'Opted_Out' | undefined
+): Promise<'Opted_In' | 'Opted_Out' | 'Consent_Pending' | undefined> {
+  if (requested === 'Opted_Out') return 'Opted_Out';
+  if (existing.consentStatus === 'Opted_Out') return undefined;
+
+  const digits = (value: string) => normalizePhoneE164(value).replace(/\D/g, '');
+  const numberChanged = digits(existing.phone) !== digits(phone);
+  if (numberChanged) {
+    // A STOP sent from the old number lives on its conversation; carry it onto the contact.
+    const conversations = (tx as { conversation?: PrismaClient['conversation'] }).conversation;
+    const stopped =
+      typeof conversations?.findFirst === 'function'
+        ? await conversations.findFirst({
+            where: {
+              customerId,
+              channel: 'WhatsApp',
+              optedOut: true,
+              externalContactId: { in: [existing.phone, existing.phone.replace(/^\+/, '')] },
+            },
+            select: { id: true },
+          })
+        : null;
+    if (stopped) return 'Opted_Out';
+    return requested ?? 'Consent_Pending';
+  }
+  return requested;
+}
+
+/**
+ * Matches by the caller's external ID first, then by phone. Every query is limited to one
+ * workspace. A new number that already belongs to another contact is rejected, never merged.
+ */
+async function findExistingContact(
+  tx: PrismaClient,
+  customerId: string,
+  externalId: string | undefined,
+  phone: string
+): Promise<ExistingContact | null> {
+  const scope = { customerId, deletedAt: null };
+  const select = { id: true, phone: true, consentStatus: true } as const;
+
+  if (externalId) {
+    // Older data may repeat an external ID; prefer the row that already has this number.
+    const match =
+      (await tx.contact.findFirst({ where: { ...scope, externalId, phone }, select })) ??
+      (await tx.contact.findFirst({ where: { ...scope, externalId }, select }));
+    if (match) {
+      if (match.phone !== phone) {
+        const owner = await tx.contact.findFirst({ where: { ...scope, phone }, select });
+        if (owner && owner.id !== match.id) {
+          throw new Error(
+            'Phone number already belongs to another contact; contact was not changed'
+          );
+        }
+      }
+      return match;
+    }
+  }
+
+  return tx.contact.findFirst({ where: { ...scope, phone }, select });
+}
+
 function normalizeAndValidatePhone(raw: string): string | null {
   const trimmed = raw.trim();
   if (!/^\+?[0-9\s\-().]+$/.test(trimmed)) {
@@ -134,14 +211,17 @@ export class ExternalContactsService {
 
       try {
         const runTx = async (tx: PrismaClient) => {
-          const existing = await tx.contact.findFirst({
-            where: {
-              customerId: context.customerId,
-              phone: normalizedPhone,
-              deletedAt: null,
-            },
-            select: { id: true },
-          });
+          // Serialises pushes per workspace so parallel requests cannot both create the contact.
+          if (typeof tx.$executeRaw === 'function') {
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`external-contacts:${context.customerId}`}))`;
+          }
+
+          const existing = await findExistingContact(
+            tx,
+            context.customerId,
+            data.externalId,
+            normalizedPhone
+          );
 
           const optionalUpdateFields = {
             ...(data.email !== undefined ? { email: data.email } : {}),
@@ -164,14 +244,38 @@ export class ExternalContactsService {
           let wasCreated = false;
 
           if (existing) {
+            const consentStatus = await resolveConsent(
+              tx,
+              context.customerId,
+              existing,
+              normalizedPhone,
+              data.consentStatus
+            );
             await tx.contact.update({
               where: { id: existing.id },
               data: {
                 name: data.name,
+                phone: normalizedPhone,
                 ...optionalUpdateFields,
+                ...(consentStatus ? { consentStatus } : {}),
               },
             });
             contactId = existing.id;
+
+            // Reminders already queued must follow the contact to the new number.
+            const jobs = (tx as { scheduledAutomationJob?: PrismaClient['scheduledAutomationJob'] })
+              .scheduledAutomationJob;
+            if (existing.phone !== normalizedPhone && typeof jobs?.updateMany === 'function') {
+              await jobs.updateMany({
+                where: {
+                  customerId: context.customerId,
+                  status: 'Pending',
+                  recipientPhone: existing.phone,
+                  OR: [{ contactId: existing.id }, { contactId: null }],
+                },
+                data: { recipientPhone: normalizedPhone },
+              });
+            }
           } else {
             const createdContact = await tx.contact.create({
               data: {
@@ -180,7 +284,7 @@ export class ExternalContactsService {
                 phone: normalizedPhone,
                 channel: 'WhatsApp',
                 source: data.source ?? 'External Software API',
-                consentStatus: 'Consent_Pending',
+                consentStatus: data.consentStatus ?? 'Consent_Pending',
                 customerSince: new Date(),
                 ...optionalUpdateFields,
               },

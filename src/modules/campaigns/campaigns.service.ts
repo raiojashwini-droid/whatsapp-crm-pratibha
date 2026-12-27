@@ -12,8 +12,10 @@ import { enqueueCampaignJob } from '../../queues';
 import { realtimeEmitter } from '../../realtime/socket';
 import {
   computeNextQuietHoursEndUtc,
+  DEFAULT_QUIET_TIMEZONE,
   isValidTimeZone,
   isWithinQuietHours,
+  resolveQuietHours,
 } from '../automations/automations.service';
 import { normalizePhoneE164 } from '../ingest/ingest.service';
 import {
@@ -32,6 +34,7 @@ import type {
   ListFailedRecipientsQuery,
   TestSendCampaignDto,
   UpdateCampaignDto,
+  UpdateQuietHoursDto,
 } from './campaigns.dto';
 import {
   buildTemplateSendComponents,
@@ -82,6 +85,54 @@ export class CampaignsService {
       throw new BadRequestError('customerId is required');
     }
     return customerId;
+  }
+
+  async getQuietHours(customerId: string | undefined, actor: CampaignActorContext) {
+    const targetId = this.resolveCustomerId(customerId, actor);
+    const customer = await this.getPrisma().customer.findFirst({
+      where: { id: targetId, deletedAt: null },
+      select: { brandingConfig: true },
+    });
+    if (!customer) throw new NotFoundError('Workspace not found');
+    const { quietHours, workspaceTimezone } = resolveQuietHours(null, customer.brandingConfig);
+    const qh = quietHours as { enabled: boolean; startHour?: number; endHour?: number; timezone?: string };
+    return {
+      enabled: qh.enabled,
+      startHour: qh.startHour ?? 21,
+      endHour: qh.endHour ?? 9,
+      timezone: workspaceTimezone ?? qh.timezone ?? DEFAULT_QUIET_TIMEZONE,
+    };
+  }
+
+  async updateQuietHours(dto: UpdateQuietHoursDto, actor: CampaignActorContext) {
+    const targetId = this.resolveCustomerId(dto.customerId, actor);
+    const prisma = this.getPrisma();
+    const customer = await prisma.customer.findFirst({
+      where: { id: targetId, deletedAt: null },
+      select: { brandingConfig: true },
+    });
+    if (!customer) throw new NotFoundError('Workspace not found');
+    const config =
+      customer.brandingConfig && typeof customer.brandingConfig === 'object'
+        ? (customer.brandingConfig as Record<string, unknown>)
+        : {};
+    const previous = (config.quietHours ?? {}) as Record<string, unknown>;
+    await prisma.customer.update({
+      where: { id: targetId },
+      data: {
+        // Merge so other workspace settings stored in this column are preserved.
+        brandingConfig: {
+          ...config,
+          quietHours: {
+            ...previous,
+            enabled: dto.enabled,
+            startHour: dto.startHour,
+            endHour: dto.endHour,
+          },
+        } as Prisma.InputJsonValue,
+      },
+    });
+    return this.getQuietHours(targetId, actor);
   }
 
   async list(query: ListCampaignsQuery, actor: CampaignActorContext) {
@@ -1305,6 +1356,69 @@ export class CampaignsService {
     return built.ok ? { ok: true, bodyText, components: built.components } : built;
   }
 
+  /**
+   * Returns a check that, inside quiet hours, moves the campaign to Scheduled at the window end
+   * and answers true. Paused and Cancelled campaigns are never touched.
+   */
+  private async createQuietHoursGate(campaign: {
+    id: string;
+    customerId: string;
+    timezone?: string | null;
+  }): Promise<() => Promise<boolean>> {
+    const prisma = this.getPrisma();
+    const customerModel = (prisma as unknown as {
+      customer?: { findFirst?: (args: unknown) => Promise<{ brandingConfig?: unknown } | null> };
+    }).customer;
+    const cust =
+      typeof customerModel?.findFirst === 'function'
+        ? await customerModel
+            .findFirst({
+              where: { id: campaign.customerId, deletedAt: null },
+              select: { brandingConfig: true },
+            })
+            .catch(() => null)
+        : null;
+    const { quietHours, workspaceTimezone } = resolveQuietHours(null, cust?.brandingConfig);
+    const quietTz = (quietHours as { timezone?: string }).timezone;
+    const timeZone = isValidTimeZone(campaign.timezone)
+      ? campaign.timezone.trim()
+      : workspaceTimezone ?? (isValidTimeZone(quietTz) ? quietTz.trim() : DEFAULT_QUIET_TIMEZONE);
+
+    return async () => {
+      const now = new Date();
+      if (!isWithinQuietHours(quietHours, now, timeZone)) return false;
+      const nextAllowedAt = computeNextQuietHoursEndUtc(quietHours, now, timeZone);
+      const data = { status: 'Scheduled' as const, scheduledFor: nextAllowedAt };
+      if (typeof prisma.campaign.updateMany === 'function') {
+        const running = await prisma.campaign.updateMany({
+          where: { id: campaign.id, status: 'Running' },
+          data,
+        });
+        const moved =
+          running.count > 0
+            ? running
+            : await prisma.campaign.updateMany({
+                where: { id: campaign.id, status: 'Scheduled' },
+                data,
+              });
+        if (moved.count === 0) return true;
+      } else {
+        await prisma.campaign.update({ where: { id: campaign.id }, data });
+      }
+      realtimeEmitter.emitToTenant(campaign.customerId, 'campaign:updated', {
+        id: campaign.id,
+        customerId: campaign.customerId,
+        status: 'Scheduled',
+      });
+      // The 60s poller also picks this up, so a lost queue job cannot strand the campaign.
+      await enqueueCampaignJob(
+        { customerId: campaign.customerId, campaignId: campaign.id },
+        { delayMs: Math.max(1000, nextAllowedAt.getTime() - now.getTime()) }
+      ).catch(() => {});
+      return true;
+    };
+  }
+
   async processCampaignDispatch(campaignId: string): Promise<void> {
     const prisma = this.getPrisma();
     const campaign = await prisma.campaign.findFirst({
@@ -1314,9 +1428,17 @@ export class CampaignsService {
 
     if (!campaign) return;
 
+    const deferForQuietHours = await this.createQuietHoursGate(campaign);
+    const isDue =
+      campaign.status === 'Running' ||
+      (campaign.status === 'Scheduled' &&
+        Boolean(campaign.scheduledFor) &&
+        new Date(campaign.scheduledFor as Date) <= new Date());
+    if (isDue && (await deferForQuietHours())) return;
+
     if (campaign.channel === 'Telegram') {
       if (this.telegramDispatch) {
-        await this.telegramDispatch.processTelegramCampaign(campaignId);
+        await this.telegramDispatch.processTelegramCampaign(campaignId, deferForQuietHours);
       }
       return;
     }
@@ -1356,53 +1478,6 @@ export class CampaignsService {
       return;
     }
     if (!this.whatsappDispatch) return;
-
-    // Fix 5: Respect configured tenant quiet hours without inventing timezone or quiet hours
-    const customerModel = (prisma as unknown as {
-      customer?: { findFirst?: (args: unknown) => Promise<{ brandingConfig?: unknown } | null> };
-    }).customer;
-    let tenantQuietHours: unknown = null;
-    let tenantTz: string | null = null;
-    if (typeof customerModel?.findFirst === 'function') {
-      const cust = await customerModel
-        .findFirst({
-          where: { id: campaign.customerId, deletedAt: null },
-          select: { brandingConfig: true },
-        })
-        .catch(() => null);
-      if (cust?.brandingConfig && typeof cust.brandingConfig === 'object') {
-        const bc = cust.brandingConfig as { timezone?: string; quietHours?: unknown };
-        tenantQuietHours = bc.quietHours ?? null;
-        tenantTz = typeof bc.timezone === 'string' ? bc.timezone : null;
-      }
-    }
-    const qhTz =
-      tenantQuietHours && typeof tenantQuietHours === 'object' && 'timezone' in tenantQuietHours
-        ? (tenantQuietHours as { timezone?: string }).timezone
-        : null;
-    const effectiveTz = isValidTimeZone(campaign.timezone)
-      ? campaign.timezone.trim()
-      : isValidTimeZone(tenantTz)
-      ? tenantTz.trim()
-      : isValidTimeZone(qhTz)
-      ? qhTz.trim()
-      : null;
-
-    if (tenantQuietHours && effectiveTz) {
-      const now = new Date();
-      if (isWithinQuietHours(tenantQuietHours, now, effectiveTz)) {
-        const nextAllowedAt = computeNextQuietHoursEndUtc(tenantQuietHours, now, effectiveTz);
-        await prisma.campaign.update({
-          where: { id: campaign.id },
-          data: { status: 'Scheduled', scheduledFor: nextAllowedAt },
-        });
-        await enqueueCampaignJob(
-          { customerId: campaign.customerId, campaignId: campaign.id },
-          { delayMs: Math.max(1000, nextAllowedAt.getTime() - now.getTime()) }
-        ).catch(() => {});
-        return;
-      }
-    }
 
     const pendingRecipients = await prisma.campaignRecipient.findMany({
       where: { campaignId: campaign.id, status: 'Pending' },
@@ -1444,6 +1519,14 @@ export class CampaignsService {
         select: { status: true },
       });
       if (!latest || latest.status !== 'Running') {
+        await prisma.campaignRecipient
+          .update({ where: { id: recipient.id }, data: { errorReason: null } })
+          .catch(() => {});
+        break;
+      }
+
+      // A long send that runs into quiet hours stops here; the rest stay Pending.
+      if (await deferForQuietHours()) {
         await prisma.campaignRecipient
           .update({ where: { id: recipient.id }, data: { errorReason: null } })
           .catch(() => {});
@@ -1695,9 +1778,15 @@ export class CampaignsService {
           data: { status: 'Running' },
         });
       }
-      await enqueueCampaignJob({ customerId: camp.customerId, campaignId: camp.id }).catch(
-        () => {}
-      );
+      try {
+        await enqueueCampaignJob({ customerId: camp.customerId, campaignId: camp.id });
+      } catch {
+        // Keep it due so the next tick retries instead of leaving it stuck in Running.
+        await prisma.campaign
+          .update({ where: { id: camp.id }, data: { status: 'Scheduled' } })
+          .catch(() => {});
+        continue;
+      }
       triggered += 1;
     }
     return triggered;
@@ -1717,10 +1806,13 @@ export class CampaignsService {
           ? { customerId: actor.tenantCustomerId }
           : {}),
       },
-      select: { id: true, customerId: true },
+      select: { id: true, customerId: true, status: true },
     });
     if (!existing) {
       throw new NotFoundError('Campaign not found');
+    }
+    if (existing.status === 'Cancelled') {
+      throw new BadRequestError('Cannot retry a cancelled campaign');
     }
 
     const updatedRecipients = await prisma.campaignRecipient.updateMany({
@@ -1736,11 +1828,20 @@ export class CampaignsService {
       },
     });
 
-    if (updatedRecipients.count > 0) {
-      await prisma.campaign.update({
-        where: { id: existing.id },
-        data: { status: 'Running' },
-      });
+    // Paused and Scheduled campaigns keep their status; retried recipients go out with the rest.
+    if (updatedRecipients.count > 0 && !['Paused', 'Scheduled'].includes(existing.status)) {
+      // Re-read so a cancel that landed in between is never undone.
+      if (typeof prisma.campaign.updateMany === 'function') {
+        const reopened = await prisma.campaign.updateMany({
+          where: { id: existing.id, status: existing.status },
+          data: { status: 'Running' },
+        });
+        if (reopened.count === 0) {
+          return { campaignId: existing.id, retriedCount: updatedRecipients.count };
+        }
+      } else {
+        await prisma.campaign.update({ where: { id: existing.id }, data: { status: 'Running' } });
+      }
       await enqueueCampaignJob({
         customerId: existing.customerId,
         campaignId: existing.id,

@@ -140,6 +140,31 @@ export class GoogleAdsClient {
     return (data.resourceNames ?? []).map((r) => r.replace(/^customers\//, ''));
   }
 
+  /** Currency and time zone set on the Google Ads account. */
+  async getAccountLocale(params: {
+    googleCustomerId: string;
+    accessToken: string;
+    developerToken: string;
+  }): Promise<{ currency?: string; timeZone?: string }> {
+    const cleanId = params.googleCustomerId.replace(/-/g, '').trim();
+    const res = await this.fetchImpl(`${this.apiBase}/customers/${cleanId}/googleAds:search`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(15_000),
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+        'developer-token': params.developerToken,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ query: 'SELECT customer.currency_code, customer.time_zone FROM customer' }),
+    });
+    if (!res.ok) throw new GoogleAdsError(`Google Ads query error (${res.status})`, res.status);
+    const data = (await res.json()) as {
+      results?: Array<{ customer?: { currencyCode?: string; timeZone?: string } }>;
+    };
+    const account = data.results?.[0]?.customer;
+    return { currency: account?.currencyCode, timeZone: account?.timeZone };
+  }
+
   async searchCampaignMetrics(params: {
     googleCustomerId: string;
     accessToken: string;
