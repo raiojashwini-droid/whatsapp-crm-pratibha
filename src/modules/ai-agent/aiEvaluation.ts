@@ -222,6 +222,7 @@ export function summarizeEvaluation(results: EvalCaseResult[]) {
 // Usage / cost aggregation (from AiActivityLog rows)
 // ---------------------------------------------------------------------------
 export interface UsageLogRow {
+  conversationId?: string | null;
   activityType: string;
   provider: string;
   details: string;
@@ -260,6 +261,7 @@ export function aggregateUsage(rows: UsageLogRow[]) {
   const byActivity = new Map<string, { requests: number; promptTokens: number; completionTokens: number; costUsd: number }>();
   const byModel = new Map<string, { requests: number; promptTokens: number; completionTokens: number; costUsd: number }>();
   const byDay = new Map<string, { requests: number; costUsd: number }>();
+  const byConversation = new Map<string, { requests: number; promptTokens: number; completionTokens: number; costUsd: number }>();
   let requests = 0;
   let promptTokens = 0;
   let completionTokens = 0;
@@ -298,6 +300,9 @@ export function aggregateUsage(rows: UsageLogRow[]) {
       bump(byModel, parsed?.model ?? 'unknown', () => ({ requests: 0, promptTokens: 0, completionTokens: 0, costUsd: 0 }), usage, isRequest);
       const day = row.createdAt.toISOString().slice(0, 10);
       bump(byDay, day, () => ({ requests: 0, costUsd: 0 }), usage, isRequest);
+      if (row.conversationId) {
+        bump(byConversation, row.conversationId, () => ({ requests: 0, promptTokens: 0, completionTokens: 0, costUsd: 0 }), usage, isRequest);
+      }
     }
   }
 
@@ -311,6 +316,10 @@ export function aggregateUsage(rows: UsageLogRow[]) {
     averageCostPerRequestUsd: requests === 0 ? 0 : Number((costUsd / requests).toFixed(6)),
     byActivity: Array.from(byActivity, ([activityType, v]) => ({ activityType, ...v, costUsd: round(v.costUsd) })).sort((a, b) => b.costUsd - a.costUsd),
     byModel: Array.from(byModel, ([model, v]) => ({ model, ...v, costUsd: round(v.costUsd) })).sort((a, b) => b.costUsd - a.costUsd),
+    // The 50 most expensive chats of the month.
+    byConversation: Array.from(byConversation, ([conversationId, v]) => ({ conversationId, ...v, costUsd: round(v.costUsd) }))
+      .sort((a, b) => b.costUsd - a.costUsd || b.promptTokens + b.completionTokens - (a.promptTokens + a.completionTokens))
+      .slice(0, 50),
     byDay: Array.from(byDay, ([date, v]) => ({ date, ...v, costUsd: round(v.costUsd) })).sort((a, b) => a.date.localeCompare(b.date)),
   };
 }

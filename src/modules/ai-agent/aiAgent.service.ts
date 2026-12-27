@@ -200,7 +200,7 @@ export class AiAgentService {
     private readonly whatsappDispatch?: WhatsAppDispatchService,
     private readonly telegramClient: TelegramBotClient = new TelegramBotClient()
   ) {
-    this.providerRegistry = providerRegistry ?? new AiProviderRegistry(this.env.OPENAI_MODEL);
+    this.providerRegistry = providerRegistry ?? new AiProviderRegistry(this.env.OPENAI_MODEL, fetch, this.env.OPENAI_FALLBACK_MODEL);
   }
 
   private resolveCustomerId(dtoCustomerId: string | undefined, actor: AiActorContext): string {
@@ -1118,13 +1118,22 @@ export class AiAgentService {
       prisma.aiAgentConfig.findUnique({ where: { customerId }, select: { monthlySpendCapUsd: true } }),
       prisma.aiActivityLog.findMany({
         where: { customerId, createdAt: { gte: start, lt: end } },
-        select: { activityType: true, provider: true, details: true, status: true, tokenCostUsd: true, createdAt: true },
+        select: { conversationId: true, activityType: true, provider: true, details: true, status: true, tokenCostUsd: true, createdAt: true },
         orderBy: { createdAt: 'asc' },
         take: 20000,
       }),
     ]);
 
     const usage = aggregateUsage(rows);
+    const chatIds = usage.byConversation.map((c) => c.conversationId);
+    const chats =
+      chatIds.length > 0 && typeof prisma.conversation?.findMany === 'function'
+        ? await prisma.conversation.findMany({
+            where: { customerId, id: { in: chatIds } },
+            select: { id: true, channel: true, externalContactId: true, lead: { select: { name: true } } },
+          })
+        : [];
+    const chatById = new Map(chats.map((c) => [c.id, c]));
     const capUsd = Number(config?.monthlySpendCapUsd ?? 50);
     const capEnforced = capUsd > 0;
     const isCurrentMonth = label === monthBoundsUtc().label;
@@ -1153,9 +1162,17 @@ export class AiAgentService {
       },
       byActivity: usage.byActivity,
       byModel: usage.byModel,
+      byConversation: usage.byConversation.map((c) => {
+        const chat = chatById.get(c.conversationId);
+        return {
+          ...c,
+          channel: chat?.channel ?? null,
+          contact: chat?.lead?.name || chat?.externalContactId || 'Deleted chat',
+        };
+      }),
       byDay: usage.byDay,
       basis:
-        'Token counts are the usage reported by OpenAI for each call. Cost is estimated per call at gpt-4o-mini list rates and rounded to 4 decimals; it is not an invoice.',
+        'Token counts are the usage reported by OpenAI for each call. Cost is estimated per call at the list rates of the model used and rounded to 4 decimals; it is not an invoice.',
     };
   }
 
@@ -1212,7 +1229,25 @@ export class AiAgentService {
             select: { aiPaused: true },
           })
           .catch(() => null);
-        if (fresh?.aiPaused) return null;
+        if (fresh?.aiPaused) {
+          // Not sent, but the tokens were already used: record their cost.
+          if (typeof prisma.aiActivityLog?.create === 'function') {
+            await prisma.aiActivityLog
+              .create({
+                data: {
+                  customerId,
+                  conversationId,
+                  provider: generated.provider,
+                  activityType: 'AutoReply',
+                  details: `Model: ${generated.model} | Tokens: ${generated.promptTokens}+${generated.completionTokens} | Not sent: human took over`,
+                  status: 'Partial',
+                  tokenCostUsd: generated.estimatedCostUsd.toFixed(4),
+                },
+              })
+              .catch(() => {});
+          }
+          return null;
+        }
       }
     }
     return generated;
@@ -1375,7 +1410,7 @@ export class AiAgentService {
               conversationId: payload.conversationId ?? null,
               provider: generated.provider,
               activityType: 'AutoReply',
-              details: `Delivery failed (${generated.model}): ${err instanceof Error ? err.message : 'Unknown error'}`,
+              details: `Delivery failed (${generated.model}) | Tokens: ${generated.promptTokens}+${generated.completionTokens} | ${err instanceof Error ? err.message : 'Unknown error'}`,
               status: 'Failed',
               tokenCostUsd: generated.estimatedCostUsd.toFixed(4),
             },
@@ -1524,7 +1559,7 @@ export class AiAgentService {
               conversationId: payload.conversationId ?? null,
               provider: generated.provider,
               activityType: 'AutoReply',
-              details: `Telegram delivery failed (${generated.model}): ${err instanceof Error ? err.message : 'Unknown error'}`,
+              details: `Telegram delivery failed (${generated.model}) | Tokens: ${generated.promptTokens}+${generated.completionTokens} | ${err instanceof Error ? err.message : 'Unknown error'}`,
               status: 'Failed',
               tokenCostUsd: generated.estimatedCostUsd.toFixed(4),
             },

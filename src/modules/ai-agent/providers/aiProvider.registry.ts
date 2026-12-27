@@ -5,8 +5,8 @@ import { OpenAiProvider } from './openAi.provider';
 export class AiProviderRegistry {
   private readonly providers = new Map<AiProviderId, AiProvider>();
 
-  constructor(defaultOpenAiModel: string = 'gpt-4o-mini', fetchImpl: typeof fetch = fetch) {
-    this.register(new OpenAiProvider(defaultOpenAiModel, fetchImpl));
+  constructor(defaultOpenAiModel: string = 'gpt-4o-mini', fetchImpl: typeof fetch = fetch, fallbackModel?: string) {
+    this.register(new OpenAiProvider(defaultOpenAiModel, fetchImpl, fallbackModel));
   }
 
   register(provider: AiProvider): void {
