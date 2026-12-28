@@ -240,12 +240,20 @@ describe('Module F3: Official Google Places API (LF-1 to LF-4)', () => {
     const allowedImport = await request(app)
       .post('/api/v1/google-places/businesses/import')
       .set('Authorization', `Bearer ${adminToken}`)
-      .send({ businessIds: [bizId], optInRecorded: true, optInText: 'Signed form #42' });
+      .send({
+        businessIds: [bizId],
+        optInRecorded: true,
+        optInText: 'Signed form #42',
+        // LF-2: the lead gets only what the team collected itself.
+        ownContacts: [{ businessId: bizId, name: 'Apex (our note)', phone: '+919800000042' }],
+      });
     expect(allowedImport.status).toBe(200);
     expect(allowedImport.body.data.imported).toBe(1);
     expect(mockDb.leads[0]).toMatchObject({
       consentStatus: 'Opted_In',
-      phone: '+919876511111',
+      name: 'Apex (our note)',
+      phone: '+919800000042',
+      source: 'Lead Finder',
       customerId: CUST_1,
       createdByUserId: ADMIN_1,
     });

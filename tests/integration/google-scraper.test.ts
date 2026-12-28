@@ -305,12 +305,11 @@ describe('Google Scraper Sidecar Backend Integration (Mocked Go HTTP)', () => {
     expect(importRes.body.data).toMatchObject({ imported: 1, skippedNoPhone: 1, duplicates: 0 });
     expect(mockDb.leads).toHaveLength(1);
 
-    // 5. Export CSV Escapes Formula Injection (=SUM(A1) -> '=SUM(A1))
+    // 5. LF-3: data scraped from Google is not exportable (formula escaping is covered by the leads/contacts exports)
     const exportRes = await request(app)
       .get(`/api/v1/google-places/businesses/export?customerId=${CUST_1}`)
       .set('Authorization', `Bearer ${superToken}`);
-    expect(exportRes.status).toBe(200);
-    expect(exportRes.text).toContain("'=SUM(A1)");
+    expect(exportRes.status).toBe(403);
   });
 
   it('refunds wallet idempotently when Go scraper fails and blocks deleting active jobs', async () => {

@@ -124,7 +124,7 @@ export function createLeadSourcesRouter(options: CreateIntegrationsRouterOptions
     sendSuccess(res, await service.listLeadSources(getActor(req)));
   }));
   router.get('/google-sheets/oauth/url', asyncHandler(async (req, res) => {
-    sendSuccess(res, service.getGoogleSheetsOAuthUrl(getActor(req)));
+    sendSuccess(res, service.getGoogleSheetsOAuthUrl(getActor(req), req.query.writeBack === '1'));
   }));
   router.get('/google-sheets/spreadsheets', asyncHandler(async (req, res) => {
     sendSuccess(res, await service.listGoogleSpreadsheets(getActor(req)));

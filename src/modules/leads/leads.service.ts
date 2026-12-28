@@ -14,6 +14,7 @@ import {
   NotFoundError,
 } from '../../common/errors/AppError';
 import { buildCsv } from '../../common/utils/csv';
+import { GOOGLE_DATA_SOURCES } from '../../common/constants/googleData';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { getPrismaClient } from '../../config/database';
 import { realtimeEmitter } from '../../realtime/socket';
@@ -586,7 +587,9 @@ export class LeadsService {
     const prisma = this.getPrisma();
     const where = this.buildScopedWhere(query, actor);
     const leads = await prisma.lead.findMany({
-      where,
+      // LF-3: names and phones that came from Google are never exported.
+      // NOT sits beside the caller's filters, including a `source` filter, without replacing them.
+      where: { ...where, NOT: { source: { in: GOOGLE_DATA_SOURCES } } },
       orderBy: { createdAt: 'desc' },
       take: 5000,
     });

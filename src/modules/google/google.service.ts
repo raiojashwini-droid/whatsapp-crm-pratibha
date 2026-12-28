@@ -1,6 +1,7 @@
 import { applyNewLeadSettings } from '../leads/leadAutomation';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
+import { isGoogleDataSource } from '../../common/constants/googleData';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../../common/errors/AppError';
 import { encryptSecret } from '../../common/utils/crypto';
 import { buildCsv, parseCsv } from '../../common/utils/csv';
@@ -14,6 +15,11 @@ import { getEnv, type AppEnv } from '../../config/env';
 import { enqueueGoogleSearchJob, type GooglePlacesSearchJobData } from '../../queues';
 import { WalletService } from '../wallet/wallet.service';
 import { GoScraperClient } from './goScraper.client';
+
+/** GooglePlacesSearch.status values for a charged "open lead" lookup. */
+const DETAIL_OK = 'DetailView';
+const DETAIL_FAILED = 'DetailFailed';
+const OWN_LEAD_SOURCE = 'Lead Finder';
 
 export const upsertGoogleBusinessDtoSchema = z
   .object({
@@ -63,6 +69,19 @@ export const importBusinessesDtoSchema = z
     duplicateStrategy: z.enum(['skip', 'update', 'merge']).optional().default('skip'),
     optInRecorded: z.boolean().optional(),
     optInText: z.string().trim().max(255).optional(),
+    /** LF-2: name and phone the team collected itself, for Places results (we keep no Google copy). */
+    ownContacts: z
+      .array(
+        z
+          .object({
+            businessId: z.string().uuid(),
+            name: z.string().trim().min(1).max(191),
+            phone: z.string().trim().min(7).max(32),
+          })
+          .strict()
+      )
+      .max(200)
+      .optional(),
   })
   .strict();
 
@@ -268,7 +287,8 @@ export class GoogleService {
     if (!customerId) throw new BadRequestError('customerId is required');
     const prisma = this.getPrisma();
     return prisma.googlePlacesSearch.findMany({
-      where: { customerId },
+      // Detail lookups count towards the quota but are not searches.
+      where: { customerId, status: { notIn: [DETAIL_OK, DETAIL_FAILED] } },
       orderBy: { createdAt: 'desc' },
       take: 25,
     });
@@ -337,9 +357,9 @@ export class GoogleService {
     const dayStart = this.startOfUtcDay();
     const rows = await prisma.googlePlacesSearch.findMany({
       where: { customerId },
-      select: { id: true, createdAt: true },
+      select: { id: true, createdAt: true, status: true },
     });
-    return rows.filter((r) => new Date(r.createdAt) >= dayStart).length;
+    return rows.filter((r) => r.status !== DETAIL_FAILED && new Date(r.createdAt) >= dayStart).length;
   }
 
   async getQuotaSummary(customerId: string | null) {
@@ -1004,6 +1024,76 @@ export class GoogleService {
     };
   }
 
+  private readonly runningDetails = new Map<string, Promise<Awaited<ReturnType<GoogleService['fetchOfficialPlaceDetails']>>>>();
+
+  /**
+   * LF-2: opening a lead is a Google call, so it uses the daily quota and the wallet like a
+   * search. A repeat within a minute (double click, re-render) is not charged again.
+   */
+  private fetchChargedPlaceDetails(customerId: string, businessId: string, placeId: string) {
+    const key = `${customerId}:${businessId}`;
+    let running = this.runningDetails.get(key);
+    if (!running) {
+      running = this.chargeAndFetchDetails(customerId, businessId, placeId).finally(() =>
+        this.runningDetails.delete(key)
+      );
+      this.runningDetails.set(key, running);
+    }
+    return running;
+  }
+
+  private async chargeAndFetchDetails(customerId: string, businessId: string, placeId: string) {
+    const prisma = this.getPrisma();
+    const marker = `detail:${businessId}`;
+    const rows = await prisma.googlePlacesSearch.findMany({ where: { customerId } });
+    const justPaid = rows.some(
+      (r) => r.keyword === marker && r.status === DETAIL_OK && Date.now() - new Date(r.createdAt).getTime() < 60_000
+    );
+    if (justPaid) return this.fetchOfficialPlaceDetails(placeId);
+
+    const dailyUsed = await this.countDailySearches(prisma, customerId);
+    if (dailyUsed >= this.dailySearchLimit) {
+      throw new BadRequestError(`Daily Lead Finder search quota exceeded (${dailyUsed}/${this.dailySearchLimit})`);
+    }
+    const pricingRow = await prisma.messagePricing.findUnique({
+      where: { category: 'LeadFinder_Search' },
+      select: { unitPrice: true },
+    });
+    if (!pricingRow || Number(pricingRow.unitPrice) <= 0) {
+      throw new BadRequestError('LeadFinder_Search pricing rate card is not configured or is zero');
+    }
+    const deduction = await this.walletService.deductForMessage({
+      customerId,
+      category: 'LeadFinder_Search',
+      quantity: 1,
+      note: 'Google Places lead details',
+    });
+    if (!deduction.ok) {
+      throw new BadRequestError(
+        deduction.reason === 'SPEND_CAP_EXCEEDED'
+          ? 'Monthly workspace spend cap exceeded for Lead Finder'
+          : 'Insufficient wallet balance to open this lead'
+      );
+    }
+    const record = await prisma.googlePlacesSearch.create({
+      data: { customerId, keyword: marker, totalFound: 1, status: DETAIL_OK, completedAt: new Date() },
+    });
+    try {
+      return await this.fetchOfficialPlaceDetails(placeId);
+    } catch (err) {
+      await prisma.googlePlacesSearch.update({ where: { id: record.id }, data: { status: DETAIL_FAILED } });
+      if ((deduction.deducted ?? 0) > 0) {
+        await this.walletService.refundSearchDeduction({
+          customerId,
+          searchId: record.id,
+          amount: deduction.deducted ?? 0,
+          note: 'Refund: Google Places detail lookup failed',
+        });
+      }
+      throw err;
+    }
+  }
+
   async getBusinessLiveDetails(customerId: string | null, businessId: string) {
     if (!customerId) throw new BadRequestError('customerId is required');
     const prisma = this.getPrisma();
@@ -1016,7 +1106,7 @@ export class GoogleService {
 
     const liveDetails =
       biz.placeId && this.env.GOOGLE_PLACES_API_KEY
-        ? await this.fetchOfficialPlaceDetails(biz.placeId)
+        ? await this.fetchChargedPlaceDetails(customerId, biz.id, biz.placeId)
         : null;
 
     return {
@@ -1102,21 +1192,15 @@ export class GoogleService {
     };
     const strategy: SharedLeadDuplicateStrategy = strategyMap[dto.duplicateStrategy ?? 'skip'];
 
-    for (const biz of businesses) {
-      let resolvedName = biz.name;
-      let resolvedPhone = biz.phone;
-      let resolvedCategory = biz.category;
-      let resolvedWebsite = biz.website;
+    const ownContacts = new Map((dto.ownContacts ?? []).map((c) => [c.businessId, c]));
 
-      if (biz.source === 'Google Places API' && biz.placeId && !resolvedPhone && this.env.GOOGLE_PLACES_API_KEY) {
-        const live = await this.fetchOfficialPlaceDetails(biz.placeId).catch(() => null);
-        if (live) {
-          resolvedName = live.name || resolvedName;
-          resolvedPhone = live.phone;
-          resolvedCategory = live.category;
-          resolvedWebsite = live.website;
-        }
-      }
+    for (const biz of businesses) {
+      // LF-2: a Places result holds only its Place ID; the lead gets what the team entered,
+      // never a copy of Google's name, phone, address or website. Scraper rows are unchanged.
+      const placesOnly = biz.source !== 'Google Maps Scraper' && isGoogleDataSource(biz.source);
+      const own = placesOnly ? ownContacts.get(biz.id) : undefined;
+      const resolvedName = placesOnly ? (own?.name ?? '') : biz.name;
+      const resolvedPhone = placesOnly ? (own?.phone ?? null) : biz.phone;
 
       const normalizedPhone = resolvedPhone ? normalizeLeadPhoneE164(resolvedPhone) : '';
       if (!normalizedPhone || normalizedPhone.length < 7) {
@@ -1132,10 +1216,11 @@ export class GoogleService {
             createdByUserId: actorUserId,
             name: resolvedName,
             phone: normalizedPhone,
-            email: biz.email,
+            email: placesOnly ? null : biz.email,
             companyName: resolvedName,
-            country: biz.country,
-            source: biz.source || 'Google Places',
+            country: placesOnly ? null : biz.country,
+            // A lead built from our own data must stay exportable (LF-3).
+            source: placesOnly ? OWN_LEAD_SOURCE : biz.source || 'Google Places',
             ...(dto.optInRecorded ? { consentStatus: 'Opted_In' as const } : {}),
             attribution: {
               externalLeadId: biz.placeId,
@@ -1143,10 +1228,14 @@ export class GoogleService {
               rawMeta: {
                 extractedBusinessId: biz.id,
                 placeId: biz.placeId,
-                category: resolvedCategory,
-                website: resolvedWebsite,
-                city: biz.city,
-                rating: biz.rating !== null ? Number(biz.rating) : null,
+                ...(placesOnly
+                  ? {}
+                  : {
+                      category: biz.category,
+                      website: biz.website,
+                      city: biz.city,
+                      rating: biz.rating !== null ? Number(biz.rating) : null,
+                    }),
                 ...(dto.optInRecorded && dto.optInText
                   ? {
                       optInRecorded: true,
@@ -1204,10 +1293,10 @@ export class GoogleService {
       take: 5000,
     });
 
-    const exportableRows = allMatching.filter((r) => r.source !== 'Google Places API');
+    const exportableRows = allMatching.filter((r) => !isGoogleDataSource(r.source));
     if (allMatching.length > 0 && exportableRows.length === 0) {
       throw new ForbiddenError(
-        'Google Places API records cannot be bulk-exported; only team-collected or licensed records may be exported.'
+        'Google data cannot be bulk-exported; only team-collected or licensed records may be exported.'
       );
     }
     const rows = exportableRows;

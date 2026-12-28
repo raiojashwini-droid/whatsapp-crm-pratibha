@@ -368,7 +368,7 @@ export async function initQueuesAndWorkers(env: AppEnv, logger: Logger): Promise
 
   await sheetsSyncQueue.upsertJobScheduler(
     'scheduled-sheets-sync',
-    { every: 5 * 60 * 1000 },
+    { every: 60 * 1000 },
     { name: 'scheduled-sheets-sync', data: {} }
   );
 
