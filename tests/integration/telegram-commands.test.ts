@@ -60,12 +60,17 @@ function setup() {
   };
   const db = () => prisma as unknown as PrismaClient;
   const send = vi.fn(async (_m: Row) => ({ ok: true as const }));
-  const handler = createTelegramCommandHandler(db, { sendAutomationMessage: send }, () => day('2027-03-01'));
+  const answer = vi.fn(async () => {});
+  const handler = createTelegramCommandHandler(
+    db,
+    { sendAutomationMessage: send, answerCallback: answer },
+    () => day('2027-03-01')
+  );
   const ask = async (command: 'help' | 'appointments' | 'dues', chatId = '555', isPrivate = true) => {
     await handler({ customerId: 'c1', chatId, isPrivate, command });
     return send.mock.calls.at(-1)![0].text as string;
   };
-  return { prisma, send, ask, handler, db };
+  return { prisma, send, answer, ask, handler, db };
 }
 
 describe('Telegram commands', () => {
@@ -107,6 +112,42 @@ describe('Telegram commands', () => {
       expect(await s.ask(command, '999')).toMatch(/not linked/);
     }
     expect(await s.ask('help', '999')).toMatch(/\/dues/);
+  });
+
+  it('offers menu buttons, and checks the contact again on every press', async () => {
+    const s = setup();
+    const service = new WebhooksService(s.db, env);
+    Object.assign(s.prisma, {
+      channelAccount: { findFirst: async () => ({ id: CHANNEL, customerId: 'c1' }) },
+    });
+    service.setTelegramCommandHandler(s.handler);
+    const press = (updateId: number, data: string, from = 555) =>
+      service.ingestTelegramWebhook(CHANNEL, {
+        update_id: updateId,
+        callback_query: {
+          id: `cb${updateId}`,
+          data,
+          from: { id: from },
+          message: { chat: { id: 555, type: 'private' } },
+        },
+      });
+    const reply = () => s.send.mock.calls.at(-1)![0];
+
+    await press(1, 'menu:dues');
+    expect(reply().text).toMatch(/600\.00/);
+    expect(reply().replyMarkup.inline_keyboard[0]).toHaveLength(3);
+    expect(s.answer).toHaveBeenCalledWith('c1', CHANNEL, 'cb1');
+
+    s.prisma.contact.rows[0]!.telegramChatId = null;
+    await press(2, 'menu:dues');
+    expect(reply().text).toMatch(/not linked/);
+
+    s.prisma.contact.rows[0]!.telegramChatId = '555';
+    await press(3, 'menu:dues', 999);
+    expect(reply().text).toMatch(/private chat/);
+
+    await press(4, 'pay:now');
+    expect(s.send).toHaveBeenCalledTimes(3);
   });
 
   it('answers known commands itself and passes everything else to the AI', async () => {

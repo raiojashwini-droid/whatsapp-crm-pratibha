@@ -18,6 +18,24 @@ export interface TelegramCommandRequest {
   chatId: string;
   isPrivate: boolean;
   command: TelegramCommand;
+  /** Set when a menu button was pressed. */
+  button?: { channelAccountId: string; callbackId: string };
+}
+
+const MENU = {
+  inline_keyboard: [
+    [
+      { text: 'Appointments', callback_data: 'menu:appointments' },
+      { text: 'Dues', callback_data: 'menu:dues' },
+      { text: 'Help', callback_data: 'menu:help' },
+    ],
+  ],
+};
+
+/** The command behind a menu button; other button data is not ours. */
+export function parseMenuButton(data: string | undefined): TelegramCommand | null {
+  const match = /^menu:(help|appointments|dues)$/.exec(data ?? '');
+  return match ? (match[1] as TelegramCommand) : null;
 }
 
 const MAX_LINES = 10;
@@ -147,10 +165,13 @@ async function duesText(
 
 export function createTelegramCommandHandler(
   getPrisma: () => PrismaClient,
-  telegram: Pick<TelegramDispatchService, 'sendAutomationMessage'>,
+  telegram: Pick<TelegramDispatchService, 'sendAutomationMessage' | 'answerCallback'>,
   clock: () => Date = () => new Date()
 ) {
-  return async ({ customerId, chatId, isPrivate, command }: TelegramCommandRequest) => {
+  return async ({ customerId, chatId, isPrivate, command, button }: TelegramCommandRequest) => {
+    if (button) {
+      await telegram.answerCallback(customerId, button.channelAccountId, button.callbackId);
+    }
     const prisma = getPrisma();
     let text = HELP;
     if (command !== 'help') {
@@ -161,6 +182,12 @@ export function createTelegramCommandHandler(
       else text = await appointmentsText(prisma, customerId, contact, clock());
     }
     // The sender refuses chats that sent /stop.
-    await telegram.sendAutomationMessage({ customerId, chatId, text, senderType: 'AI' });
+    await telegram.sendAutomationMessage({
+      customerId,
+      chatId,
+      text,
+      senderType: 'AI',
+      ...(isPrivate ? { replyMarkup: MENU } : {}),
+    });
   };
 }

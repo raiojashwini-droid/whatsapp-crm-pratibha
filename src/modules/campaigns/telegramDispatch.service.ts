@@ -2,6 +2,7 @@ import type { PrismaClient } from '@prisma/client';
 import {
   TelegramBotClient,
   TelegramBotError,
+  type TelegramInlineKeyboard,
 } from '../../common/services/telegramBotClient';
 import { decryptSecret } from '../../common/utils/crypto';
 import { sanitizeProviderErrorReason } from '../../common/utils/errorSanitizer';
@@ -619,6 +620,17 @@ export class TelegramDispatchService {
     await this.recalculateStats(prisma, campaign.id);
   }
 
+  /** Acknowledges a button press. Failing to do so only leaves a spinner on the button. */
+  async answerCallback(customerId: string, channelAccountId: string, callbackId: string): Promise<void> {
+    const account = await this.getPrisma().channelAccount.findFirst({
+      where: { id: channelAccountId, customerId, channelType: 'Telegram', status: 'connected' },
+      select: { botTokenEncrypted: true },
+    });
+    if (!account?.botTokenEncrypted) return;
+    const botToken = decryptSecret(account.botTokenEncrypted, this.env);
+    await this.telegramClient.answerCallbackQuery(botToken, callbackId).catch(() => false);
+  }
+
   /** One automation message to a private chat, kept in the inbox like any other. */
   async sendAutomationMessage(params: {
     customerId: string;
@@ -626,6 +638,7 @@ export class TelegramDispatchService {
     text: string;
     /** How the inbox labels it; command replies are automatic, not an agent's. */
     senderType?: 'Agent' | 'AI';
+    replyMarkup?: TelegramInlineKeyboard;
   }): Promise<TelegramRuleSendResult> {
     const prisma = this.getPrisma();
     const { customerId, chatId, text } = params;
@@ -666,7 +679,10 @@ export class TelegramDispatchService {
         }
       }
       try {
-        messageId = (await this.telegramClient.sendMessage(botToken, chatId, text)).messageId;
+        const sent = params.replyMarkup
+          ? await this.telegramClient.sendMessage(botToken, chatId, text, params.replyMarkup)
+          : await this.telegramClient.sendMessage(botToken, chatId, text);
+        messageId = sent.messageId;
       } catch (err) {
         const known = err instanceof TelegramBotError && err.telegramErrorCode !== undefined;
         const code = err instanceof TelegramBotError ? err.telegramErrorCode : undefined;

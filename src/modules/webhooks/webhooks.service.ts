@@ -3,7 +3,11 @@ import {
   parseTelegramLinkToken,
   verifyTelegramLinkToken,
 } from '../../common/utils/telegramLinkToken';
-import { parseTelegramCommand, type TelegramCommandRequest } from './telegramCommands';
+import {
+  parseMenuButton,
+  parseTelegramCommand,
+  type TelegramCommandRequest,
+} from './telegramCommands';
 import crypto from 'node:crypto';
 import type { Prisma, PrismaClient, TemplateCategory, TemplateStatus } from '@prisma/client';
 import { z } from 'zod';
@@ -1990,6 +1994,14 @@ export class WebhooksService {
 
     const telegramUpdateSchema = z.object({
       update_id: z.number().int(),
+      callback_query: z
+        .object({
+          id: z.string(),
+          data: z.string().optional(),
+          from: telegramChatUserSchema,
+          message: z.object({ chat: telegramChatUserSchema }).optional(),
+        })
+        .optional(),
       message: z
         .object({
           message_id: z.number().int().optional(),
@@ -2129,6 +2141,25 @@ export class WebhooksService {
         if (memberStatus === 'kicked' || memberStatus === 'left') {
           await markSubscriberOptedOut(chatId, `Telegram member status: ${memberStatus}`);
           action = 'blocked';
+        }
+      } else if (update.callback_query) {
+        const press = update.callback_query;
+        const command = parseMenuButton(press.data);
+        const chat = press.message?.chat;
+        const customer = (channelAccount as { customer?: { status?: string; deletedAt?: Date | null } })
+          .customer;
+        const active =
+          !customer?.deletedAt && (customer?.status === undefined || customer.status === 'Active');
+        if (command && chat && active && this.onTelegramCommand) {
+          chatId = String(chat.id);
+          // The contact behind the chat is looked up again for every press.
+          await this.onTelegramCommand({
+            customerId: channelAccount.customerId,
+            chatId,
+            isPrivate: chat.type === 'private' && String(press.from.id) === chatId,
+            command,
+            button: { channelAccountId: channelAccount.id, callbackId: press.id },
+          }).catch(() => {});
         }
       } else if (update.message?.text) {
         const text = update.message.text.trim();
