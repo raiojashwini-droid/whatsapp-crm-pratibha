@@ -103,6 +103,11 @@ function createDb() {
         return include?.conversation ? { ...m, conversation: conversations.find((c) => c.id === m.conversationId) } : m;
       },
       update: async ({ where, data }: Row) => Object.assign(messages.find((x) => x.id === where.id)!, data),
+      updateMany: async ({ where, data }: Row) => {
+        const hit = messages.filter((m) => matches(m, where));
+        hit.forEach((m) => Object.assign(m, data));
+        return { count: hit.length };
+      },
     },
     channelAccount: {
       findFirst: async ({ where, orderBy }: Row) => {

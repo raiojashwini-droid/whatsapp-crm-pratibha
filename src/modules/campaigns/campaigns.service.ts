@@ -1624,6 +1624,7 @@ export class CampaignsService {
         templateComponents,
         pricingCategory: campaign.template?.category ?? 'Marketing',
         campaignId: campaign.id,
+        campaignRecipientId: recipient.id,
         note: `Campaign: ${campaign.name}`,
       });
 
@@ -1825,6 +1826,8 @@ export class CampaignsService {
       data: {
         status: 'Pending',
         errorReason: null,
+        // A late webhook for the failed attempt must not mark the resend as Failed again.
+        externalMessageId: null,
       },
     });
 

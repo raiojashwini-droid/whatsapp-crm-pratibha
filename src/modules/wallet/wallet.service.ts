@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { PricingCategory, Prisma, PrismaClient } from '@prisma/client';
+import type { PaymentFollowUpReason, PricingCategory, Prisma, PrismaClient } from '@prisma/client';
 import {
   BadRequestError,
   ForbiddenError,
@@ -19,6 +19,25 @@ import type {
   WalletStatementQuery,
   WalletWebhookDto,
 } from './wallet.dto';
+import { createLogger } from '../../config/logger';
+import { HISTORY_FILTER, ledgerEntryType } from './ledgerEntry';
+
+/** A gateway payment result. Razorpay webhooks name no workspace: the order does. */
+export type GatewayPayment = Omit<WalletWebhookDto, 'customerId'> & { customerId?: string };
+
+/** A payment or gateway event that needs a person rather than a wallet change. */
+export interface FollowUpInput {
+  customerId: string | null;
+  orderReference: string | null;
+  paymentReference: string;
+  /** Refund or dispute id; the payment id otherwise. One item per reference and reason. */
+  eventReference: string;
+  amount: number;
+  currency: string;
+  reason: PaymentFollowUpReason;
+}
+
+const toPaise = (amount: number) => Math.round(amount * 100);
 
 export interface WalletActorContext {
   userId: string;
@@ -42,6 +61,8 @@ export type DeductForMessageResult =
       unitPrice: number;
       balanceAfter: number;
       alreadyCharged?: boolean;
+      /** Ledger key of this charge. Refunds must use it, not the key that was asked for. */
+      chargeKey?: string;
     }
   | {
       ok: false;
@@ -64,6 +85,38 @@ export interface RefundMessageDeductionResult {
   refunded: number;
   alreadyRefunded?: boolean;
   balanceAfter?: number;
+}
+
+export interface RefundLatestMessageChargeInput {
+  customerId: string;
+  messageId: string;
+  /** Refund only while the message still looks like this (checked under the customer row lock). */
+  expect: { status: 'queued' | 'failed'; externalMessageId?: string };
+  note: string;
+}
+
+/** Charge key of a WhatsApp message. Later charges of the same message add :r1, :r2, ... */
+export function messageChargeKey(messageId: string): string {
+  return `wa_msg_${messageId}`;
+}
+
+const MAX_CHARGES_PER_KEY = 1000;
+
+/**
+ * The newest charge made under a key. When that charge was refunded, `charge` is null and `key`
+ * is the next unused one. Call under the customer row lock.
+ */
+async function findLatestCharge(tx: Prisma.TransactionClient, baseKey: string) {
+  for (let n = 0; n < MAX_CHARGES_PER_KEY; n += 1) {
+    const key = n === 0 ? baseKey : `${baseKey}:r${n}`;
+    const charge = await tx.walletTransaction.findUnique({ where: { gatewayReference: key } });
+    if (!charge || charge.status !== 'Success') return { key, charge: null };
+    const refund = await tx.walletTransaction.findUnique({
+      where: { gatewayReference: `${key}:refund` },
+    });
+    if (!refund) return { key, charge };
+  }
+  throw new Error(`Too many charges recorded for ${baseKey}`);
 }
 
 export class WalletService {
@@ -207,6 +260,7 @@ export class WalletService {
     const prisma = this.getPrisma();
     const { startDate, endDate } = this.parseStatementDateBounds(query.dateFrom, query.dateTo);
     const where: Prisma.WalletTransactionWhereInput = {
+      ...HISTORY_FILTER,
       customerId,
       ...(query.type ? { type: query.type } : {}),
       ...(query.status ? { status: query.status } : {}),
@@ -247,6 +301,7 @@ export class WalletService {
         unitPrice: tx.unitPrice !== null ? Number(tx.unitPrice) : null,
         amount: Number(tx.amount),
         balanceAfter: Number(tx.balanceAfter),
+        entryType: ledgerEntryType(tx),
       })),
       meta: buildPaginationMeta(total, query.page, query.limit),
     };
@@ -272,7 +327,7 @@ export class WalletService {
     }
 
     const allRows = await prisma.walletTransaction.findMany({
-      where: { customerId },
+      where: { ...HISTORY_FILTER, customerId },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
 
@@ -314,6 +369,7 @@ export class WalletService {
         id: row.id,
         createdAt: (row.createdAt instanceof Date ? row.createdAt : new Date(row.createdAt)).toISOString(),
         type: row.type,
+        entryType: ledgerEntryType(row),
         category: row.category ?? null,
         quantity: row.quantity,
         unitPrice: row.unitPrice !== null ? Number(row.unitPrice) : null,
@@ -465,7 +521,20 @@ export class WalletService {
       throw new ForbiddenError('Workspace is not active for wallet recharge');
     }
 
+    if (dto.currency.toUpperCase() !== 'INR') {
+      throw new BadRequestError('The wallet can only be recharged in INR');
+    }
+    // Gateways charge whole paise, so a recharge amount cannot carry a fraction of one.
+    const paise = toPaise(dto.amount);
+    if (paise < 1 || Math.abs(dto.amount * 100 - paise) > 1e-6) {
+      throw new BadRequestError('Amount can have at most two decimal places');
+    }
+
     const hasRazorpay = Boolean(this.env.RAZORPAY_KEY_ID && this.env.RAZORPAY_KEY_SECRET);
+    // Only the webhook credits: without its secret a payment would be taken and never credited.
+    if (hasRazorpay && !this.razorpayWebhookSecret() && this.env.NODE_ENV !== 'test') {
+      throw new BadRequestError('RAZORPAY_WEBHOOK_SECRET is not configured');
+    }
     if (
       (dto.paymentMethod.toLowerCase() === 'razorpay' || this.env.NODE_ENV !== 'test') &&
       !hasRazorpay
@@ -479,7 +548,7 @@ export class WalletService {
       const auth = Buffer.from(
         `${this.env.RAZORPAY_KEY_ID}:${this.env.RAZORPAY_KEY_SECRET}`
       ).toString('base64');
-      const amountSubunits = Math.round(dto.amount * 100);
+      const amountSubunits = paise;
       const receipt = `rcg_${customerId.slice(0, 8)}_${Date.now()}`;
 
       const res = await this.fetchImpl('https://api.razorpay.com/v1/orders', {
@@ -513,23 +582,15 @@ export class WalletService {
       const normalizedCurrency = (orderPayload.currency || dto.currency).toUpperCase();
       const normalizedAmount = Number(dto.amount.toFixed(4));
 
-      if (
-        typeof (prisma as unknown as { walletTransaction?: { create?: unknown } })
-          .walletTransaction?.create === 'function'
-      ) {
-        await prisma.walletTransaction.create({
-          data: {
-            customerId,
-            type: 'Recharge',
-            amount: normalizedAmount.toFixed(4),
-            balanceAfter: customer.walletBalance ?? '0.0000',
-            status: 'Held',
-            paymentMethod: 'Razorpay',
-            gatewayReference: orderPayload.id,
-            note: `Pending Razorpay order (currency: ${normalizedCurrency})`,
-          },
-        });
-      }
+      await prisma.rechargeOrder.create({
+        data: {
+          customerId,
+          orderReference: orderPayload.id,
+          amount: normalizedAmount.toFixed(4),
+          currency: normalizedCurrency,
+          paymentMethod: 'Razorpay',
+        },
+      });
 
       return {
         gateway: 'razorpay',
@@ -549,23 +610,15 @@ export class WalletService {
     const simRef = `rcg_${crypto.randomUUID()}`;
     const simAmount = Number(dto.amount.toFixed(4));
     const simCurrency = dto.currency.toUpperCase();
-    if (
-      typeof (prisma as unknown as { walletTransaction?: { create?: unknown } })
-        .walletTransaction?.create === 'function'
-    ) {
-      await prisma.walletTransaction.create({
-        data: {
-          customerId,
-          type: 'Recharge',
-          amount: simAmount.toFixed(4),
-          balanceAfter: customer.walletBalance ?? '0.0000',
-          status: 'Held',
-          paymentMethod: dto.paymentMethod,
-          gatewayReference: simRef,
-          note: `Pending recharge order (currency: ${simCurrency})`,
-        },
-      });
-    }
+    await prisma.rechargeOrder.create({
+      data: {
+        customerId,
+        orderReference: simRef,
+        amount: simAmount.toFixed(4),
+        currency: simCurrency,
+        paymentMethod: dto.paymentMethod,
+      },
+    });
 
     return {
       gateway: 'simulated',
@@ -606,115 +659,80 @@ export class WalletService {
       throw new UnauthorizedError('Invalid Razorpay payment signature');
     }
 
-    const prisma = this.getPrisma();
-    const existingPayment = await prisma.walletTransaction.findUnique({
-      where: { gatewayReference: dto.razorpayPaymentId },
-    });
-    if (existingPayment) {
-      if (existingPayment.customerId !== customerId) {
-        throw new ForbiddenError('Payment does not belong to this workspace');
-      }
-      if (existingPayment.status === 'Success') {
-        return {
-          idempotent: true,
-          transaction: {
-            ...existingPayment,
-            amount: Number(existingPayment.amount),
-            balanceAfter: Number(existingPayment.balanceAfter),
-          },
-        };
-      }
-    }
-
-    const pendingOrder = await prisma.walletTransaction.findUnique({
-      where: { gatewayReference: dto.razorpayOrderId },
-    });
-
-    let verifiedAmount: number;
-    let verifiedCurrency: string;
-
-    if (pendingOrder) {
-      if (pendingOrder.customerId !== customerId) {
+    const order = await this.findRechargeOrder(this.getPrisma(), dto.razorpayOrderId);
+    if (order) {
+      if (order.customerId !== customerId) {
         throw new ForbiddenError('Recharge order does not belong to this workspace');
       }
-      if (pendingOrder.status === 'Success') {
-        return {
-          idempotent: true,
-          transaction: {
-            ...pendingOrder,
-            amount: Number(pendingOrder.amount),
-            balanceAfter: Number(pendingOrder.balanceAfter),
-          },
-        };
+      if (toPaise(order.amount) !== toPaise(dto.amount)) {
+        throw new BadRequestError('Payment amount does not match recharge order');
       }
-      if (pendingOrder.status === 'Failed') {
-        throw new BadRequestError('Recharge order has already failed');
+      if (order.currency.toUpperCase() !== dto.currency.toUpperCase()) {
+        throw new BadRequestError('Payment currency does not match recharge order');
       }
-
-      verifiedAmount = Number(pendingOrder.amount);
-      verifiedCurrency = this.extractCurrencyFromNote(pendingOrder.note) || 'INR';
-    } else if (this.env.RAZORPAY_KEY_ID && this.env.RAZORPAY_KEY_SECRET) {
-      const auth = Buffer.from(
-        `${this.env.RAZORPAY_KEY_ID}:${this.env.RAZORPAY_KEY_SECRET}`
-      ).toString('base64');
-      const orderRes = await this.fetchImpl(
-        `https://api.razorpay.com/v1/orders/${encodeURIComponent(dto.razorpayOrderId)}`,
-        {
-          method: 'GET',
-          signal: AbortSignal.timeout(15000),
-          headers: { Authorization: `Basic ${auth}` },
-        }
-      );
-      const orderData = (await orderRes.json().catch(() => ({}))) as {
-        id?: string;
-        amount?: number;
-        currency?: string;
-        notes?: { customerId?: string };
-      };
-      if (!orderRes.ok || !orderData.id || typeof orderData.amount !== 'number') {
-        throw new NotFoundError('Recharge order not found on Razorpay');
-      }
-      if (orderData.notes?.customerId && orderData.notes.customerId !== customerId) {
-        throw new ForbiddenError('Recharge order does not belong to this workspace');
-      }
-      verifiedAmount = Number((orderData.amount / 100).toFixed(4));
-      verifiedCurrency = (orderData.currency || 'INR').toUpperCase();
-    } else {
-      throw new NotFoundError('Pending recharge order not found');
     }
 
-    if (Math.abs(verifiedAmount - dto.amount) > 0.0001) {
-      throw new BadRequestError('Payment amount does not match recharge order');
-    }
-    if (verifiedCurrency !== dto.currency.toUpperCase()) {
-      throw new BadRequestError('Payment currency does not match recharge order');
-    }
-
-    return this.processWebhook({
-      customerId,
-      gatewayReference: dto.razorpayPaymentId,
-      orderId: dto.razorpayOrderId,
-      amount: verifiedAmount,
-      currency: verifiedCurrency,
-      paymentMethod: 'Razorpay',
-      status: 'Success',
-      note: `Razorpay order ${dto.razorpayOrderId}`,
-    });
+    // Report only. The wallet is credited by the signed webhook and by nothing else.
+    return this.getRechargeStatus(customerId, dto.razorpayOrderId, dto.razorpayPaymentId);
   }
 
-  verifyWebhookSignature(
-    rawPayload: string,
-    signatureHeader: string | undefined,
-    provider: 'generic' | 'razorpay' = 'generic'
-  ): void {
-    const secret =
-      provider === 'razorpay'
-        ? this.env.RAZORPAY_WEBHOOK_SECRET || this.env.WALLET_WEBHOOK_SECRET
-        : this.env.WALLET_WEBHOOK_SECRET || this.env.RAZORPAY_WEBHOOK_SECRET;
+  /** Where one of this workspace's recharges stands. Reads only. */
+  async getRechargeStatus(customerId: string, orderReference: string, paymentReference?: string) {
+    const prisma = this.getPrisma();
+    const owner = await this.findPaymentOwner(prisma, orderReference, paymentReference);
+    if (!owner) throw new NotFoundError('Recharge order not found');
+    if (owner !== customerId) {
+      throw new ForbiddenError('Recharge order does not belong to this workspace');
+    }
+
+    const needsReview = { status: 'needs_review' as const, transaction: null };
+    const open = { customerId, status: 'Open' as const };
+    if (
+      paymentReference &&
+      (await prisma.paymentFollowUp.findFirst({ where: { ...open, paymentReference } }))
+    ) {
+      return needsReview;
+    }
+
+    const credited = await prisma.walletTransaction.findFirst({
+      where: {
+        customerId,
+        status: 'Success',
+        type: 'Recharge',
+        note: { contains: `[order:${orderReference}]` },
+      },
+    });
+    if (credited) {
+      return {
+        status: 'credited' as const,
+        transaction: {
+          ...credited,
+          amount: Number(credited.amount),
+          balanceAfter: Number(credited.balanceAfter),
+        },
+      };
+    }
+
+    const record = await prisma.rechargeOrder.findUnique({ where: { orderReference } });
+    if (
+      record?.settledManuallyAt ||
+      (await prisma.paymentFollowUp.findFirst({ where: { ...open, orderReference } }))
+    ) {
+      return needsReview;
+    }
+    return { status: 'pending' as const, transaction: null };
+  }
+
+  private razorpayWebhookSecret(): string | undefined {
+    return this.env.RAZORPAY_WEBHOOK_SECRET;
+  }
+
+  verifyWebhookSignature(rawPayload: string, signatureHeader: string | undefined): void {
+    const secret = this.razorpayWebhookSecret();
 
     if (!secret) {
       if (this.env.NODE_ENV !== 'test') {
-        throw new ForbiddenError('WALLET_WEBHOOK_SECRET is not configured');
+        throw new ForbiddenError('RAZORPAY_WEBHOOK_SECRET is not configured');
       }
       return;
     }
@@ -740,264 +758,277 @@ export class WalletService {
     }
   }
 
-  async processWebhook(dto: WalletWebhookDto) {
-    const prisma = this.getPrisma();
-    const existingTx = await prisma.walletTransaction.findUnique({
-      where: { gatewayReference: dto.gatewayReference },
+  /**
+   * The order a payment must match: a RechargeOrder, or a recharge row from before that table
+   * existed (read only, never changed).
+   */
+  private async findRechargeOrder(
+    db: Pick<Prisma.TransactionClient, 'rechargeOrder' | 'walletTransaction'>,
+    orderReference: string
+  ) {
+    const order = await db.rechargeOrder.findUnique({ where: { orderReference } });
+    if (order) {
+      return {
+        record: order,
+        customerId: order.customerId,
+        amount: Number(order.amount),
+        currency: order.currency,
+        paymentMethod: order.paymentMethod,
+      };
+    }
+    const legacy = await db.walletTransaction.findUnique({
+      where: { gatewayReference: orderReference },
     });
+    if (!legacy || legacy.type !== 'Recharge' || legacy.status !== 'Held') return null;
+    return {
+      record: null,
+      customerId: legacy.customerId,
+      amount: Number(legacy.amount),
+      currency: this.extractCurrencyFromNote(legacy.note) || 'INR',
+      paymentMethod: legacy.paymentMethod ?? 'Razorpay',
+    };
+  }
 
-    if (existingTx) {
-      if (existingTx.customerId !== dto.customerId) {
-        throw new ForbiddenError('Payment reference belongs to another workspace');
-      }
-      if (
-        existingTx.status === 'Success' ||
-        (existingTx.status === 'Failed' && dto.status === 'Failed')
-      ) {
-        return {
-          idempotent: true,
-          transaction: {
-            ...existingTx,
-            amount: Number(existingTx.amount),
-            balanceAfter: Number(existingTx.balanceAfter),
-          },
-        };
-      }
+  /** The workspace a payment belongs to, from our own records and never from gateway notes. */
+  private async findPaymentOwner(
+    db: Pick<Prisma.TransactionClient, 'rechargeOrder' | 'walletTransaction'>,
+    orderReference: string,
+    paymentReference?: string
+  ): Promise<string | null> {
+    const order = await db.rechargeOrder.findUnique({ where: { orderReference } });
+    if (order) return order.customerId;
+    for (const gatewayReference of [orderReference, paymentReference]) {
+      if (!gatewayReference) continue;
+      const row = await db.walletTransaction.findUnique({ where: { gatewayReference } });
+      if (row?.type === 'Recharge') return row.customerId;
     }
+    const credited = await db.walletTransaction.findFirst({
+      where: { type: 'Recharge', note: { contains: `[order:${orderReference}]` } },
+    });
+    return credited?.customerId ?? null;
+  }
 
-    const pendingOrder = dto.orderId
-      ? await prisma.walletTransaction.findUnique({
-          where: { gatewayReference: dto.orderId },
-        })
-      : null;
+  private async recordFollowUp(
+    db: Pick<Prisma.TransactionClient, 'paymentFollowUp'>,
+    input: FollowUpInput
+  ) {
+    createLogger(this.env).warn(
+      { orderReference: input.orderReference, paymentReference: input.paymentReference },
+      `Payment needs follow-up: ${input.reason}`
+    );
+    await db.paymentFollowUp.upsert({
+      where: {
+        eventReference_reason: { eventReference: input.eventReference, reason: input.reason },
+      },
+      update: {},
+      create: { ...input, amount: input.amount.toFixed(4) },
+    });
+    return { idempotent: false, recorded: true, followUp: input.reason, transaction: null };
+  }
 
-    if (!pendingOrder && dto.orderId && typeof prisma.walletTransaction.findFirst === 'function') {
-      const completedOrderTx = await prisma.walletTransaction.findFirst({
-        where: {
-          customerId: dto.customerId,
-          status: 'Success',
-          note: { contains: `[order:${dto.orderId}]` },
-        },
-      });
-      if (completedOrderTx) {
-        return {
-          idempotent: true,
-          transaction: {
-            ...completedOrderTx,
-            amount: Number(completedOrderTx.amount),
-            balanceAfter: Number(completedOrderTx.balanceAfter),
-          },
-        };
-      }
-    }
+  /** A refund or dispute raised at the gateway. It is listed for a person; no money moves here. */
+  async recordPaymentEvent(event: Omit<FollowUpInput, 'customerId'>) {
+    const prisma = this.getPrisma();
+    const customerId = await this.findPaymentOwner(
+      prisma,
+      event.orderReference ?? event.paymentReference,
+      event.paymentReference
+    );
+    return this.recordFollowUp(prisma, { ...event, customerId });
+  }
 
-    if (pendingOrder && pendingOrder.customerId !== dto.customerId) {
+  /**
+   * Applies a signed gateway result. A success appends one Recharge row, and only if the paid
+   * amount and currency match the order. A payment that cannot be credited is recorded for
+   * follow-up instead of being refused, so the gateway does not keep retrying it.
+   */
+  async processWebhook(dto: GatewayPayment) {
+    const prisma = this.getPrisma();
+    const orderReference = dto.orderId ?? dto.gatewayReference;
+    const success = dto.status === 'Success';
+    const ignored = { idempotent: false, recorded: false, transaction: null };
+    const owner = await this.findPaymentOwner(prisma, orderReference, dto.gatewayReference);
+    if (owner && dto.customerId && owner !== dto.customerId) {
       throw new ForbiddenError('Recharge order belongs to another workspace');
     }
-    if (pendingOrder && pendingOrder.status === 'Success') {
-      return {
-        idempotent: true,
-        transaction: {
-          ...pendingOrder,
-          amount: Number(pendingOrder.amount),
-          balanceAfter: Number(pendingOrder.balanceAfter),
-        },
-      };
-    }
 
-    if (pendingOrder && dto.status === 'Success') {
-      const expectedAmount = Number(pendingOrder.amount);
-      if (Math.abs(expectedAmount - dto.amount) > 0.0001) {
-        throw new BadRequestError('Webhook payment amount does not match pending recharge order');
-      }
-      const expectedCurrency = this.extractCurrencyFromNote(pendingOrder.note);
-      if (expectedCurrency && dto.currency && expectedCurrency !== dto.currency.toUpperCase()) {
-        throw new BadRequestError('Webhook payment currency does not match pending recharge order');
-      }
-    }
-
-    if (dto.status === 'Failed') {
-      const customer = await prisma.customer.findFirst({
-        where: { id: dto.customerId, deletedAt: null },
-        select: { id: true, walletBalance: true },
+    const followUp = (
+      db: Pick<Prisma.TransactionClient, 'paymentFollowUp'>,
+      reason: PaymentFollowUpReason
+    ) =>
+      this.recordFollowUp(db, {
+        customerId: owner,
+        orderReference: dto.orderId ?? null,
+        paymentReference: dto.gatewayReference,
+        eventReference: dto.gatewayReference,
+        amount: dto.amount,
+        currency: (dto.currency ?? '').toUpperCase(),
+        reason,
       });
-      if (!customer) {
-        throw new NotFoundError('Customer workspace not found');
-      }
 
-      const failedTx = pendingOrder && pendingOrder.status === 'Held'
-        ? await prisma.walletTransaction.update({
-            where: { id: pendingOrder.id },
-            data: {
-              status: 'Failed',
-              balanceAfter: customer.walletBalance,
-              gatewayReference: dto.gatewayReference,
-              note: dto.note ?? 'Payment gateway reported failure',
-            },
-          })
-        : await prisma.walletTransaction.create({
-            data: {
-              customerId: dto.customerId,
-              type: 'Recharge',
-              amount: dto.amount.toFixed(4),
-              balanceAfter: customer.walletBalance,
-              status: 'Failed',
-              paymentMethod: dto.paymentMethod,
-              gatewayReference: dto.gatewayReference,
-              invoiceNumber: dto.invoiceNumber ?? null,
-              note: dto.note ?? 'Payment gateway reported failure',
-            },
-          });
-      return {
-        idempotent: false,
-        transaction: {
-          ...failedTx,
-          amount: Number(failedTx.amount),
-          balanceAfter: Number(failedTx.balanceAfter),
-        },
-      };
+    if (!owner) {
+      return success ? followUp(prisma, 'UnknownOrder') : ignored;
     }
 
-    const createdTx = await prisma.$transaction(async (tx) => {
-      const existingInTx = await tx.walletTransaction.findUnique({
-        where: { gatewayReference: dto.gatewayReference },
-      });
-      if (existingInTx && existingInTx.status === 'Success') {
-        return { idempotent: true, tx: existingInTx };
-      }
+    const asResult = <T extends { amount: unknown; balanceAfter: unknown }>(row: T) => ({
+      idempotent: true,
+      transaction: {
+        ...row,
+        amount: Number(row.amount),
+        balanceAfter: Number(row.balanceAfter),
+      },
+    });
 
-      const pendingOrderInTx = pendingOrder
-        ? await tx.walletTransaction.findUnique({
-            where: { id: pendingOrder.id },
-          })
-        : dto.orderId
-          ? await tx.walletTransaction.findUnique({
-              where: { gatewayReference: dto.orderId },
-            })
-          : null;
-      if (pendingOrderInTx && pendingOrderInTx.status === 'Success') {
-        return { idempotent: true, tx: pendingOrderInTx };
-      }
-      if (!pendingOrderInTx && dto.orderId && typeof tx.walletTransaction.findFirst === 'function') {
-        const completedOrderInTx = await tx.walletTransaction.findFirst({
-          where: {
-            customerId: dto.customerId,
-            status: 'Success',
-            note: { contains: `[order:${dto.orderId}]` },
-          },
-        });
-        if (completedOrderInTx) {
-          return { idempotent: true, tx: completedOrderInTx };
-        }
-      }
-      const activePendingOrder = pendingOrderInTx ?? pendingOrder;
-
-      let lockedBalance: string | number = 0;
+    return prisma.$transaction(async (tx) => {
+      // Every recharge decision for a workspace happens under this lock.
+      let balance: number | null = null;
       if (typeof tx.$queryRaw === 'function') {
-        const lockedRows = await tx.$queryRaw<Array<{ id: string; walletBalance: string }>>`
+        const rows = await tx.$queryRaw<Array<{ id: string; walletBalance: string }>>`
           SELECT "id", "walletBalance"
           FROM "Customer"
-          WHERE "id" = ${dto.customerId}::uuid AND "deletedAt" IS NULL
+          WHERE "id" = ${owner}::uuid AND "deletedAt" IS NULL
           FOR UPDATE
         `;
-        const locked = lockedRows[0];
-        if (!locked) {
-          throw new NotFoundError('Customer workspace not found');
-        }
-        lockedBalance = locked.walletBalance;
+        if (rows[0]) balance = Number(rows[0].walletBalance);
       } else {
         const found = await tx.customer.findFirst({
-          where: { id: dto.customerId, deletedAt: null },
+          where: { id: owner, deletedAt: null },
           select: { id: true, walletBalance: true },
         });
-        if (!found) {
-          throw new NotFoundError('Customer workspace not found');
+        if (found) balance = Number(found.walletBalance);
+      }
+
+      // The order is already credited: the same payment reported again, or a second one.
+      const alreadyCredited = async (row: {
+        gatewayReference: string | null;
+        amount: unknown;
+        balanceAfter: unknown;
+      }) => {
+        const samePaymentId =
+          row.gatewayReference === dto.gatewayReference ||
+          row.gatewayReference === `${dto.gatewayReference}:paid`;
+        if (success && !samePaymentId) await followUp(tx, 'SecondPayment');
+        return asResult(row);
+      };
+
+      const samePayment = await tx.walletTransaction.findUnique({
+        where: { gatewayReference: dto.gatewayReference },
+      });
+      if (samePayment) {
+        if (samePayment.customerId !== owner) {
+          throw new ForbiddenError('Payment reference belongs to another workspace');
         }
-        lockedBalance = Number(found.walletBalance);
+        if (samePayment.status === 'Success') return asResult(samePayment);
       }
 
-      const currentBalance = Number(lockedBalance);
-      const creditAmount = activePendingOrder ? Number(activePendingOrder.amount) : dto.amount;
-      const nextBalance = Number((currentBalance + creditAmount).toFixed(4));
-      if (!Number.isFinite(nextBalance) || nextBalance < 0) {
-        throw new BadRequestError('Invalid wallet balance calculation');
+      // Credits note their order, so this also covers rows written by earlier releases.
+      const orderMarker = `[order:${orderReference}]`;
+      const credited = await tx.walletTransaction.findFirst({
+        where: { customerId: owner, status: 'Success', note: { contains: orderMarker } },
+      });
+      if (credited) return alreadyCredited(credited);
+
+      const order = await this.findRechargeOrder(tx, orderReference);
+      if (order?.record?.status === 'Paid' && order.record.transactionId) {
+        const paid = await tx.walletTransaction.findUnique({
+          where: { id: order.record.transactionId },
+        });
+        if (paid) return alreadyCredited(paid);
       }
 
+      if (order?.record?.settledManuallyAt) {
+        const known = await tx.paymentFollowUp.findFirst({
+          where: { paymentReference: dto.gatewayReference },
+        });
+        if (success && !known) await followUp(tx, 'SecondPayment');
+        return { ...ignored, idempotent: true };
+      }
+
+      if (!success) {
+        if (!order) return ignored;
+        const attempts = (order.record?.failedAttempts ?? []) as Array<Record<string, string>>;
+        const seen = attempts.some((a) => a.reference === dto.gatewayReference);
+        if (!seen) {
+          const failedAttempts = [
+            ...attempts,
+            {
+              reference: dto.gatewayReference,
+              reason: dto.note ?? 'Payment gateway reported failure',
+              at: new Date().toISOString(),
+            },
+          ].slice(-50);
+          await tx.rechargeOrder.upsert({
+            where: { orderReference },
+            update: { failedAttempts },
+            create: {
+              customerId: owner,
+              orderReference,
+              amount: order.amount.toFixed(4),
+              currency: order.currency,
+              paymentMethod: order.paymentMethod,
+              failedAttempts,
+            },
+          });
+        }
+        return { idempotent: seen, recorded: true, transaction: null };
+      }
+
+      if (balance === null) return followUp(tx, 'WorkspaceUnavailable');
+      if (!order) return followUp(tx, 'UnknownOrder');
+      if (toPaise(order.amount) !== toPaise(dto.amount)) return followUp(tx, 'AmountMismatch');
+      if (dto.currency?.toUpperCase() !== order.currency.toUpperCase()) {
+        return followUp(tx, 'CurrencyMismatch');
+      }
+
+      const nextBalance = Number((balance + order.amount).toFixed(4));
       await tx.customer.update({
-        where: { id: dto.customerId },
+        where: { id: owner },
         data: { walletBalance: nextBalance.toFixed(4) },
       });
 
+      // The marker must survive the column limit: it is what stops a second credit.
       const baseNote = dto.note ?? `Wallet recharge via ${dto.paymentMethod}`;
-      const successNote =
-        dto.orderId && !baseNote.includes(`[order:${dto.orderId}]`)
-          ? `${baseNote} [order:${dto.orderId}]`.slice(0, 255)
-          : baseNote;
+      const note = baseNote.includes(orderMarker)
+        ? baseNote
+        : `${baseNote.slice(0, 254 - orderMarker.length)} ${orderMarker}`;
 
-      const txRecord =
-        activePendingOrder && activePendingOrder.status === 'Held'
-          ? await tx.walletTransaction.update({
-              where: { id: activePendingOrder.id },
-              data: {
-                status: 'Success',
-                balanceAfter: nextBalance.toFixed(4),
-                paymentMethod: dto.paymentMethod,
-                gatewayReference: dto.gatewayReference,
-                invoiceNumber:
-                  dto.invoiceNumber ?? `INV-${Date.now().toString().slice(-6)}`,
-                note: successNote,
-              },
-            })
-          : await tx.walletTransaction.create({
-              data: {
-                customerId: dto.customerId,
-                type: 'Recharge',
-                amount: creditAmount.toFixed(4),
-                balanceAfter: nextBalance.toFixed(4),
-                status: 'Success',
-                paymentMethod: dto.paymentMethod,
-                gatewayReference: dto.gatewayReference,
-                invoiceNumber:
-                  dto.invoiceNumber ?? `INV-${Date.now().toString().slice(-6)}`,
-                note: successNote,
-              },
-            });
+      const created = await tx.walletTransaction.create({
+        data: {
+          customerId: owner,
+          type: 'Recharge',
+          entryType: 'Recharge',
+          amount: order.amount.toFixed(4),
+          balanceAfter: nextBalance.toFixed(4),
+          status: 'Success',
+          paymentMethod: dto.paymentMethod,
+          // An old row may already hold this reference, and old rows are never renamed.
+          gatewayReference: samePayment ? `${dto.gatewayReference}:paid` : dto.gatewayReference,
+          invoiceNumber: dto.invoiceNumber ?? `INV-${Date.now().toString().slice(-6)}`,
+          note,
+        },
+      });
 
-      return { idempotent: false, tx: txRecord };
+      await tx.rechargeOrder.upsert({
+        where: { orderReference },
+        update: { status: 'Paid', transactionId: created.id },
+        create: {
+          customerId: owner,
+          orderReference,
+          amount: order.amount.toFixed(4),
+          currency: order.currency,
+          paymentMethod: order.paymentMethod,
+          status: 'Paid',
+          transactionId: created.id,
+        },
+      });
+
+      return { ...asResult(created), idempotent: false };
     });
-
-    return {
-      idempotent: createdTx.idempotent,
-      transaction: {
-        ...createdTx.tx,
-        amount: Number(createdTx.tx.amount),
-        balanceAfter: Number(createdTx.tx.balanceAfter),
-      },
-    };
   }
 
   async deductForMessage(input: DeductForMessageInput): Promise<DeductForMessageResult> {
     const prisma = this.getPrisma();
     const quantity = Math.max(1, input.quantity ?? 1);
-
-    if (
-      input.idempotencyKey &&
-      typeof (prisma as unknown as { walletTransaction?: { findUnique?: unknown } })
-        .walletTransaction?.findUnique === 'function'
-    ) {
-      const existingCharge = await prisma.walletTransaction.findUnique({
-        where: { gatewayReference: input.idempotencyKey },
-      });
-      if (existingCharge && existingCharge.status === 'Success') {
-        return {
-          ok: true,
-          deducted: Number(existingCharge.amount),
-          unitPrice: Number(existingCharge.unitPrice ?? 0),
-          balanceAfter: Number(existingCharge.balanceAfter),
-          alreadyCharged: true,
-        };
-      }
-    }
 
     const pricingRow =
       (await prisma.messagePricing.findUnique({ where: { category: input.category } })) ??
@@ -1006,7 +1037,7 @@ export class WalletService {
     const unitPrice = pricingRow ? Number(pricingRow.unitPrice) : 0;
     const totalCost = Number((unitPrice * quantity).toFixed(4));
 
-    if (totalCost <= 0) {
+    if (totalCost <= 0 && !input.idempotencyKey) {
       const cust = await prisma.customer.findFirst({
         where: { id: input.customerId, deletedAt: null },
         select: { walletBalance: true },
@@ -1034,8 +1065,6 @@ export class WalletService {
             walletBalance: Prisma.Decimal | string | number;
             reservedBalance: Prisma.Decimal | string | number;
             monthlySpend?: Prisma.Decimal | string | number;
-            monthlySpendCap?: Prisma.Decimal | string | number;
-            autoPauseOnZero?: boolean;
           }
         | undefined;
 
@@ -1046,11 +1075,9 @@ export class WalletService {
             walletBalance: string;
             reservedBalance: string;
             monthlySpend: string;
-            monthlySpendCap: string;
-            autoPauseOnZero: boolean;
           }>
         >`
-          SELECT "id", "walletBalance", "reservedBalance", "monthlySpend", "monthlySpendCap", "autoPauseOnZero"
+          SELECT "id", "walletBalance", "reservedBalance", "monthlySpend"
           FROM "Customer"
           WHERE "id" = ${input.customerId}::uuid AND "deletedAt" IS NULL
           FOR UPDATE
@@ -1072,18 +1099,40 @@ export class WalletService {
         };
       }
 
+      // Looked up under the lock, so parallel calls for one message charge it once. An unrefunded
+      // charge is reused (BullMQ retries); a refunded one gets the next key.
+      let chargeKey = input.idempotencyKey;
+      if (chargeKey && typeof tx.walletTransaction.findUnique === 'function') {
+        const latest = await findLatestCharge(tx, chargeKey);
+        chargeKey = latest.key;
+        if (latest.charge) {
+          return {
+            ok: true,
+            deducted: Number(latest.charge.amount),
+            unitPrice: Number(latest.charge.unitPrice ?? 0),
+            balanceAfter: Number(latest.charge.balanceAfter),
+            alreadyCharged: true,
+            chargeKey,
+          };
+        }
+      }
+
       const walletBalance = Number(lockedCustomer.walletBalance);
+      if (totalCost <= 0) {
+        return { ok: true, deducted: 0, unitPrice: 0, balanceAfter: walletBalance, chargeKey };
+      }
       const reservedBalance = Number(lockedCustomer.reservedBalance ?? 0);
       const availableBalance = Number((walletBalance - reservedBalance).toFixed(4));
       const monthlySpend = Number(lockedCustomer.monthlySpend ?? 0);
-      const autoPauseOnZero = lockedCustomer.autoPauseOnZero ?? true;
 
-      if (autoPauseOnZero && availableBalance < totalCost) {
+      // The balance never goes negative, whatever the workspace's autoPauseOnZero setting says.
+      if (availableBalance < totalCost) {
         await tx.walletTransaction.create({
           data: {
             customerId: input.customerId,
             campaignId: input.campaignId ?? null,
             type: 'Deduction',
+            entryType: 'Debit',
             category: input.category,
             quantity,
             unitPrice: unitPrice.toFixed(4),
@@ -1122,13 +1171,14 @@ export class WalletService {
           customerId: input.customerId,
           campaignId: input.campaignId ?? null,
           type: 'Deduction',
+          entryType: 'Debit',
           category: input.category,
           quantity,
           unitPrice: unitPrice.toFixed(4),
           amount: totalCost.toFixed(4),
           balanceAfter: nextBalance.toFixed(4),
           status: 'Success',
-          ...(input.idempotencyKey ? { gatewayReference: input.idempotencyKey } : {}),
+          ...(chargeKey ? { gatewayReference: chargeKey } : {}),
           note: input.note ?? `${input.category} WhatsApp message deduction`,
         },
       });
@@ -1138,6 +1188,7 @@ export class WalletService {
         deducted: totalCost,
         unitPrice,
         balanceAfter: nextBalance,
+        chargeKey,
       };
     });
   }
@@ -1210,6 +1261,7 @@ export class WalletService {
         data: {
           customerId: input.customerId,
           type: 'Credit',
+          entryType: 'Refund',
           category: 'LeadFinder_Search',
           quantity: 1,
           unitPrice: refundAmount.toFixed(4),
@@ -1236,23 +1288,6 @@ export class WalletService {
 
     const prisma = this.getPrisma();
     const refundRef = `${input.idempotencyKey}:refund`;
-
-    if (
-      typeof (prisma as unknown as { walletTransaction?: { findUnique?: unknown } })
-        .walletTransaction?.findUnique === 'function'
-    ) {
-      const existingRefund = await prisma.walletTransaction.findUnique({
-        where: { gatewayReference: refundRef },
-      });
-      if (existingRefund) {
-        return {
-          ok: true,
-          refunded: 0,
-          alreadyRefunded: true,
-          balanceAfter: Number(existingRefund.balanceAfter),
-        };
-      }
-    }
 
     return prisma.$transaction(async (tx) => {
       let lockedCustomer:
@@ -1288,6 +1323,20 @@ export class WalletService {
         return { ok: false, refunded: 0 };
       }
 
+      if (typeof tx.walletTransaction.findUnique === 'function') {
+        const existingRefund = await tx.walletTransaction.findUnique({
+          where: { gatewayReference: refundRef },
+        });
+        if (existingRefund) {
+          return {
+            ok: true,
+            refunded: 0,
+            alreadyRefunded: true,
+            balanceAfter: Number(existingRefund.balanceAfter),
+          };
+        }
+      }
+
       const currentBalance = Number(lockedCustomer.walletBalance);
       const currentMonthlySpend = Number(lockedCustomer.monthlySpend ?? 0);
       const nextBalance = Number((currentBalance + amount).toFixed(4));
@@ -1306,6 +1355,7 @@ export class WalletService {
           customerId: input.customerId,
           campaignId: input.campaignId ?? null,
           type: 'Credit',
+          entryType: 'Refund',
           category: input.category ?? null,
           quantity: 1,
           unitPrice: amount.toFixed(4),
@@ -1322,6 +1372,70 @@ export class WalletService {
         refunded: amount,
         balanceAfter: nextBalance,
       };
+    });
+  }
+
+  /**
+   * Appends a refund for the newest unrefunded charge of a message, if the message still matches
+   * `expect`. The check and the refund share the customer row lock that retry also takes, so a
+   * retry cannot slip in between them.
+   */
+  async refundLatestMessageCharge(
+    input: RefundLatestMessageChargeInput
+  ): Promise<{ refunded: number }> {
+    return this.getPrisma().$transaction(async (tx) => {
+      if (typeof tx.$queryRaw === 'function') {
+        await tx.$queryRaw`SELECT "id" FROM "Customer" WHERE "id" = ${input.customerId}::uuid FOR UPDATE`;
+      }
+
+      const message = await tx.message.findFirst({
+        where: { id: input.messageId, customerId: input.customerId },
+        select: { status: true, externalMessageId: true },
+      });
+      if (!message || message.status !== input.expect.status) return { refunded: 0 };
+      if (
+        input.expect.externalMessageId !== undefined &&
+        message.externalMessageId !== input.expect.externalMessageId
+      ) {
+        return { refunded: 0 };
+      }
+
+      const { key, charge } = await findLatestCharge(tx, messageChargeKey(input.messageId));
+      if (!charge) return { refunded: 0 };
+      const amount = Number(charge.amount);
+      if (!(amount > 0)) return { refunded: 0 };
+
+      const customer = await tx.customer.findFirst({
+        where: { id: input.customerId },
+        select: { walletBalance: true, monthlySpend: true },
+      });
+      if (!customer) return { refunded: 0 };
+      const nextBalance = Number((Number(customer.walletBalance) + amount).toFixed(4));
+
+      await tx.customer.update({
+        where: { id: input.customerId },
+        data: {
+          walletBalance: nextBalance.toFixed(4),
+          monthlySpend: Math.max(0, Number(customer.monthlySpend) - amount).toFixed(4),
+        },
+      });
+      await tx.walletTransaction.create({
+        data: {
+          customerId: input.customerId,
+          campaignId: charge.campaignId,
+          type: 'Credit',
+          entryType: 'Refund',
+          category: charge.category,
+          quantity: 1,
+          unitPrice: amount.toFixed(4),
+          amount: amount.toFixed(4),
+          balanceAfter: nextBalance.toFixed(4),
+          status: 'Success',
+          gatewayReference: `${key}:refund`,
+          note: input.note.slice(0, 255),
+        },
+      });
+      return { refunded: amount };
     });
   }
 }

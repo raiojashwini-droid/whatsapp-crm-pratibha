@@ -160,6 +160,11 @@ function createMockPrisma() {
         Object.assign(found, data);
         return found;
       },
+      updateMany: async ({ where, data }: { where: { id: string; status: string }; data: Record<string, unknown> }) => {
+        const hit = messages.filter((m) => m.id === where.id && m.status === where.status);
+        hit.forEach((m) => Object.assign(m, data));
+        return { count: hit.length };
+      },
     },
     whatsAppTemplate: {
       findMany: async ({ where }: { where: { customerId?: string; deletedAt: null } }) =>

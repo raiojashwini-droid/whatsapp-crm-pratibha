@@ -34,11 +34,17 @@ function setup() {
         return { ...row };
       },
       findFirst: async ({ where }: Row) => messages.find((m) => m.id === where.id) ?? null,
+      updateMany: async ({ where, data }: Row) => {
+        const hit = messages.filter((m) => m.id === where.id && m.status === where.status);
+        hit.forEach((m) => Object.assign(m, data));
+        return { count: hit.length };
+      },
       findUnique: async ({ where }: Row) => {
         const row = messages.find((m) => m.id === where.id);
         return row ? { ...row, conversation } : null;
       },
     },
+    $transaction: (fn: (tx: unknown) => unknown): unknown => fn(db),
   } as unknown as PrismaClient;
 
   let failNext = true;

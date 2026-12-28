@@ -1,7 +1,13 @@
 import type { Request, Response } from 'express';
+import { z } from 'zod';
 import { UnauthorizedError } from '../../common/errors/AppError';
 import { sendSuccess } from '../../common/responses/apiResponse';
-import { adjustBillingDtoSchema, updatePricingDtoSchema } from './billing.dto';
+import {
+  adjustBillingDtoSchema,
+  listFollowUpsQuerySchema,
+  resolveFollowUpDtoSchema,
+  updatePricingDtoSchema,
+} from './billing.dto';
 import type { BillingActorContext, BillingService } from './billing.service';
 
 function getBillingActor(req: Request): BillingActorContext {
@@ -28,6 +34,18 @@ export class BillingController {
     const dto = adjustBillingDtoSchema.parse(req.body);
     const tx = await this.billingService.adjustBalance(dto, actor);
     sendSuccess(res, tx, 201);
+  };
+
+  listFollowUps = async (req: Request, res: Response): Promise<void> => {
+    const { status } = listFollowUpsQuerySchema.parse(req.query);
+    sendSuccess(res, await this.billingService.listFollowUps(status));
+  };
+
+  resolveFollowUp = async (req: Request, res: Response): Promise<void> => {
+    const actor = getBillingActor(req);
+    const id = z.string().uuid().parse(req.params.id);
+    const dto = resolveFollowUpDtoSchema.parse(req.body);
+    sendSuccess(res, await this.billingService.resolveFollowUp(id, dto, actor));
   };
 
   updatePricing = async (req: Request, res: Response): Promise<void> => {

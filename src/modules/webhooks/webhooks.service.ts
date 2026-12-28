@@ -20,6 +20,8 @@ import { isWhatsAppUserId } from '../../common/utils/whatsappRecipient';
 import { deriveTelegramWebhookSecret } from '../../common/utils/telegramWebhook';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
+import { createLogger } from '../../config/logger';
+import { WalletService } from '../wallet/wallet.service';
 import { enqueueMetaWebhookEventJob } from '../../queues';
 import { realtimeEmitter } from '../../realtime/socket';
 import { upsertSharedLeadSafe } from '../leads/sharedLead.utils';
@@ -1552,6 +1554,25 @@ export class WebhooksService {
               void this.writeBack?.status(channelAccount.customerId, st.id, nextStatus);
             }
 
+            // Checked on the message's current state, not on msgUpdate.count, so a redelivered or
+            // retried event still refunds a charge that an earlier run missed. Delivered and read
+            // messages never become 'failed'.
+            if (nextStatus === 'failed') {
+              try {
+                await this.refundFailedMessage(channelAccount.customerId, st.id);
+              } catch (err) {
+                createLogger(this.env).error(
+                  {
+                    err: err instanceof Error ? err.message : String(err),
+                    customerId: channelAccount.customerId,
+                    externalMessageId: st.id,
+                  },
+                  'Wallet refund failed for WhatsApp message'
+                );
+                deferredError = deferredError ?? err;
+              }
+            }
+
             if (
               typeof (prisma as unknown as { campaignRecipient?: unknown }).campaignRecipient ===
               'object'
@@ -1679,6 +1700,23 @@ export class WebhooksService {
       processedInstagramMessages,
       processedTemplateUpdates,
     };
+  }
+
+  private async refundFailedMessage(customerId: string, externalMessageId: string): Promise<void> {
+    const prisma = this.getPrisma();
+    // Partial test doubles without a ledger have nothing to refund.
+    if (!prisma.walletTransaction || typeof prisma.message.findFirst !== 'function') return;
+    const message = await prisma.message.findFirst({
+      where: { customerId, externalMessageId, status: 'failed' },
+      select: { id: true },
+    });
+    if (!message) return;
+    await new WalletService(this.getPrisma, this.env).refundLatestMessageCharge({
+      customerId,
+      messageId: message.id,
+      expect: { status: 'failed', externalMessageId },
+      note: `Refund for WhatsApp message Meta reported as failed (${message.id})`,
+    });
   }
 
   private mapTemplateStatusEvent(eventName: string): {

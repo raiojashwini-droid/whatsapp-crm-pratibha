@@ -7,7 +7,6 @@ import {
   rechargeIntentDtoSchema,
   updateWalletAutomationDtoSchema,
   walletStatementQuerySchema,
-  walletWebhookDtoSchema,
 } from './wallet.dto';
 import type { WalletService } from './wallet.service';
 
@@ -19,6 +18,21 @@ function requireTenantId(req: Request): string {
     throw new ForbiddenError('Tenant workspace context is required');
   }
   return req.tenantCustomerId;
+}
+
+interface RazorpayEntity {
+  id?: string;
+  order_id?: string | null;
+  payment_id?: string;
+  amount?: number;
+  currency?: string;
+  status?: string;
+  error_description?: string;
+}
+
+interface RazorpayEvent {
+  event?: string;
+  payload?: Partial<Record<'payment' | 'order' | 'refund' | 'dispute', { entity?: RazorpayEntity }>>;
 }
 
 export class WalletController {
@@ -81,69 +95,68 @@ export class WalletController {
     sendSuccess(res, result);
   };
 
+  getRechargeStatus = async (req: Request, res: Response): Promise<void> => {
+    const customerId = requireTenantId(req);
+    const orderReference = String(req.params.orderReference ?? '').slice(0, 191);
+    sendSuccess(res, await this.walletService.getRechargeStatus(customerId, orderReference));
+  };
+
   handleWebhook = async (req: Request, res: Response): Promise<void> => {
-    const rawBodyBuf = (req as Request & { rawBody?: Buffer }).rawBody;
-    const rawBody = rawBodyBuf ? rawBodyBuf.toString('utf8') : JSON.stringify(req.body ?? {});
-
-    const razorpaySig = req.get('x-razorpay-signature');
-    const genericSig = req.get('x-webhook-signature');
-
-    if (razorpaySig) {
-      this.walletService.verifyWebhookSignature(rawBody, razorpaySig, 'razorpay');
-      const rzpBody = req.body as {
-        event?: string;
-        payload?: {
-          payment?: {
-            entity?: {
-              id?: string;
-              order_id?: string;
-              amount?: number;
-              currency?: string;
-              status?: string;
-              error_description?: string;
-              notes?: { customerId?: string };
-            };
-          };
-          order?: {
-            entity?: {
-              id?: string;
-              notes?: { customerId?: string };
-            };
-          };
-        };
-      };
-      const entity = rzpBody?.payload?.payment?.entity;
-      const resolvedCustomerId =
-        entity?.notes?.customerId || rzpBody?.payload?.order?.entity?.notes?.customerId;
-      const resolvedOrderId = entity?.order_id || rzpBody?.payload?.order?.entity?.id;
-      if (entity?.id && resolvedCustomerId && typeof entity.amount === 'number') {
-        const eventName = rzpBody.event || 'payment.captured';
-        if (eventName !== 'payment.captured' && eventName !== 'order.paid' && eventName !== 'payment.failed') {
-          sendSuccess(res, { received: true, ignored: true, event: eventName });
-          return;
-        }
-        const isFailed = eventName === 'payment.failed' || entity.status === 'failed';
-        const result = await this.walletService.processWebhook({
-          customerId: resolvedCustomerId,
-          gatewayReference: entity.id,
-          ...(resolvedOrderId ? { orderId: resolvedOrderId } : {}),
-          amount: Number((entity.amount / 100).toFixed(4)),
-          ...(entity.currency ? { currency: entity.currency.toUpperCase() } : {}),
-          paymentMethod: 'Razorpay',
-          status: isFailed ? 'Failed' : 'Success',
-          note: isFailed && entity.error_description
-            ? `Razorpay payment.failed: ${entity.error_description}`.slice(0, 255)
-            : `Razorpay webhook (${eventName})`,
-        });
-        sendSuccess(res, result);
-        return;
-      }
-    } else {
-      this.walletService.verifyWebhookSignature(rawBody, genericSig, 'generic');
+    // The signature covers the exact bytes sent, so a body that was not captured cannot be checked.
+    const rawBody = (req as Request & { rawBody?: Buffer }).rawBody?.toString('utf8');
+    if (rawBody === undefined) {
+      throw new UnauthorizedError('Webhook body must be JSON');
     }
 
-    const dto = walletWebhookDtoSchema.parse(req.body);
-    const result = await this.walletService.processWebhook(dto);
-    sendSuccess(res, result);
+    this.walletService.verifyWebhookSignature(rawBody, req.get('x-razorpay-signature'));
+    await this.handleRazorpayEvent(req.body as RazorpayEvent, res);
   };
+
+  /** Every signed event is answered with 200 once handled or recorded, so it is not retried. */
+  private async handleRazorpayEvent(body: RazorpayEvent, res: Response): Promise<unknown> {
+    const event = body?.event ?? '';
+    const payment = body?.payload?.payment?.entity;
+    const ignore = () => sendSuccess(res, { received: true, ignored: true, event });
+    const rupees = (paise: number) => Number((paise / 100).toFixed(4));
+
+    if (event === 'order.paid' || event === 'payment.captured' || event === 'payment.failed') {
+      if (!payment?.id || typeof payment.amount !== 'number') return ignore();
+      const failed = event === 'payment.failed' || payment.status === 'failed';
+      if (!failed && payment.status && payment.status !== 'captured') return ignore();
+      const orderId = payment.order_id || body.payload?.order?.entity?.id;
+      const result = await this.walletService.processWebhook({
+        gatewayReference: payment.id,
+        ...(orderId ? { orderId } : {}),
+        amount: rupees(payment.amount),
+        ...(payment.currency ? { currency: payment.currency.toUpperCase() } : {}),
+        paymentMethod: 'Razorpay',
+        status: failed ? 'Failed' : 'Success',
+        note:
+          failed && payment.error_description
+            ? `Razorpay payment.failed: ${payment.error_description}`.slice(0, 255)
+            : `Razorpay webhook (${event})`,
+      });
+      return sendSuccess(res, result);
+    }
+
+    if (event === 'refund.processed' || event === 'payment.dispute.created') {
+      const refunded = event === 'refund.processed';
+      const entity = refunded
+        ? body.payload?.refund?.entity
+        : body.payload?.dispute?.entity;
+      const paymentId = entity?.payment_id || payment?.id;
+      if (!entity?.id || !paymentId || typeof entity.amount !== 'number') return ignore();
+      const result = await this.walletService.recordPaymentEvent({
+        orderReference: payment?.order_id || null,
+        paymentReference: paymentId,
+        eventReference: entity.id,
+        amount: rupees(entity.amount),
+        currency: (entity.currency || payment?.currency || 'INR').toUpperCase(),
+        reason: refunded ? 'Refunded' : 'Disputed',
+      });
+      return sendSuccess(res, result);
+    }
+
+    return ignore();
+  }
 }

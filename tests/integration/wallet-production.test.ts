@@ -3,6 +3,7 @@ import type { PrismaClient } from '@prisma/client';
 import express from 'express';
 import pino from 'pino';
 import request from 'supertest';
+import { fakeFollowUps, fakeRechargeOrders } from '../helpers/fakeRechargeOrders';
 import { describe, expect, it } from 'vitest';
 import { ACTIVE_ROLES, DASHBOARD_TIERS } from '../../src/common/constants/roles';
 import { signAccessToken } from '../../src/common/utils/jwt';
@@ -136,6 +137,8 @@ function createWalletHarness(envOverride = testEnv) {
     messageQuotaReservation: {
       count: async () => 0,
     },
+    rechargeOrder: fakeRechargeOrders(),
+    paymentFollowUp: fakeFollowUps(),
     walletTransaction: {
       findMany: async ({
         where = {},
@@ -276,9 +279,10 @@ describe('Wallet & Billing Production Readiness (INR, Razorpay, Pagination, Stat
         currency: 'INR',
       });
     expect(verifyRes.status).toBe(200);
-    expect(Number(customers[0]!.walletBalance)).toBe(300);
+    expect(verifyRes.body.data.status).toBe('pending');
+    expect(Number(customers[0]!.walletBalance)).toBe(50);
 
-    // Duplicate Razorpay webhook must be idempotent (never double-credit)
+    // The webhook credits, and a redelivery must not (never double-credit)
     const webhookPayload = JSON.stringify({
       event: 'payment.captured',
       payload: {
@@ -305,7 +309,13 @@ describe('Wallet & Billing Production Readiness (INR, Razorpay, Pagination, Stat
       .set('x-razorpay-signature', webhookSig)
       .send(webhookPayload);
     expect(dupWebhookRes.status).toBe(200);
-    expect(dupWebhookRes.body.data.idempotent).toBe(true);
+    expect(dupWebhookRes.body.data.idempotent).toBe(false);
+    const redelivered = await request(app)
+      .post('/api/v1/wallet/webhook')
+      .set('Content-Type', 'application/json')
+      .set('x-razorpay-signature', webhookSig)
+      .send(webhookPayload);
+    expect(redelivered.body.data.idempotent).toBe(true);
     expect(Number(customers[0]!.walletBalance)).toBe(300);
 
     // Invalid webhook signature must be rejected

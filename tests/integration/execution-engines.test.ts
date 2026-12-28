@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { PrismaClient } from '@prisma/client';
 import request from 'supertest';
+import { fakeFollowUps, fakeRechargeOrders } from '../helpers/fakeRechargeOrders';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/app';
 import { ACTIVE_ROLES, DASHBOARD_TIERS } from '../../src/common/constants/roles';
@@ -339,10 +340,14 @@ function createEngineMockPrisma() {
       },
       updateMany: async () => ({ count: 0 }),
     },
+    rechargeOrder: fakeRechargeOrders(),
+    paymentFollowUp: fakeFollowUps(),
     walletTransaction: {
       findUnique: async ({ where }: { where: { gatewayReference: string } }) =>
         walletTransactions.find((t) => t.gatewayReference === where.gatewayReference) ?? null,
       findMany: async () => walletTransactions,
+      findFirst: async ({ where }: { where: { note?: { contains: string } } }) =>
+        walletTransactions.find((t) => String(t.note).includes(where.note?.contains ?? '')) ?? null,
       create: async ({ data }: { data: Record<string, unknown> }) => {
         const created = {
           id: `tx-${walletTransactions.length + 1}`,
@@ -799,7 +804,8 @@ describe('Execution Engines Integration (WhatsApp, Wallet, OpenAI, Automations, 
       });
 
     expect(verifyRes.status).toBe(200);
-    expect(verifyRes.body.data.transaction.balanceAfter).toBe(35);
+    expect(verifyRes.body.data.status).toBe('pending');
+    expect(Number(store.customers[0].walletBalance)).toBe(10);
 
     // Drain balance below unit price and verify dispatch fails gracefully
     store.customers[0].walletBalance = '0.1000';

@@ -278,7 +278,7 @@ export function buildOpenApiSpec(env: Pick<AppEnv, 'PORT' | 'API_PREFIX'>) {
       [`${env.API_PREFIX}/wallet/webhook`]: {
         post: {
           tags: ['Wallet'],
-          summary: 'Verified payment gateway webhook',
+          summary: 'Razorpay webhook (x-razorpay-signature)',
           responses: { '200': { description: 'Webhook processed idempotently' }, '401': { description: 'Invalid signature' } },
         },
       },

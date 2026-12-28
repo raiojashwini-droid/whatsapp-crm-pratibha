@@ -253,6 +253,19 @@ export class QuotaService {
       .catch(() => {});
   }
 
+  /**
+   * A message that failed after the provider accepted it still holds a Consumed reservation, which
+   * would let its retry skip the quota check. Release it so reserve() checks again.
+   */
+  async releaseForRetry(messageId: string): Promise<void> {
+    const prisma = this.getPrisma();
+    if (!this.supported(prisma)) return;
+    await prisma.messageQuotaReservation.updateMany({
+      where: { messageId, status: 'Consumed' },
+      data: { status: 'Released' },
+    });
+  }
+
   /** Throws QuotaExceededError when a message cannot be admitted. */
   async assertReserved(customerId: string, messageId: string): Promise<QuotaUsage> {
     const res = await this.reserve(customerId, messageId);

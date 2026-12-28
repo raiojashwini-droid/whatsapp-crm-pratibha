@@ -9,6 +9,13 @@ import { decryptSecret } from '../../common/utils/crypto';
 import { isWhatsAppUserId } from '../../common/utils/whatsappRecipient';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
+import { createLogger } from '../../config/logger';
+import { WalletService } from '../wallet/wallet.service';
+import {
+  INBOX_RETRY_MARKER,
+  findCampaignLink,
+  syncCampaignRecipient,
+} from '../campaigns/campaignRecipientSync';
 import { enqueueMessageJob } from '../../queues';
 import { realtimeEmitter } from '../../realtime/socket';
 import { normalizeLeadPhoneE164 } from '../leads/sharedLead.utils';
@@ -754,7 +761,7 @@ export class ConversationsService {
     // Retry on the real channel of the message (Telegram must not go through WhatsApp or its quota).
     const retryConv = await prisma.conversation.findFirst({
       where: { id: msg.conversationId, customerId: msg.customerId },
-      select: { channel: true, lastInboundAt: true },
+      select: { channel: true, lastInboundAt: true, externalContactId: true },
     });
     const retryChannel = retryConv?.channel ?? 'WhatsApp';
     // A template is resent as the same template, which is allowed outside the 24h window.
@@ -766,18 +773,121 @@ export class ConversationsService {
     }
     if (retryConv && !isWaTemplate) assertReplyWindowOpen({ ...retryConv, channel: retryChannel });
 
-    if (retryChannel === 'WhatsApp') {
-      // A retry re-uses the message id, so an existing reservation is never charged twice.
-      await this.quotaService.assertReserved(msg.customerId, msg.id);
+    // Claim failed -> queued under the customer row lock that refunds take, so a double click
+    // creates one job and a retry never interleaves with a refund.
+    const claimed = await prisma.$transaction(async (tx) => {
+      if (typeof tx.$queryRaw === 'function') {
+        await tx.$queryRaw`SELECT "id" FROM "Customer" WHERE "id" = ${msg.customerId}::uuid FOR UPDATE`;
+      }
+      const current = await tx.message.findFirst({
+        where: { id: msg.id, customerId: msg.customerId },
+      });
+      if (current?.status !== 'failed') return null;
+      const previous = {
+        externalMessageId: current.externalMessageId,
+        errorReason: current.errorReason,
+      };
+      if (previous.externalMessageId) {
+        createLogger(this.env).info(
+          { messageId: msg.id, externalMessageId: previous.externalMessageId },
+          'Clearing external message id before retry'
+        );
+      }
+      // A campaign message takes its recipient with it, so campaign "retry failed" cannot send
+      // the same thing a second time, and this cannot resend what the campaign already resent.
+      const link =
+        retryChannel === 'WhatsApp'
+          ? await findCampaignLink(tx, {
+              ...current,
+              externalContactId: retryConv?.externalContactId,
+            })
+          : null;
+      if (link) {
+        const claim = await tx.campaignRecipient.updateMany({
+          where: {
+            id: link.campaignRecipientId,
+            customerId: msg.customerId,
+            OR: [
+              { status: 'Failed' },
+              ...(previous.externalMessageId
+                ? [{ status: 'Sent' as const, externalMessageId: previous.externalMessageId }]
+                : []),
+            ],
+          },
+          data: { status: 'Pending', errorReason: INBOX_RETRY_MARKER, externalMessageId: null },
+        });
+        if (claim.count !== 1) {
+          throw new BadRequestError(
+            'This campaign recipient has already been retried or sent. Refresh the campaign.'
+          );
+        }
+      }
+      // The old provider id is cleared so a late 'failed' webhook for it cannot touch this retry.
+      const res = await tx.message.updateMany({
+        where: { id: msg.id, status: 'failed' },
+        data: {
+          status: 'queued',
+          errorReason: null,
+          externalMessageId: null,
+          ...(link
+            ? {
+                metadata: {
+                  ...((current.metadata as Record<string, unknown> | null) ?? {}),
+                  ...link,
+                } as Prisma.InputJsonValue,
+              }
+            : {}),
+        },
+      });
+      return res.count === 1 ? previous : null;
+    });
+    if (!claimed) {
+      throw new BadRequestError('Only failed messages can be retried');
     }
 
-    const retried = await prisma.message.update({
-      where: { id: msg.id },
-      data: {
-        status: 'queued',
-        errorReason: null,
-      },
-    });
+    if (retryChannel === 'WhatsApp') {
+      try {
+        // A retry re-uses the message id, so an existing reservation is never charged twice.
+        await this.quotaService.releaseForRetry?.(msg.id);
+        await this.quotaService.assertReserved(msg.customerId, msg.id);
+      } catch (err) {
+        // Not admitted: nothing will be sent, so refund any open charge and put the failure back.
+        await new WalletService(this.getPrisma, this.env)
+          .refundLatestMessageCharge({
+            customerId: msg.customerId,
+            messageId: msg.id,
+            expect: { status: 'queued' },
+            note: `Refund for unsent outbound WhatsApp message (${msg.id})`,
+          })
+          .catch((refundErr: unknown) => {
+            createLogger(this.env).error(
+              {
+                err: refundErr instanceof Error ? refundErr.message : String(refundErr),
+                customerId: msg.customerId,
+                messageId: msg.id,
+              },
+              'Wallet refund failed for WhatsApp message'
+            );
+          });
+        await prisma.message.update({
+          where: { id: msg.id },
+          data: { status: 'failed', ...claimed },
+        });
+        await syncCampaignRecipient(prisma, msg.id).catch((syncErr: unknown) => {
+          createLogger(this.env).error(
+            {
+              err: syncErr instanceof Error ? syncErr.message : String(syncErr),
+              customerId: msg.customerId,
+              messageId: msg.id,
+            },
+            'Campaign recipient sync failed'
+          );
+        });
+        throw err;
+      }
+    }
+
+    const retried = { ...msg, status: 'queued' as const, errorReason: null, externalMessageId: null };
     realtimeEmitter.emitToTenant(msg.customerId, 'conversation:message', retried);
     enqueueMessageJob({
       customerId: msg.customerId,
