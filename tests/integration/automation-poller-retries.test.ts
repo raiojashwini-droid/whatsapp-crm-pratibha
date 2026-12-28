@@ -84,6 +84,17 @@ describe('automation poller retries', () => {
     expect(executions).toHaveLength(3);
   });
 
+  it('does not send a permanently refused message again', async () => {
+    const { service, executions, sendDirectMessage } = setup(async () => ({
+      ok: false,
+      retryable: false,
+      errorReason: 'Recipient is not on WhatsApp',
+    }));
+    await poll(service, '10:00', 300);
+    expect(sendDirectMessage).toHaveBeenCalledTimes(1);
+    expect(executions[0]!.reason).toBe('Recipient is not on WhatsApp (not retried)');
+  });
+
   it('counts a thrown send as a failed attempt', async () => {
     const { service, sendDirectMessage } = setup(async () => {
       throw new Error('boom');

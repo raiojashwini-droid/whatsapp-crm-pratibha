@@ -453,6 +453,10 @@ const MAX_SEND_ATTEMPTS = 3;
 const SEND_RETRY_GAP_MS = 60 * 60 * 1000;
 /** Left on an attempt whose outcome was never recorded; it is not retried, so it cannot send twice. */
 const SEND_STARTED = 'Send started, result not recorded';
+/** Ends the logged reason of a permanent failure, which the minute poller must not send again. */
+const NOT_RETRIED = ' (not retried)';
+const loggedFailure = (reason: string, permanent: boolean): string =>
+  permanent ? reason.slice(0, 255 - NOT_RETRIED.length) + NOT_RETRIED : reason.slice(0, 255);
 const TELEGRAM_UNCONFIRMED = 'Telegram delivery not confirmed; not retried';
 
 const isTelegramRule = (rule: { conditions?: unknown }) =>
@@ -1522,7 +1526,12 @@ export class AutomationsService {
       const retryAfter = (params.now ?? new Date()).getTime() - retryGap;
       if (
         failures.length >= MAX_SEND_ATTEMPTS ||
-        failures.some((f) => f.reason === SEND_STARTED || f.executedAt.getTime() > retryAfter)
+        failures.some(
+          (f) =>
+            f.reason === SEND_STARTED ||
+            f.reason?.endsWith(NOT_RETRIED) ||
+            f.executedAt.getTime() > retryAfter
+        )
       ) {
         return { status: 'Skipped', reason: 'Retry limit reached or waiting to retry' };
       }
@@ -1779,7 +1788,9 @@ export class AutomationsService {
 
       if (!res.ok) {
         execStatus = 'Failed';
-        execReason = (res.errorReason || 'WhatsApp dispatch failed').slice(0, 255);
+        // A template that cannot be filled (!built.ok) fails the same way every time.
+        const permanent = !built.ok || ('retryable' in res && res.retryable === false);
+        execReason = loggedFailure(res.errorReason || 'WhatsApp dispatch failed', polled && permanent);
       } else if ('messageId' in res && res.messageId) {
         await this.options.writeBack?.link(params.customerId, res.messageId, {
           appointmentId: params.appointmentId,
@@ -1924,7 +1935,7 @@ export class AutomationsService {
       ? 'Telegram message dispatched'
       : 'unconfirmed' in result && result.unconfirmed
         ? TELEGRAM_UNCONFIRMED
-        : result.errorReason.slice(0, 255);
+        : loggedFailure(result.errorReason, polled && 'retryable' in result && result.retryable === false);
     await prisma.automationExecution.update({
       where: { id: attempt.id },
       data: { status, reason },
