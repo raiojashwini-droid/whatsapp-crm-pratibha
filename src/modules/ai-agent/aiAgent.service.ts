@@ -398,9 +398,27 @@ export class AiAgentService {
     await this.mutateSettings(customerId, (current) => ({ ...current, ...patch(current) }));
   }
 
+  /** A provider that is not installed is refused, unless it is just the saved value sent back. */
+  private async assertProvidersInstalled(
+    customerId: string,
+    dto: z.infer<typeof upsertAiAgentDtoSchema>
+  ): Promise<void> {
+    const missing = (['selectedProvider', 'fallbackProvider'] as const).filter((field) => {
+      const id = dto[field];
+      return id && !this.providerRegistry.hasProvider(id);
+    });
+    if (!missing.length) return;
+    const saved = await this.getPrisma().aiAgentConfig.findUnique({ where: { customerId } });
+    const added = missing.find((field) => saved?.[field] !== dto[field]);
+    if (added) {
+      throw new BadRequestError(`AI provider "${dto[added]}" is not installed. Choose ChatGPT.`);
+    }
+  }
+
   async upsertConfig(dto: z.infer<typeof upsertAiAgentDtoSchema>, actor: AiActorContext) {
     const prisma = this.getPrisma();
     const customerId = this.resolveCustomerId(dto.customerId, actor);
+    await this.assertProvidersInstalled(customerId, dto);
 
     // settings are merged key-by-key (clients send partial settings) and server-managed
     // evaluation data can never be overwritten or dropped through this endpoint.
@@ -862,7 +880,12 @@ export class AiAgentService {
       return { generated: false as const, reason: 'AI_AGENT_DISABLED' };
     }
 
-    const primaryProvider = ((config?.selectedProvider as AiProviderId | undefined) || 'chatgpt');
+    const savedProvider = (config?.selectedProvider as AiProviderId | undefined) || 'chatgpt';
+    // Settings saved before the check above may name a provider that is not installed.
+    const providerSwapped = savedProvider === 'gemini' || savedProvider === 'claude'
+      ? !this.providerRegistry.hasProvider?.(savedProvider)
+      : false;
+    const primaryProvider: AiProviderId = providerSwapped ? 'chatgpt' : savedProvider;
     const apiKey = this.resolveGlobalProviderApiKey(primaryProvider);
 
     if (!apiKey) {
@@ -971,7 +994,8 @@ export class AiAgentService {
     const request = {
       messages,
       apiKey,
-      model: settingsObj.model,
+      // A model name saved for another provider means nothing to this one.
+      model: providerSwapped ? undefined : settingsObj.model,
       temperature: settingsObj.temperature,
     };
     // Tools act for the person in a chat, so there are none without a conversation.

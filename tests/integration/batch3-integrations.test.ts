@@ -230,8 +230,8 @@ describe('Batch 3: AI Agent, Integrations, Google & Instagram', () => {
       .set('Authorization', `Bearer ${adminToken}`)
       .send({
         agentEnabled: true,
-        selectedProvider: 'gemini',
-        providerApiKey: 'AIzaSyDummyKeyForTest123456',
+        selectedProvider: 'chatgpt',
+        providerApiKey: 'sk-test-dummy-key-123456',
       });
     expect(putRes.status).toBe(200);
     expect(putRes.body.data.providerCredentialsEncrypted).toBeUndefined();
