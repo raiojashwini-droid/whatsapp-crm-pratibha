@@ -78,8 +78,27 @@ export function getAuthSecrets(env: AppEnv = getEnv()): AuthSecrets {
   };
 }
 
+function normalizeRawEnv(rawEnv: NodeJS.ProcessEnv): Record<string, string | undefined> {
+  const normalized: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(rawEnv)) {
+    if (typeof value === 'string' && value.trim() === '') {
+      continue;
+    }
+    normalized[key] = value;
+  }
+  return normalized;
+}
+
 export function parseEnv(rawEnv: NodeJS.ProcessEnv): AppEnv {
-  return envSchema.parse(rawEnv);
+  const result = envSchema.safeParse(normalizeRawEnv(rawEnv));
+  if (!result.success) {
+    const details = result.error.issues
+      .map((issue) => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
+      .join('; ');
+    console.error(`Environment validation failed: ${details}`);
+    throw result.error;
+  }
+  return result.data;
 }
 
 let cachedEnv: AppEnv | null = null;
