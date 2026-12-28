@@ -121,6 +121,9 @@ import {
   type usageQuerySchema,
 } from './aiEvaluation';
 
+/** Marks the reply log entry that carried the AI disclosure. */
+const DISCLOSURE_SENT = 'Disclosure sent';
+
 export const upsertAiAgentDtoSchema = z
   .object({
     customerId: z.string().uuid().optional(),
@@ -1446,6 +1449,32 @@ export class AiAgentService {
     }
   }
 
+  /**
+   * The workspace's AI disclosure, when this conversation has not been shown it yet. Null when it is
+   * switched off, has no text, or the log cannot tell whether it was already sent.
+   */
+  private async pendingDisclosure(customerId: string, conversationId: string): Promise<string | null> {
+    try {
+      const settings = await this.readSettings(customerId);
+      const text =
+        typeof settings.disclosureBannerText === 'string' ? settings.disclosureBannerText.trim() : '';
+      if (settings.disclosuresEnabled === false || !text || !conversationId) return null;
+      const shown = await this.getPrisma().aiActivityLog.findFirst({
+        where: {
+          customerId,
+          conversationId,
+          activityType: 'AutoReply',
+          status: 'Success',
+          details: { contains: DISCLOSURE_SENT },
+        },
+        select: { id: true },
+      });
+      return shown ? null : text;
+    } catch {
+      return null;
+    }
+  }
+
   async handleInboundWhatsAppMessage(payload: InboundMessageHookPayload): Promise<void> {
     if (payload.aiPaused || payload.optedOut) return;
 
@@ -1501,12 +1530,15 @@ export class AiAgentService {
       typeof (prisma as unknown as { aiActivityLog?: { create?: unknown } }).aiActivityLog
         ?.create === 'function';
 
+    const disclosure = await this.pendingDisclosure(payload.customerId, payload.conversationId);
+    const reply = disclosure ? `${disclosure}\n\n${generated.reply}` : generated.reply;
+
     try {
       const dispatched = await this.whatsappDispatch.sendDirectMessage({
         customerId: payload.customerId,
         phone: payload.fromPhone,
         type: 'text',
-        body: generated.reply,
+        body: reply,
         pricingCategory: 'Service',
         note: `AI Auto-Reply (${generated.provider})`,
       });
@@ -1524,7 +1556,7 @@ export class AiAgentService {
               conversationId: payload.conversationId ?? null,
               provider: generated.provider,
               activityType: 'AutoReply',
-              details: `Model: ${generated.model} | Tokens: ${generated.promptTokens}+${generated.completionTokens}`,
+              details: `Model: ${generated.model} | Tokens: ${generated.promptTokens}+${generated.completionTokens}${disclosure ? ` | ${DISCLOSURE_SENT}` : ''}`,
               status: 'Success',
               tokenCostUsd: generated.estimatedCostUsd.toFixed(4),
             },
@@ -1624,8 +1656,11 @@ export class AiAgentService {
       typeof (prisma as unknown as { aiActivityLog?: { create?: unknown } }).aiActivityLog
         ?.create === 'function';
 
+    const disclosure = await this.pendingDisclosure(payload.customerId, payload.conversationId);
+    const reply = disclosure ? `${disclosure}\n\n${generated.reply}` : generated.reply;
+
     try {
-      const sent = await this.telegramClient.sendMessage(botToken, payload.chatId, generated.reply);
+      const sent = await this.telegramClient.sendMessage(botToken, payload.chatId, reply);
       await this.trackDeliveredTurn(payload.customerId, payload.conversationId, generated);
 
       if (
@@ -1642,7 +1677,7 @@ export class AiAgentService {
               origin: 'CRM_API',
               externalMessageId: `tg-out:${payload.channelAccountId}:${sent.messageId}`,
               messageType: 'text',
-              body: generated.reply,
+              body: reply,
               providerTimestamp: now,
               status: 'sent',
             },
@@ -1652,7 +1687,7 @@ export class AiAgentService {
           .update({
             where: { id: payload.conversationId },
             data: {
-              lastMessagePreview: generated.reply.slice(0, 255),
+              lastMessagePreview: reply.slice(0, 255),
               lastMessageAt: now,
             },
           })
@@ -1673,7 +1708,7 @@ export class AiAgentService {
               conversationId: payload.conversationId ?? null,
               provider: generated.provider,
               activityType: 'AutoReply',
-              details: `Telegram (${generated.model}) | Tokens: ${generated.promptTokens}+${generated.completionTokens}`,
+              details: `Telegram (${generated.model}) | Tokens: ${generated.promptTokens}+${generated.completionTokens}${disclosure ? ` | ${DISCLOSURE_SENT}` : ''}`,
               status: 'Success',
               tokenCostUsd: generated.estimatedCostUsd.toFixed(4),
             },
