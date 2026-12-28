@@ -1,7 +1,7 @@
 import { applyNewLeadSettings } from '../leads/leadAutomation';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
-import { isGoogleDataSource } from '../../common/constants/googleData';
+import { isGoogleDataSource, SCRAPER_PLACE_ID_SOURCE } from '../../common/constants/googleData';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../../common/errors/AppError';
 import { encryptSecret } from '../../common/utils/crypto';
 import { buildCsv, parseCsv } from '../../common/utils/csv';
@@ -87,9 +87,12 @@ export const importBusinessesDtoSchema = z
 
 export const updateBusinessStatusDtoSchema = z
   .object({
-    status: z.enum(['Extracted', 'Contacted', 'Qualified', 'Imported', 'Archived']),
+    status: z.enum(['Extracted', 'Contacted', 'Qualified', 'Imported', 'Archived']).optional(),
+    ownerUserId: z.string().uuid().nullable().optional(),
+    notes: z.string().trim().max(2000).nullable().optional(),
   })
-  .strict();
+  .strict()
+  .refine((v) => Object.values(v).some((x) => x !== undefined), 'Nothing to update');
 
 export interface ParsedGoBusinessRow {
   name: string;
@@ -116,6 +119,11 @@ export interface GoogleServiceOptions {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** The Places details API takes a Place ID, not the scraper's numeric cid or 0x..:0x.. data id. */
+function validPlaceId(raw: string): string | null {
+  return /^(?=.*[A-Za-z])[A-Za-z0-9_-]{10,128}$/.test(raw) && !/^0x/i.test(raw) ? raw : null;
 }
 
 function extractFirstEmail(raw: string | undefined): string | null {
@@ -162,7 +170,7 @@ export function parseGoScraperCsv(csvText: string): ParsedGoBusinessRow[] {
     const rawRating = Number.parseFloat(col(row, 'review_rating'));
     const rawReviews = Number.parseInt(col(row, 'review_count'), 10);
     const { city, country } = parseCompleteAddressJson(col(row, 'complete_address'));
-    const placeId = col(row, 'place_id') || col(row, 'cid') || null;
+    const placeId = validPlaceId(col(row, 'place_id'));
 
     results.push({
       name: title.slice(0, 191),
@@ -173,7 +181,7 @@ export function parseGoScraperCsv(csvText: string): ParsedGoBusinessRow[] {
       address: col(row, 'address') ? col(row, 'address').slice(0, 255) : null,
       city,
       country,
-      placeId: placeId ? placeId.slice(0, 128) : null,
+      placeId,
       rating: Number.isFinite(rawRating) && rawRating >= 0 && rawRating <= 5 ? Number(rawRating.toFixed(2)) : null,
       reviewCount: Number.isFinite(rawReviews) && rawReviews >= 0 ? rawReviews : 0,
     });
@@ -749,7 +757,8 @@ export class GoogleService {
         keywords: [combinedQuery],
         lang: 'en',
         depth: dto.depth ?? 5,
-        email: dto.extractEmails ?? true,
+        // LF-2: only the Place ID is kept, so crawling websites for emails is wasted time.
+        email: false,
         maxTimeSec: this.env.GOOGLE_SCRAPER_MAX_TIME_SEC ?? 180,
       });
       externalJobId = created.id;
@@ -864,79 +873,23 @@ export class GoogleService {
       const parsedRows = parseGoScraperCsv(csvText);
 
       let savedCount = 0;
-      for (const row of parsedRows) {
-        if (row.placeId) {
-          await prisma.googleExtractedBusiness.upsert({
-            where: {
-              customerId_placeId: {
-                customerId: data.customerId,
-                placeId: row.placeId,
-              },
-            },
-            update: {
-              searchId: data.searchId,
-              name: row.name,
-              category: row.category,
-              phone: row.phone,
-              email: row.email,
-              website: row.website,
-              address: row.address,
-              city: row.city,
-              country: row.country,
-              rating: row.rating !== null ? row.rating.toFixed(2) : null,
-              reviewCount: row.reviewCount,
-            },
-            create: {
-              customerId: data.customerId,
-              searchId: data.searchId,
-              name: row.name,
-              category: row.category,
-              phone: row.phone,
-              email: row.email,
-              website: row.website,
-              address: row.address,
-              city: row.city,
-              country: row.country,
-              placeId: row.placeId,
-              rating: row.rating !== null ? row.rating.toFixed(2) : null,
-              reviewCount: row.reviewCount,
-              source: 'Google Maps Scraper',
-              status: 'Extracted',
-            },
-          });
-          savedCount += 1;
-        } else {
-          const dup = await prisma.googleExtractedBusiness.findFirst({
-            where: {
-              customerId: data.customerId,
-              name: row.name,
-              address: row.address,
-            },
-            select: { id: true },
-          });
-          if (!dup) {
-            await prisma.googleExtractedBusiness.create({
-              data: {
-                customerId: data.customerId,
-                searchId: data.searchId,
-                name: row.name,
-                category: row.category,
-                phone: row.phone,
-                email: row.email,
-                website: row.website,
-                address: row.address,
-                city: row.city,
-                country: row.country,
-                placeId: null,
-                rating: row.rating !== null ? row.rating.toFixed(2) : null,
-                reviewCount: row.reviewCount,
-                source: 'Google Maps Scraper',
-                status: 'Extracted',
-              },
-            });
-            savedCount += 1;
-          }
-        }
+      for (const { placeId } of parsedRows) {
+        // LF-2: keep only the Place ID; a row without a usable one is skipped.
+        if (!placeId) continue;
+        await prisma.googleExtractedBusiness.upsert({
+          where: { customerId_placeId: { customerId: data.customerId, placeId } },
+          // An existing row keeps its data; it is only linked to the latest search.
+          update: { searchId: data.searchId },
+          create: {
+            customerId: data.customerId,
+            searchId: data.searchId,
+            name: placeId,
+            placeId,
+            source: SCRAPER_PLACE_ID_SOURCE,
+            status: 'Extracted',
+          },
+        });
+        savedCount += 1;
       }
 
       await prisma.googlePlacesSearch.updateMany({
@@ -1115,6 +1068,10 @@ export class GoogleService {
         rating: biz.rating !== null ? Number(biz.rating) : null,
       },
       liveDetails,
+      // No key means no Google call and therefore no charge.
+      ...(biz.placeId && !this.env.GOOGLE_PLACES_API_KEY && isGoogleDataSource(biz.source)
+        ? { detailsMessage: 'Details cannot be opened because the Google Places API key is not set. You were not charged.' }
+        : {}),
       attribution: 'Powered by Google',
     };
   }
@@ -1133,9 +1090,16 @@ export class GoogleService {
     if (!existing) {
       throw new NotFoundError('Business record not found');
     }
+    if (dto.ownerUserId) {
+      const owner = await prisma.user.findFirst({
+        where: { id: dto.ownerUserId, customerId, deletedAt: null },
+        select: { id: true },
+      });
+      if (!owner) throw new BadRequestError('Owner must be a user of this workspace');
+    }
     return prisma.googleExtractedBusiness.update({
       where: { id: existing.id },
-      data: { status: dto.status },
+      data: { status: dto.status, ownerUserId: dto.ownerUserId, notes: dto.notes },
     });
   }
 
@@ -1169,7 +1133,9 @@ export class GoogleService {
       },
     });
 
-    const hasOfficialPlacesRecords = businesses.some((b) => b.source === 'Google Places API');
+    const hasOfficialPlacesRecords = businesses.some(
+      (b) => b.source !== 'Google Maps Scraper' && isGoogleDataSource(b.source)
+    );
     if (
       hasOfficialPlacesRecords &&
       (!dto.optInRecorded || !dto.optInText || dto.optInText.trim().length < 5)

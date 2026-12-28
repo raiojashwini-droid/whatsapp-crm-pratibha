@@ -16,7 +16,7 @@ export interface CreateAutomationsRouterOptions {
 
 export function createAutomationsRouter(options: CreateAutomationsRouterOptions = {}): Router {
   const env = options.env ?? getEnv();
-  const automationsService = options.automationsService ?? new AutomationsService(getPrismaClient);
+  const automationsService = options.automationsService ?? new AutomationsService(getPrismaClient, undefined, { env });
   const controller = new AutomationsController(automationsService);
   const authenticate = createAuthenticateJwt(env);
 

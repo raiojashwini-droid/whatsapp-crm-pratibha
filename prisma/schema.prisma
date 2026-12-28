@@ -342,6 +342,7 @@ model Customer {
   integrationLicense      IntegrationLicense?
   contactGroups           ContactGroup[]
   contactGroupMembers     ContactGroupMember[]
+  contactDateFields     ContactDateField[]
 
   @@index([status, deletedAt])
   @@index([subscriptionExpiresAt])
@@ -557,12 +558,30 @@ model Contact {
   memberships     ContactMembership[]
   scheduledJobs   ScheduledAutomationJob[]
   groupMemberships ContactGroupMember[]
+  dateFields       ContactDateField[]
 
   @@index([customerId, phone])
   @@index([customerId, email])
   @@index([customerId, externalId])
   @@index([customerId, telegramChatId])
   @@index([customerId, deletedAt])
+}
+
+/// A date the workspace defines itself (such as "Insurance date"), used by custom reminders.
+model ContactDateField {
+  id         String   @id @default(uuid()) @db.Uuid
+  customerId String   @db.Uuid
+  contactId  String   @db.Uuid
+  label      String   @db.VarChar(64)
+  value      DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  contact  Contact  @relation(fields: [contactId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@unique([contactId, label])
+  @@index([customerId, label])
 }
 
 model ContactOrder {
@@ -1298,6 +1317,8 @@ model GoogleExtractedBusiness {
   source      String   @default("Google Places") @db.VarChar(64)
   status      String   @default("Extracted") @db.VarChar(32)
   extractedAt DateTime @default(now())
+  ownerUserId String?  @db.Uuid
+  notes       String?  @db.Text
 
   customer Customer            @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   search   GooglePlacesSearch? @relation(fields: [searchId], references: [id], onDelete: SetNull, onUpdate: Cascade)

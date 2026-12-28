@@ -26,6 +26,11 @@ export interface TransportRequest {
   headers: Record<string, string>;
   timeoutMs: number;
   maxBytes: number;
+  /** Defaults to GET without a body. */
+  method?: string;
+  body?: string;
+  /** Hard limit for the whole exchange, on top of the idle timeout. */
+  deadlineMs?: number;
 }
 export interface TransportResponse {
   status: number;
@@ -207,8 +212,11 @@ export const nodeTransport: PageTransport = (req) =>
         hostname: req.url.hostname.replace(/^\[|\]$/g, ''),
         port: req.url.port || undefined,
         path: `${req.url.pathname}${req.url.search}`,
-        method: 'GET',
-        headers: req.headers,
+        method: req.method ?? 'GET',
+        headers:
+          req.body === undefined
+            ? req.headers
+            : { ...req.headers, 'Content-Length': String(Buffer.byteLength(req.body)) },
         timeout: req.timeoutMs,
         // Pin the connection to the address that was validated.
         lookup: (_host: string, options: unknown, cb: (...args: unknown[]) => void) => {
@@ -255,7 +263,14 @@ export const nodeTransport: PageTransport = (req) =>
       finish(() => reject(new PageFetchError('The website took too long to respond')));
     });
     request.on('error', () => finish(() => reject(new PageFetchError('The website could not be reached'))));
-    request.end();
+    if (req.deadlineMs) {
+      const timer = setTimeout(() => {
+        request.destroy();
+        finish(() => reject(new PageFetchError('The website took too long to respond')));
+      }, req.deadlineMs);
+      request.on('close', () => clearTimeout(timer));
+    }
+    request.end(req.body);
   });
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -267,6 +282,38 @@ function decodeBody(body: Buffer, contentType: string): string {
   } catch {
     return new TextDecoder('utf-8').decode(body);
   }
+}
+
+export interface PublicRequestOptions {
+  method: string;
+  headers?: Record<string, string>;
+  body?: string;
+  transport?: PageTransport;
+  lookup?: HostLookup;
+  timeoutMs?: number;
+  maxBytes?: number;
+}
+
+/**
+ * One SSRF-hardened call to a public API or webhook, with the same address checks and pinning
+ * as fetchPublicPage. Redirects are never followed: the 3xx status is returned to the caller.
+ */
+export async function safePublicRequest(rawUrl: string, options: PublicRequestOptions): Promise<{ status: number }> {
+  const url = parsePublicUrl(rawUrl);
+  const target = await resolvePublicAddress(url, options.lookup ?? defaultLookup);
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const res = await (options.transport ?? nodeTransport)({
+    url,
+    address: target.address,
+    family: target.family,
+    method: options.method,
+    body: options.body,
+    timeoutMs,
+    deadlineMs: timeoutMs,
+    maxBytes: options.maxBytes ?? 64 * 1024,
+    headers: { 'User-Agent': 'WhatsAppCRM-Workflow/1.0', ...options.headers, Host: url.host },
+  });
+  return { status: res.status };
 }
 
 export async function fetchPublicPage(rawUrl: string, options: FetchPublicPageOptions = {}): Promise<FetchedPage> {

@@ -3,6 +3,11 @@ import {
   parseTelegramLinkToken,
   verifyTelegramLinkToken,
 } from '../../common/utils/telegramLinkToken';
+import {
+  parseMenuButton,
+  parseTelegramCommand,
+  type TelegramCommandRequest,
+} from './telegramCommands';
 import crypto from 'node:crypto';
 import type { Prisma, PrismaClient, TemplateCategory, TemplateStatus } from '@prisma/client';
 import { z } from 'zod';
@@ -372,9 +377,16 @@ interface LinkedContact {
   channel: string;
   leadId: string | null;
   telegramChatId: string | null;
+  phone: string;
 }
 
-const LINKED_CONTACT_SELECT = { id: true, channel: true, leadId: true, telegramChatId: true } as const;
+const LINKED_CONTACT_SELECT = {
+  id: true,
+  channel: true,
+  leadId: true,
+  telegramChatId: true,
+  phone: true,
+} as const;
 
 export class WebhooksService {
   private async findLinkedContact(customerId: string, chatId: string): Promise<LinkedContact | null> {
@@ -443,7 +455,11 @@ export class WebhooksService {
 
   private onInboundMessage?: (payload: InboundMessageHookPayload) => Promise<void>;
   private onInboundTelegramMessage?: (payload: InboundTelegramMessageHookPayload) => Promise<void>;
-  private onInboundReply?: (payload: { customerId: string; phone: string }) => Promise<void>;
+  private onInboundReply?: (payload: {
+    customerId: string;
+    phone: string;
+    channel?: 'Telegram';
+  }) => Promise<void>;
   private onMetaLeadGen?: (payload: MetaLeadGenHookPayload) => Promise<void>;
   private onInstagramComment?: (payload: InstagramCommentHookPayload) => Promise<void>;
   private onInstagramMessage?: (payload: InstagramMessageHookPayload) => Promise<void>;
@@ -470,8 +486,14 @@ export class WebhooksService {
     this.onInboundTelegramMessage = handler;
   }
 
+  private onTelegramCommand?: (request: TelegramCommandRequest) => Promise<void>;
+
+  setTelegramCommandHandler(handler: (request: TelegramCommandRequest) => Promise<void>): void {
+    this.onTelegramCommand = handler;
+  }
+
   setInboundReplyHandler(
-    handler: (payload: { customerId: string; phone: string }) => Promise<void>
+    handler: NonNullable<WebhooksService['onInboundReply']>
   ): void {
     this.onInboundReply = handler;
   }
@@ -2010,6 +2032,14 @@ export class WebhooksService {
 
     const telegramUpdateSchema = z.object({
       update_id: z.number().int(),
+      callback_query: z
+        .object({
+          id: z.string(),
+          data: z.string().optional(),
+          from: telegramChatUserSchema,
+          message: z.object({ chat: telegramChatUserSchema }).optional(),
+        })
+        .optional(),
       message: z
         .object({
           message_id: z.number().int().optional(),
@@ -2150,6 +2180,25 @@ export class WebhooksService {
           await markSubscriberOptedOut(chatId, `Telegram member status: ${memberStatus}`);
           action = 'blocked';
         }
+      } else if (update.callback_query) {
+        const press = update.callback_query;
+        const command = parseMenuButton(press.data);
+        const chat = press.message?.chat;
+        const customer = (channelAccount as { customer?: { status?: string; deletedAt?: Date | null } })
+          .customer;
+        const active =
+          !customer?.deletedAt && (customer?.status === undefined || customer.status === 'Active');
+        if (command && chat && active && this.onTelegramCommand) {
+          chatId = String(chat.id);
+          // The contact behind the chat is looked up again for every press.
+          await this.onTelegramCommand({
+            customerId: channelAccount.customerId,
+            chatId,
+            isPrivate: chat.type === 'private' && String(press.from.id) === chatId,
+            command,
+            button: { channelAccountId: channelAccount.id, callbackId: press.id },
+          }).catch(() => {});
+        }
       } else if (update.message?.text) {
         const text = update.message.text.trim();
         chatId = String(update.message.chat.id);
@@ -2170,7 +2219,12 @@ export class WebhooksService {
           let isInvalidOptInPayload = false;
           // Personal link for an existing contact: accepted only for this workspace and unused.
           let linkContact: LinkedContact | null = null;
-          if (startParam.startsWith('c_')) {
+          // A contact is only ever linked to a private chat, never to a group or channel.
+          const chatType = update.message.chat.type;
+          const isPrivateChat = chatType ? chatType === 'private' : !chatId.startsWith('-');
+          if (startParam.startsWith('c_') && !isPrivateChat) {
+            isInvalidOptInPayload = true;
+          } else if (startParam.startsWith('c_')) {
             linkContact = await this.resolveTelegramLinkContact(
               channelAccount.customerId,
               startParam,
@@ -2326,6 +2380,15 @@ export class WebhooksService {
                 select: { id: true },
               });
 
+          const replyPhone = linked?.phone ?? (existingContact ? tgPhone : null);
+          if (this.onInboundReply && replyPhone && !chatId.startsWith('-')) {
+            await this.onInboundReply({
+              customerId: channelAccount.customerId,
+              phone: replyPhone,
+              channel: 'Telegram',
+            }).catch(() => {});
+          }
+
           if (linked) {
             await prisma.contact.update({
               where: { id: linked.id },
@@ -2392,7 +2455,23 @@ export class WebhooksService {
 
           action = 'message_received';
 
-          if (this.onInboundTelegramMessage && !conversation.optedOut) {
+          const command = this.onTelegramCommand ? parseTelegramCommand(text) : null;
+          if (command) {
+            // Known commands are answered here and never reach the AI.
+            const customer = (channelAccount as { customer?: { status?: string; deletedAt?: Date | null } })
+              .customer;
+            const active =
+              !customer?.deletedAt && (customer?.status === undefined || customer.status === 'Active');
+            if (active && !conversation.optedOut) {
+              const chatType = update.message.chat.type;
+              await this.onTelegramCommand!({
+                customerId: channelAccount.customerId,
+                chatId,
+                isPrivate: chatType ? chatType === 'private' : !chatId.startsWith('-'),
+                command,
+              }).catch(() => {});
+            }
+          } else if (this.onInboundTelegramMessage && !conversation.optedOut) {
             await this.onInboundTelegramMessage({
               customerId: channelAccount.customerId,
               channelAccountId: channelAccount.id,

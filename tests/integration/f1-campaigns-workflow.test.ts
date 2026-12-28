@@ -139,6 +139,7 @@ describe('Module F1: WA-4 Broadcasts & WA-6 Visual Workflow Builder', () => {
   let mock: ReturnType<typeof createF1MockPrisma>;
   let mockDispatch: { sendDirectMessage: ReturnType<typeof vi.fn> };
   let automationsService: AutomationsService;
+  let transport: ReturnType<typeof vi.fn>;
   let app: ReturnType<typeof createApp>;
   let adminToken: string;
 
@@ -153,9 +154,11 @@ describe('Module F1: WA-4 Broadcasts & WA-6 Visual Workflow Builder', () => {
       () => mock.prisma,
       mockDispatch as unknown as WhatsAppDispatchService
     );
+    transport = vi.fn().mockResolvedValue({ status: 200, headers: {}, body: Buffer.alloc(0), truncated: false });
     automationsService = new AutomationsService(
       () => mock.prisma,
-      mockDispatch as unknown as WhatsAppDispatchService
+      mockDispatch as unknown as WhatsAppDispatchService,
+      { env: testEnv, transport }
     );
     app = createApp({
       env: testEnv,
@@ -305,9 +308,6 @@ describe('Module F1: WA-4 Broadcasts & WA-6 Visual Workflow Builder', () => {
     const dnsSpy = vi.spyOn(dns, 'lookup').mockResolvedValue([
       { address: '93.184.216.34', family: 4 },
     ] as never);
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ received: true }), { status: 200 })
-    );
     const enqueueSpy = vi.spyOn(queues, 'enqueueAutomationJob').mockResolvedValue({ queued: true, delayed: true });
 
     const workflowGraph = {
@@ -378,7 +378,7 @@ describe('Module F1: WA-4 Broadcasts & WA-6 Visual Workflow Builder', () => {
       isTest: false,
     });
     expect(mockDispatch.sendDirectMessage).toHaveBeenCalledTimes(1);
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(transport).toHaveBeenCalledTimes(1);
 
     // 3. SSRF DNS-rebinding & 3xx redirect blocking
     dnsSpy.mockResolvedValueOnce([{ address: '127.0.0.1', family: 4 }] as never);
@@ -402,15 +402,15 @@ describe('Module F1: WA-4 Broadcasts & WA-6 Visual Workflow Builder', () => {
         },
       });
     const rebindRes = await request(app)
-      .post(`/api/v1/automations/${rebindAuto.body.data.id}/test`)
+      .post(`/api/v1/automations/${rebindAuto.body.data.id}/execute`)
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ recipientName: 'User', recipientPhone: '+919876500001' });
     expect(rebindRes.body.data.status).toBe('Failed');
 
     dnsSpy.mockResolvedValueOnce([{ address: '93.184.216.34', family: 4 }] as never);
-    fetchSpy.mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: 'http://127.0.0.1' } }));
+    transport.mockResolvedValueOnce({ status: 302, headers: { location: 'http://127.0.0.1' }, body: Buffer.alloc(0), truncated: false });
     const redirectRes = await request(app)
-      .post(`/api/v1/automations/${rebindAuto.body.data.id}/test`)
+      .post(`/api/v1/automations/${rebindAuto.body.data.id}/execute`)
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ recipientName: 'User', recipientPhone: '+919876500001' });
     expect(redirectRes.body.data.status).toBe('Failed');

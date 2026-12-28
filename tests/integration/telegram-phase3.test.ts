@@ -222,7 +222,7 @@ function createTelegramPhase3MockPrisma() {
       findMany: async ({ where }: { where: { campaignId: string; status: string } }) =>
         campaignRecipients.filter((r) => r.campaignId === where.campaignId && r.status === where.status),
       count: async ({ where }: { where: { campaignId: string; status: string } }) =>
-        campaignRecipients.filter((r) => r.campaignId === where.campaignId && r.status === where.status).length,
+        campaignRecipients.filter((r) => r.campaignId === where.campaignId && (!where.status || r.status === where.status)).length,
       createMany: async ({ data }: { data: Array<Record<string, unknown>> }) => {
         for (const r of data) {
           campaignRecipients.push({ id: crypto.randomUUID(), errorReason: null, externalMessageId: null, ...r });

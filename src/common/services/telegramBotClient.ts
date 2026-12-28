@@ -38,6 +38,10 @@ export interface TelegramBotClientOptions {
   fetchImpl?: typeof fetch;
 }
 
+export interface TelegramInlineKeyboard {
+  inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+}
+
 export class TelegramBotClient {
   private readonly timeoutMs: number;
   private readonly baseUrl: string;
@@ -137,7 +141,7 @@ export class TelegramBotClient {
       body: {
         url: webhookUrl,
         secret_token: secretToken,
-        allowed_updates: ['message', 'my_chat_member'],
+        allowed_updates: ['message', 'my_chat_member', 'callback_query'],
       },
     });
   }
@@ -149,10 +153,19 @@ export class TelegramBotClient {
     });
   }
 
+  /** Stops the loading spinner on a pressed button. */
+  async answerCallbackQuery(botToken: string, callbackQueryId: string): Promise<boolean> {
+    return this.callApi<boolean>(botToken, 'answerCallbackQuery', {
+      httpMethod: 'POST',
+      body: { callback_query_id: callbackQueryId },
+    });
+  }
+
   async sendMessage(
     botToken: string,
     chatId: string,
-    text: string
+    text: string,
+    replyMarkup?: TelegramInlineKeyboard
   ): Promise<TelegramSendMessageResult> {
     const res = await this.callApi<{
       message_id: number;
@@ -162,6 +175,7 @@ export class TelegramBotClient {
       body: {
         chat_id: chatId,
         text,
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
       },
     });
 

@@ -84,6 +84,20 @@ describe('TG-2 personal Telegram link', () => {
     expect(db.contacts[0]!.telegramChatId).toBe('777');
   });
 
+  it.each([
+    [-100123, 'group'],
+    [-100456, 'supergroup'],
+    [-100789, 'channel'],
+  ])('never links a contact to chat %i (%s)', async (chatId, type) => {
+    const db = telegramDb();
+    const update = start(1, chatId, token);
+    Object.assign(update.message.chat, { type });
+    const result = await new WebhooksService(() => db.prisma, env).ingestTelegramWebhook(CHANNEL, update);
+    expect(result.action).toBe('ignored');
+    expect(db.contacts).toHaveLength(1);
+    expect(db.contacts[0]!.telegramChatId).toBeNull();
+  });
+
   it('ignores a tampered token', async () => {
     const db = telegramDb();
     const forged = token.slice(0, -1) + (token.endsWith('A') ? 'B' : 'A');

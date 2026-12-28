@@ -21,6 +21,7 @@ import { LeadAssignmentService } from './modules/leads/leadAssignment.service';
 import { IntegrationsService } from './modules/integrations/integrations.service';
 import { PaymentsService } from './modules/payments/payments.service';
 import { WalletService } from './modules/wallet/wallet.service';
+import { createTelegramCommandHandler } from './modules/webhooks/telegramCommands';
 import { WebhooksService } from './modules/webhooks/webhooks.service';
 import { WhatsAppDispatchService } from './modules/whatsapp/whatsappDispatch.service';
 import {
@@ -49,8 +50,10 @@ const aiAgentService = new AiAgentService(
   undefined,
   whatsappDispatch
 );
-const automationsService = new AutomationsService(getPrismaClient, whatsappDispatch);
 const telegramDispatch = new TelegramDispatchService(getPrismaClient, env);
+const automationsService = new AutomationsService(getPrismaClient, whatsappDispatch, {
+  telegram: telegramDispatch,
+});
 const campaignsService = new CampaignsService(getPrismaClient, whatsappDispatch, {
   telegramDispatch,
 });
@@ -74,6 +77,10 @@ webhooksService.setInboundMessageHandler(async (payload) => {
 webhooksService.setInboundTelegramMessageHandler(async (payload) => {
   await aiAgentService.handleInboundTelegramMessage(payload);
 });
+
+webhooksService.setTelegramCommandHandler(
+  createTelegramCommandHandler(getPrismaClient, telegramDispatch)
+);
 
 webhooksService.setInboundReplyHandler(async (payload) => {
   await automationsService.cancelPendingFollowUpsForLead(payload);

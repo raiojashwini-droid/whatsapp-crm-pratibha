@@ -741,6 +741,34 @@ describe('POST /api/v1/external/contacts', () => {
     expect(mock.paymentInvoices.find((p) => p.externalId === 'PAY-AMB-2')?.totalAmount).toBe(200);
   });
 
+  it('keeps a recorded payment when the invoice is resent as pending', async () => {
+    const push = (paymentLink: string) =>
+      request(app)
+        .post('/api/v1/external/contacts')
+        .set('X-API-Key', RAW_KEY_T1)
+        .send({
+          contacts: [
+            {
+              name: 'Payer',
+              phone: '+919876500777',
+              payments: [{ externalId: 'PAY-KEEP', amount: 1000, dueDate: '2026-12-30', status: 'PENDING', paymentLink }],
+            },
+          ],
+        });
+    await push('https://example.com/a');
+    const row = mock.paymentInvoices.find((p) => p.externalId === 'PAY-KEEP')!;
+    Object.assign(row, { paidAmount: 400, outstandingAmount: 600, status: 'Partially_Paid' });
+
+    await push('https://example.com/b');
+    expect(row).toMatchObject({
+      status: 'Partially_Paid',
+      paidAmount: 400,
+      outstandingAmount: 600,
+      totalAmount: 1000,
+      paymentLink: 'https://example.com/b',
+    });
+  });
+
   it('isolates external pushes by API key tenant even with matching phone/externalIds or customerId override attempts', async () => {
     // Seed a Workspace B contact, appointment, membership, and payment with identical identifiers
     mock.contacts.push({

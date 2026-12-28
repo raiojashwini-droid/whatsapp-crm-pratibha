@@ -1,11 +1,49 @@
 import crypto from 'node:crypto';
-import dns from 'node:dns/promises';
-import net from 'node:net';
 import type { PricingCategory, Prisma, PrismaClient } from '@prisma/client';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
 import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { buildSignatureHeaders } from '../../common/utils/requestSignature';
+import {
+  parsePublicUrl,
+  safePublicRequest,
+  UnsafeUrlError,
+  type HostLookup,
+  type PageTransport,
+} from '../../common/utils/safePublicFetch';
+import type { AppEnv } from '../../config/env';
+import {
+  isAllowedAuthHeader,
+  maskWorkflowSecrets,
+  protectWorkflowSecrets,
+  revealSecret,
+} from './workflowSecrets';
+import {
+  BUILTIN_DATE_FIELDS,
+  CONFIRMATION_WINDOW_MS,
+  enabledSteps,
+  isBirthdayOn,
+  LAST_SEND_HOUR,
+  occursOn,
+  ONE_OFF_FIELDS,
+  subjectOf,
+  recipeOf,
+  recipeSchema,
+  reminderDeadline,
+  type BuiltinDateField,
+  retryGapMs,
+  timingSignature,
+  type Recipe,
+  type RecipeStep,
+} from './recipes';
+import {
+  checkInvoice,
+  checkPlan,
+  DAY_MS,
+  dayOf,
+  withContact,
+  type RecordCheck,
+} from './moneyRecipes';
 import { getPrismaClient } from '../../config/database';
 import { DEFAULT_QUIET_HOURS, DEFAULT_QUIET_TIMEZONE } from '../../common/utils/quietDefaults';
 import { enqueueAutomationJob, type AutomationRunJobData } from '../../queues';
@@ -28,6 +66,7 @@ import {
   type TemplateSendResult,
   type TemplateValueMapping,
 } from '../templates/templateSend';
+import type { TelegramDispatchService } from '../campaigns/telegramDispatch.service';
 
 export interface AutomationActorContext {
   userId: string;
@@ -408,10 +447,91 @@ export function planReminder(params: {
   return { sendAt: new Date(Math.max(windowStart.getTime() - PRE_QUIET_MARGIN_MS, now.getTime())) };
 }
 
+/** Limits for sends that the minute poller would otherwise repeat. */
+const MAX_SEND_ATTEMPTS = 3;
+const SEND_RETRY_GAP_MS = 60 * 60 * 1000;
+/** Left on an attempt whose outcome was never recorded; it is not retried, so it cannot send twice. */
+const SEND_STARTED = 'Send started, result not recorded';
+const TELEGRAM_UNCONFIRMED = 'Telegram delivery not confirmed; not retried';
+
+const isTelegramRule = (rule: { conditions?: unknown }) =>
+  (rule.conditions as { channel?: unknown } | null | undefined)?.channel === 'Telegram';
+
+/** A template of a money reminder may only use these; "custom" is fixed text. */
+const DATED_VARIABLES: Partial<Record<Recipe['kind'], string[]>> = {
+  fee: ['name', 'amount', 'dueDate', 'invoiceNumber', 'paymentLink', 'custom'],
+  renewal: ['name', 'planName', 'expiryDate', 'custom'],
+  custom: ['name', 'date', 'fieldName', 'custom'],
+};
+
+/** Placeholders a recipe's Telegram message may use. */
+const TELEGRAM_VARIABLES: Record<Recipe['kind'], string[]> = {
+  birthday: ['name'],
+  appointment: ['name', 'appointmentType', 'date', 'time', 'counselorName'],
+  fee: ['name', 'amount', 'dueDate', 'invoiceNumber', 'paymentLink'],
+  renewal: ['name', 'planName', 'expiryDate'],
+  custom: ['name', 'date', 'fieldName'],
+};
+
+/** Contacts that could have a Telegram chat: linked, or created by the bot. */
+const TELEGRAM_CONTACTS: Prisma.ContactWhereInput = {
+  OR: [{ telegramChatId: { not: null } }, { channel: 'Telegram' }],
+};
+
+type CustomRecipe = Extract<Recipe, { kind: 'custom' }>;
+
+interface Candidate {
+  id: string;
+  date: Date;
+  step: RecipeStep;
+  check: () => Promise<RecordCheck>;
+}
+
+interface DateRecord {
+  id: string;
+  date: Date | null;
+  contactId: string | null;
+  /** Set when the record holds its own number, which must match the contact's. */
+  phone?: string;
+  /** Appointment time of day, so a same-day reminder is never late. */
+  time?: string;
+  problem?: string;
+}
+
+interface RecipeContext {
+  rule: { id: string; customerId: string };
+  now: Date;
+  quietHours: unknown;
+  timeZone: string;
+  /** Nothing that was due before this is sent. */
+  since: Date;
+}
+
+async function forEachPage<T extends { id: string }>(
+  load: (cursor: { take: number; cursor?: { id: string }; skip?: number }) => Promise<T[]>,
+  handle: (row: T) => Promise<void>
+): Promise<void> {
+  const take = 250;
+  let last: string | undefined;
+  for (;;) {
+    const rows = await load({ take, ...(last ? { cursor: { id: last }, skip: 1 } : {}) });
+    for (const row of rows) await handle(row);
+    const next = rows[rows.length - 1]?.id;
+    if (rows.length < take || !next || next === last) return;
+    last = next;
+  }
+}
+
 export class AutomationsService {
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
-    private readonly whatsappDispatch?: WhatsAppDispatchService
+    private readonly whatsappDispatch?: WhatsAppDispatchService,
+    private readonly options: {
+      env?: AppEnv;
+      transport?: PageTransport;
+      telegram?: Pick<TelegramDispatchService, 'sendAutomationMessage'>;
+      lookup?: HostLookup;
+    } = {}
   ) {}
 
   private resolveCustomerId(
@@ -457,7 +577,7 @@ export class AutomationsService {
     ]);
 
     return {
-      items,
+      items: items.map(maskWorkflowSecrets),
       meta: buildPaginationMeta(total, query.page, query.limit),
     };
   }
@@ -498,16 +618,30 @@ export class AutomationsService {
       workflowGraphSchema.parse((dto.conditions as { workflowGraph: unknown }).workflowGraph);
     }
 
-    return prisma.automation.create({
+    this.assertChannel(dto.conditions);
+    let conditions: unknown = protectWorkflowSecrets(dto.conditions, null, this.options.env);
+    let status = dto.status;
+    let type = dto.type;
+    let templateId = dto.templateId ?? null;
+    if ((dto.conditions as { recipe?: unknown } | null | undefined)?.recipe) {
+      const recipe = this.parseRecipe((dto.conditions as { recipe: unknown }).recipe);
+      delete recipe.effectiveFrom;
+      conditions = { recipe };
+      status = 'Draft';
+      type = `recipe_${recipe.kind}`;
+      templateId = null;
+    }
+
+    const created = await prisma.automation.create({
       data: {
         customerId,
-        templateId: dto.templateId ?? null,
+        templateId,
         name: dto.name,
         description: dto.description ?? null,
-        type: dto.type,
+        type,
         triggerType: dto.triggerType,
         quietHours: dto.quietHours ? (dto.quietHours as Prisma.InputJsonValue) : undefined,
-        conditions: dto.conditions ? (dto.conditions as Prisma.InputJsonValue) : undefined,
+        conditions: conditions ? (conditions as Prisma.InputJsonValue) : undefined,
         audienceConfig: dto.audienceConfig
           ? (dto.audienceConfig as Prisma.InputJsonValue)
           : undefined,
@@ -515,9 +649,10 @@ export class AutomationsService {
           ? (dto.variableMappings as Prisma.InputJsonValue)
           : undefined,
         schedule: dto.schedule ? (dto.schedule as Prisma.InputJsonValue) : undefined,
-        status: dto.status,
+        status,
       },
     });
+    return maskWorkflowSecrets(created);
   }
 
   private async findScopedAutomation(id: string, actor: AutomationActorContext) {
@@ -559,19 +694,28 @@ export class AutomationsService {
       workflowGraphSchema.parse((dto.conditions as { workflowGraph: unknown }).workflowGraph);
     }
 
-    return prisma.automation.update({
+    this.assertChannel(dto.conditions);
+    let conditions: unknown = protectWorkflowSecrets(
+      dto.conditions,
+      existing.conditions,
+      this.options.env
+    );
+    const recipeConditions = await this.prepareRecipeUpdate(existing, dto);
+    if (recipeConditions) conditions = recipeConditions;
+
+    const updated = await prisma.automation.update({
       where: { id },
       data: {
         ...(dto.templateId !== undefined ? { templateId: dto.templateId } : {}),
         ...(dto.name !== undefined ? { name: dto.name } : {}),
         ...(dto.description !== undefined ? { description: dto.description } : {}),
-        ...(dto.type !== undefined ? { type: dto.type } : {}),
+        ...(dto.type !== undefined && !recipeConditions ? { type: dto.type } : {}),
         ...(dto.triggerType !== undefined ? { triggerType: dto.triggerType } : {}),
         ...(dto.quietHours !== undefined
           ? { quietHours: dto.quietHours as Prisma.InputJsonValue }
           : {}),
-        ...(dto.conditions !== undefined
-          ? { conditions: dto.conditions as Prisma.InputJsonValue }
+        ...(dto.conditions !== undefined || recipeConditions
+          ? { conditions: conditions as Prisma.InputJsonValue }
           : {}),
         ...(dto.audienceConfig !== undefined
           ? { audienceConfig: dto.audienceConfig as Prisma.InputJsonValue }
@@ -585,6 +729,7 @@ export class AutomationsService {
         ...(dto.status !== undefined ? { status: dto.status } : {}),
       },
     });
+    return maskWorkflowSecrets(updated);
   }
 
   async softDelete(id: string, actor: AutomationActorContext) {
@@ -594,49 +739,6 @@ export class AutomationsService {
       where: { id },
       data: { deletedAt: new Date() },
     });
-  }
-
-  private isPrivateIpAddress(ip: string): boolean {
-    const clean = ip.replace(/^\[|\]$/g, '').toLowerCase();
-    if (clean.startsWith('::ffff:')) {
-      return this.isPrivateIpAddress(clean.slice(7));
-    }
-    if (clean === '::1' || clean === '::' || clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')) {
-      return true;
-    }
-    const parts = clean.split('.').map((p) => Number(p));
-    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
-      return false;
-    }
-    const a = parts[0] ?? -1;
-    const b = parts[1] ?? -1;
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    return false;
-  }
-
-  private async assertSafeExternalUrl(rawUrl: string): Promise<boolean> {
-    try {
-      const parsed = new URL(rawUrl);
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-      const host = parsed.hostname.toLowerCase();
-      if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.internal')) {
-        return false;
-      }
-      if (net.isIP(host)) {
-        return !this.isPrivateIpAddress(host);
-      }
-      const records = await dns.lookup(host, { all: true }).catch(() => null);
-      if (!records || records.length === 0) {
-        return false;
-      }
-      return records.every((rec) => !this.isPrivateIpAddress(rec.address));
-    } catch {
-      return false;
-    }
   }
 
   private interpolateTemplate(text: string, vars: Record<string, string>): string {
@@ -671,6 +773,106 @@ export class AutomationsService {
     const candidate = (buttonPayload || replyText || '').trim().toLowerCase();
     if (!candidate || rawKeywords.length === 0) return false;
     return rawKeywords.some((kw) => candidate === kw || candidate.includes(kw));
+  }
+
+  /**
+   * Runs an HTTP or webhook step. The returned detail is stored and shown to users, so it holds
+   * only the method, host and status: never the path, query, headers, body or a raw error.
+   */
+  private async runHttpNode(params: {
+    node: WorkflowNode;
+    vars: Record<string, string>;
+    automationId: string;
+    recipientName: string;
+    phone: string;
+    isTest: boolean;
+  }): Promise<{ ok: boolean; detail: string }> {
+    const { node, vars } = params;
+    const config = node.config || {};
+    const restricted = { ok: false, detail: 'Invalid or restricted HTTP/Webhook URL' };
+
+    let url: URL;
+    try {
+      url = parsePublicUrl(String(config.url || ''));
+    } catch {
+      return restricted;
+    }
+    const method =
+      node.type === 'webhook' ? 'POST' : String(config.method || 'POST').toUpperCase();
+    if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+      return { ok: false, detail: 'Unsupported HTTP method' };
+    }
+    const target = `${method} ${url.host}`;
+
+    if (params.isTest) {
+      return { ok: true, detail: `Test: ${target} not called` };
+    }
+
+    const bodyRaw = this.interpolateTemplate(
+      String(
+        config.bodyTemplate ||
+          JSON.stringify({
+            automationId: params.automationId,
+            name: params.recipientName,
+            phone: params.phone,
+          })
+      ),
+      vars
+    );
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+
+    let secret = '';
+    let authValue = '';
+    try {
+      if (node.type === 'webhook' && typeof config.secret === 'string' && config.secret) {
+        secret = revealSecret(config.secret, this.options.env);
+      }
+      if (typeof config.authHeaderValue === 'string' && config.authHeaderValue) {
+        authValue = revealSecret(config.authHeaderValue, this.options.env);
+      }
+    } catch {
+      return { ok: false, detail: `Stored secret could not be read; save it again (${target})` };
+    }
+
+    const authName = String(config.authHeaderName || '').trim();
+    if (authName && authValue) {
+      if (!isAllowedAuthHeader(authName, authValue)) {
+        return { ok: false, detail: `Invalid auth header (${target})` };
+      }
+      headers[authName] = authValue;
+    }
+
+    if (secret) {
+      // INT-2: timestamped HMAC-SHA256 over `${timestamp}.${body}`.
+      const signed = buildSignatureHeaders(secret, bodyRaw);
+      headers['X-WCRM-Timestamp'] = signed.timestamp;
+      if (config.signatureVersion === 'v1') {
+        headers['X-WCRM-Signature'] = signed.signature; // sha256=<hex>
+      } else {
+        // Legacy receivers keep working: bare hex of the body in X-WCRM-Signature.
+        // New receivers verify the additive X-WCRM-Signature-V1 header instead.
+        headers['X-WCRM-Signature'] = crypto.createHmac('sha256', secret).update(bodyRaw).digest('hex');
+        headers['X-WCRM-Signature-V1'] = signed.signature;
+      }
+    }
+
+    try {
+      const { status } = await safePublicRequest(url.toString(), {
+        method,
+        headers,
+        body: method === 'GET' ? undefined : bodyRaw,
+        timeoutMs: 8000,
+        transport: this.options.transport,
+        lookup: this.options.lookup,
+      });
+      if (status >= 300 && status < 400) {
+        return { ok: false, detail: `Unsafe HTTP redirect (${status}) blocked: ${target}` };
+      }
+      return { ok: status >= 200 && status < 300, detail: `${target} -> ${status}` };
+    } catch (err) {
+      if (err instanceof UnsafeUrlError) return restricted;
+      return { ok: false, detail: `${target} failed: no response` };
+    }
   }
 
   async executeWorkflowGraph(params: {
@@ -897,107 +1099,24 @@ export class AutomationsService {
           });
         }
       } else if (current.type === 'http' || current.type === 'webhook') {
-        const rawUrl = String(current.config?.url || '').trim();
-        if (!(await this.assertSafeExternalUrl(rawUrl))) {
+        const outcome = await this.runHttpNode({
+          node: current,
+          vars,
+          automationId: params.automation.id,
+          recipientName: params.recipientName,
+          phone: normalizedPhone,
+          isTest: params.isTest,
+        });
+        stepResults.push({
+          nodeId: current.id,
+          type: current.type,
+          label: current.label,
+          status: outcome.ok ? 'completed' : 'failed',
+          detail: outcome.detail,
+        });
+        if (!outcome.ok) {
           overallStatus = 'Failed';
-          failureReason = 'Invalid or restricted HTTP/Webhook URL';
-          stepResults.push({
-            nodeId: current.id,
-            type: current.type,
-            label: current.label,
-            status: 'failed',
-            detail: failureReason,
-          });
-          break;
-        }
-        const method =
-          current.type === 'webhook'
-            ? 'POST'
-            : String(current.config?.method || 'POST').toUpperCase();
-        const bodyRaw = this.interpolateTemplate(
-          String(
-            current.config?.bodyTemplate ||
-              JSON.stringify({
-                automationId: params.automation.id,
-                name: params.recipientName,
-                phone: normalizedPhone,
-              })
-          ),
-          vars
-        );
-
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-        };
-        if (current.type === 'webhook' && typeof current.config?.secret === 'string' && current.config.secret) {
-          // INT-2: timestamped HMAC-SHA256 over `${timestamp}.${body}`.
-          const signed = buildSignatureHeaders(current.config.secret, bodyRaw);
-          headers['X-WCRM-Timestamp'] = signed.timestamp;
-          if (current.config.signatureVersion === 'v1') {
-            headers['X-WCRM-Signature'] = signed.signature; // sha256=<hex>
-          } else {
-            // Legacy receivers keep working: bare hex of the body in X-WCRM-Signature.
-            // New receivers verify the additive X-WCRM-Signature-V1 header instead.
-            headers['X-WCRM-Signature'] = crypto
-              .createHmac('sha256', current.config.secret)
-              .update(bodyRaw)
-              .digest('hex');
-            headers['X-WCRM-Signature-V1'] = signed.signature;
-          }
-        }
-
-        try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 8000);
-          const resp = await fetch(rawUrl, {
-            method,
-            headers,
-            redirect: 'manual',
-            ...(method !== 'GET' && method !== 'HEAD' ? { body: bodyRaw } : {}),
-            signal: controller.signal,
-          });
-          clearTimeout(timer);
-          if (resp.status >= 300 && resp.status < 400) {
-            overallStatus = 'Failed';
-            failureReason = `Unsafe HTTP redirect (${resp.status}) blocked for ${rawUrl}`;
-            stepResults.push({
-              nodeId: current.id,
-              type: current.type,
-              label: current.label,
-              status: 'failed',
-              detail: failureReason,
-            });
-            break;
-          }
-          if (!resp.ok) {
-            overallStatus = 'Failed';
-            failureReason = `HTTP ${resp.status} from ${rawUrl}`;
-            stepResults.push({
-              nodeId: current.id,
-              type: current.type,
-              label: current.label,
-              status: 'failed',
-              detail: failureReason,
-            });
-            break;
-          }
-          stepResults.push({
-            nodeId: current.id,
-            type: current.type,
-            label: current.label,
-            status: 'completed',
-            detail: `${method} ${rawUrl} -> ${resp.status}`,
-          });
-        } catch (err) {
-          overallStatus = 'Failed';
-          failureReason = err instanceof Error ? err.message : 'HTTP request failed';
-          stepResults.push({
-            nodeId: current.id,
-            type: current.type,
-            label: current.label,
-            status: 'failed',
-            detail: failureReason,
-          });
+          failureReason = outcome.detail;
           break;
         }
       }
@@ -1100,6 +1219,7 @@ export class AutomationsService {
     rule: { type: string; conditions: unknown },
     eventType: AutomationEventType
   ): boolean {
+    if (recipeOf(rule)) return false;
     if (rule.type === eventType) return true;
     if (rule.conditions && typeof rule.conditions === 'object') {
       const condEvent = (rule.conditions as { eventType?: string }).eventType;
@@ -1357,6 +1477,10 @@ export class AutomationsService {
     invoiceId?: string;
     now?: Date;
     deferIfQuietHours?: boolean;
+    /** A recipe step: it brings its own template, and the poller has already applied the timing. */
+    step?: RecipeStep;
+    /** Reads the record again just before sending; a reason means do not send. */
+    revalidate?: () => Promise<RecordCheck>;
   }): Promise<{ status: 'Success' | 'Failed' | 'Skipped'; reason: string; deferredFor?: Date }> {
     const prisma = this.getPrisma();
 
@@ -1375,6 +1499,37 @@ export class AutomationsService {
       }
     }
 
+    // Birthdays are re-checked every minute, so their retries and skip logs are limited.
+    const polled =
+      (params.eventType === 'birthday' || Boolean(params.step)) && Boolean(params.duplicateKey);
+    const retryGap = params.step ? retryGapMs(params.step.hoursBefore) : SEND_RETRY_GAP_MS;
+    if (polled) {
+      const failures = await prisma.automationExecution.findMany({
+        where: {
+          customerId: params.customerId,
+          automationId: params.automationId,
+          duplicateKey: params.duplicateKey,
+          status: 'Failed',
+        },
+        select: { reason: true, executedAt: true },
+      });
+      const retryAfter = (params.now ?? new Date()).getTime() - retryGap;
+      if (
+        failures.length >= MAX_SEND_ATTEMPTS ||
+        failures.some((f) => f.reason === SEND_STARTED || f.executedAt.getTime() > retryAfter)
+      ) {
+        return { status: 'Skipped', reason: 'Retry limit reached or waiting to retry' };
+      }
+      // A birthday wish from an old rule is not retried late at night or the next morning.
+      if (failures.length > 0 && params.eventType === 'birthday') {
+        const now = params.now ?? new Date();
+        const zone = await this.resolveTenantTimeZone(prisma, params.customerId);
+        if (getLocalPartsInTimeZone(now, zone).hour >= LAST_SEND_HOUR) {
+          return { status: 'Skipped', reason: 'Too late to retry' };
+        }
+      }
+    }
+
     const automation = await prisma.automation.findFirst({
       where: { id: params.automationId, customerId: params.customerId, deletedAt: null },
       include: { template: true },
@@ -1382,6 +1537,18 @@ export class AutomationsService {
 
     if (!automation || automation.status !== 'Active') {
       return { status: 'Skipped', reason: 'Automation rule is not active' };
+    }
+    if (params.step?.channel === 'Telegram') {
+      automation.conditions = { channel: 'Telegram', telegramText: params.step.telegramText ?? '' };
+    } else if (params.step) {
+      const template = await prisma.whatsAppTemplate.findFirst({
+        where: { id: params.step.templateId ?? '', customerId: params.customerId, deletedAt: null },
+      });
+      if (!template || template.status !== 'Approved') {
+        return { status: 'Skipped', reason: 'Recipe template is not approved' };
+      }
+      automation.template = template;
+      automation.variableMappings = (params.step.variableMappings ?? {}) as Prisma.JsonObject;
     }
 
     const now = params.now ?? new Date();
@@ -1467,44 +1634,77 @@ export class AutomationsService {
         }
       }
 
-      await prisma.automationExecution.create({
-        data: {
+      await this.recordSkip(
+        {
           customerId: params.customerId,
           automationId: automation.id,
           recipientName: params.recipientName,
           recipientPhone: params.recipientPhone,
-          status: 'Skipped',
           reason: `Deferred due to quiet hours window until ${deferredFor.toISOString()}`,
-          duplicateKey: null,
         },
-      });
+        polled ? this.dailyLogKey(params.duplicateKey!, 'quiet', now, effectiveTz) : null
+      );
       return { status: 'Skipped', reason: 'Quiet hours active', deferredFor };
     }
 
-    const consent = await this.checkRecipientConsent(prisma, {
-      customerId: params.customerId,
-      recipientPhone: params.recipientPhone,
-      contactId: params.contactId,
-    });
+    // Telegram has its own opt-in and text; WhatsApp consent and templates do not apply.
+    const telegram = isTelegramRule(automation);
+    const consent = telegram
+      ? { allowed: true, reason: '' }
+      : await this.checkRecipientConsent(prisma, {
+          customerId: params.customerId,
+          recipientPhone: params.recipientPhone,
+          contactId: params.contactId,
+        });
     if (!consent.allowed) {
-      await prisma.automationExecution.create({
-        data: {
+      await this.recordSkip(
+        {
           customerId: params.customerId,
           automationId: automation.id,
           recipientName: params.recipientName,
           recipientPhone: params.recipientPhone,
-          status: 'Skipped',
           reason: consent.reason.slice(0, 255),
-          duplicateKey: null,
         },
-      });
+        polled ? this.dailyLogKey(params.duplicateKey!, 'consent', now, effectiveTz) : null
+      );
       return { status: 'Skipped', reason: consent.reason };
+    }
+
+    let variables = params.variables;
+    if (params.revalidate) {
+      let fresh = await params.revalidate();
+      if (fresh.send) {
+        const values = fresh.variables;
+        const empty = Object.values(this.toMappingRecord(automation.variableMappings)).some(
+          (m) => m.source && m.source !== 'custom' && m.source !== 'phone' && !values[m.source]?.trim()
+        );
+        if (empty) fresh = { ...fresh, send: false, reason: 'a template value is missing' };
+      }
+      if (!fresh.send || fresh.phone !== params.recipientPhone) {
+        const reason = `Skipped: ${fresh.send ? 'phone number changed' : fresh.reason}`;
+        await this.recordSkip(
+          {
+            customerId: params.customerId,
+            automationId: automation.id,
+            recipientName: params.recipientName,
+            recipientPhone: params.recipientPhone,
+            reason: reason.slice(0, 255),
+          },
+          polled ? this.dailyLogKey(params.duplicateKey!, 'check', now, effectiveTz) : null
+        );
+        return { status: 'Skipped', reason };
+      }
+      variables = fresh.variables;
+    }
+
+    if (telegram) {
+      return this.sendTelegramRule(automation, { ...params, variables }, now, effectiveTz, polled);
     }
 
     const vars: Record<string, string> = {
       name: params.recipientName,
       phone: params.recipientPhone,
-      ...(params.variables ?? {}),
+      ...(variables ?? {}),
     };
 
     const resolvedParams = this.resolveTemplateParameters({
@@ -1528,6 +1728,20 @@ export class AutomationsService {
     let execStatus: 'Success' | 'Failed' = 'Success';
     let execReason = 'WhatsApp message dispatched';
 
+    const record = {
+      customerId: params.customerId,
+      automationId: automation.id,
+      recipientName: params.recipientName,
+      recipientPhone: params.recipientPhone,
+      duplicateKey: params.duplicateKey ?? null,
+    };
+    const attempt =
+      polled && this.whatsappDispatch
+        ? await prisma.automationExecution.create({
+            data: { ...record, status: 'Failed', reason: SEND_STARTED, executedAt: now },
+          })
+        : null;
+
     if (this.whatsappDispatch) {
       const category: PricingCategory = automation.template?.category ?? 'Utility';
       const built: TemplateSendResult = automation.template
@@ -1539,18 +1753,23 @@ export class AutomationsService {
           })
         : { ok: true, components: undefined };
 
-      const res = !built.ok ? built : await this.whatsappDispatch.sendDirectMessage({
-        customerId: params.customerId,
-        phone: params.recipientPhone,
-        contactName: params.recipientName,
-        type: automation.template ? 'template' : 'text',
-        body: bodyText,
-        templateName: automation.template?.name,
-        templateLanguage: automation.template?.language,
-        templateComponents: built.components,
-        pricingCategory: category,
-        note: `Automation (${params.eventType || automation.type}): ${automation.name}`,
-      });
+      const send = async () =>
+        !built.ok ? built : await this.whatsappDispatch!.sendDirectMessage({
+          customerId: params.customerId,
+          phone: params.recipientPhone,
+          contactName: params.recipientName,
+          type: automation.template ? 'template' : 'text',
+          body: bodyText,
+          templateName: automation.template?.name,
+          templateLanguage: automation.template?.language,
+          templateComponents: built.components,
+          pricingCategory: category,
+          note: `Automation (${params.eventType || automation.type}): ${automation.name}`,
+        });
+      // A polled send that throws is a counted failure and must not stop the other contacts.
+      const res = attempt
+        ? await send().catch(() => ({ ok: false as const, errorReason: 'WhatsApp dispatch failed' }))
+        : await send();
 
       if (!res.ok) {
         execStatus = 'Failed';
@@ -1560,19 +1779,197 @@ export class AutomationsService {
       execReason = 'Dispatch service unavailable in current context';
     }
 
-    await prisma.automationExecution.create({
-      data: {
-        customerId: params.customerId,
-        automationId: automation.id,
-        recipientName: params.recipientName,
-        recipientPhone: params.recipientPhone,
-        status: execStatus,
-        reason: execReason,
-        duplicateKey: params.duplicateKey ?? null,
-      },
-    });
+    if (attempt) {
+      await prisma.automationExecution.update({
+        where: { id: attempt.id },
+        data: { status: execStatus, reason: execReason },
+      });
+    } else {
+      await prisma.automationExecution.create({
+        data: { ...record, status: execStatus, reason: execReason },
+      });
+    }
 
     return { status: execStatus, reason: execReason };
+  }
+
+  /** The private chat this recipient opted in with, or why there is none. */
+  private async findTelegramChat(
+    customerId: string,
+    phone: string,
+    contactId?: string
+  ): Promise<{ chatId: string } | { reason: string }> {
+    const prisma = this.getPrisma();
+    const contacts = await prisma.contact.findMany({
+      where: {
+        customerId,
+        deletedAt: null,
+        ...(contactId
+          ? { id: contactId }
+          : { phone: { in: phone.startsWith('tg:') ? [phone] : normalizePhoneVariants(phone) } }),
+      },
+      select: { phone: true, channel: true, telegramChatId: true, consentStatus: true },
+    });
+    const chats = new Set<string>();
+    for (const contact of contacts) {
+      // A contact made by the bot itself carries its chat id as the phone.
+      const own = contact.channel === 'Telegram' ? /^tg:(\d+)$/.exec(contact.phone)?.[1] : undefined;
+      if (own && contact.consentStatus === 'Opted_Out') continue;
+      const chatId = contact.telegramChatId ?? own;
+      if (chatId && /^\d+$/.test(chatId)) chats.add(chatId);
+    }
+    const [chatId, other] = [...chats];
+    if (!chatId) return { reason: 'Skipped: not linked to Telegram' };
+    if (other) return { reason: 'Skipped: more than one Telegram chat matches this number' };
+    const conversation = await prisma.conversation.findFirst({
+      where: { customerId, channel: 'Telegram', externalContactId: chatId },
+      select: { optedOut: true },
+    });
+    if (!conversation) return { reason: 'Skipped: not linked to Telegram' };
+    if (conversation.optedOut) return { reason: 'Skipped: opted out on Telegram' };
+    return { chatId };
+  }
+
+  private async sendTelegramRule(
+    automation: { id: string; name: string; conditions: unknown },
+    params: {
+      customerId: string;
+      recipientName: string;
+      recipientPhone: string;
+      duplicateKey?: string;
+      variables?: Record<string, string>;
+      contactId?: string;
+    },
+    now: Date,
+    timeZone: string,
+    polled: boolean
+  ): Promise<{ status: 'Success' | 'Failed' | 'Skipped'; reason: string }> {
+    const prisma = this.getPrisma();
+    const record = {
+      customerId: params.customerId,
+      automationId: automation.id,
+      recipientName: params.recipientName,
+      recipientPhone: params.recipientPhone,
+    };
+    const skip = async (reason: string) => {
+      await this.recordSkip(
+        { ...record, reason },
+        polled ? this.dailyLogKey(params.duplicateKey!, 'consent', now, timeZone) : null
+      );
+      return { status: 'Skipped' as const, reason };
+    };
+
+    if (params.duplicateKey) {
+      const unsure = await prisma.automationExecution.findFirst({
+        where: {
+          customerId: params.customerId,
+          automationId: automation.id,
+          duplicateKey: params.duplicateKey,
+          reason: { in: [SEND_STARTED, TELEGRAM_UNCONFIRMED] },
+        },
+        select: { id: true },
+      });
+      if (unsure) return { status: 'Skipped', reason: 'Duplicate trigger prevented' };
+    }
+
+    const chat = await this.findTelegramChat(
+      params.customerId,
+      params.recipientPhone,
+      params.contactId
+    );
+    if ('reason' in chat) return skip(chat.reason);
+
+    const vars: Record<string, string> = {
+      name: params.recipientName,
+      phone: params.recipientPhone,
+      ...(params.variables ?? {}),
+    };
+    let missing = false;
+    const source = String((automation.conditions as { telegramText?: unknown }).telegramText ?? '');
+    const text = source.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, key: string) => {
+      if (!vars[key]?.trim()) missing = true;
+      return vars[key] ?? '';
+    });
+    if (missing || !text.trim()) return skip('Skipped: a message value is missing');
+
+    // Written before sending, so a crash can never lead to a second message.
+    const attempt = await prisma.automationExecution.create({
+      data: {
+        ...record,
+        duplicateKey: params.duplicateKey ?? null,
+        status: 'Failed',
+        reason: SEND_STARTED,
+        executedAt: now,
+      },
+    });
+    const result = this.options.telegram
+      ? await this.options.telegram
+          .sendAutomationMessage({ customerId: params.customerId, chatId: chat.chatId, text })
+          .catch(() => ({ ok: false as const, errorReason: '', unconfirmed: true }))
+      : { ok: false as const, errorReason: 'Telegram sending is unavailable' };
+
+    const status = result.ok ? ('Success' as const) : ('Failed' as const);
+    const reason = result.ok
+      ? 'Telegram message dispatched'
+      : 'unconfirmed' in result && result.unconfirmed
+        ? TELEGRAM_UNCONFIRMED
+        : result.errorReason.slice(0, 255);
+    await prisma.automationExecution.update({
+      where: { id: attempt.id },
+      data: { status, reason },
+    });
+    return { status, reason };
+  }
+
+  /** Only for saves that send conditions; rules without a channel stay on WhatsApp. */
+  private assertChannel(conditions: unknown): void {
+    const value = conditions as
+      | { channel?: unknown; telegramText?: unknown; recipe?: unknown; workflowGraph?: unknown }
+      | null
+      | undefined;
+    if (value?.channel === undefined || value.channel === 'WhatsApp') return;
+    if (value.channel !== 'Telegram') throw new BadRequestError('Channel must be WhatsApp or Telegram');
+    if (value.recipe || value.workflowGraph) {
+      throw new BadRequestError('Telegram is not available for this kind of automation yet');
+    }
+    const text = typeof value.telegramText === 'string' ? value.telegramText.trim() : '';
+    if (!text || text.length > 4096) {
+      throw new BadRequestError('Enter the Telegram message (up to 4096 characters)');
+    }
+  }
+
+  private dailyLogKey(key: string, kind: string, now: Date, timeZone: string): string {
+    const { year, month, day } = getLocalPartsInTimeZone(now, timeZone);
+    return `${key}:${kind}:${year}-${month}-${day}`;
+  }
+
+  /** Writes a Skipped row; with a log key, only the first one for that key. */
+  private async recordSkip(
+    row: {
+      customerId: string;
+      automationId: string;
+      recipientName: string;
+      recipientPhone: string;
+      reason: string;
+    },
+    logKey: string | null
+  ): Promise<void> {
+    const prisma = this.getPrisma();
+    if (logKey) {
+      const logged = await prisma.automationExecution.findFirst({
+        where: {
+          customerId: row.customerId,
+          automationId: row.automationId,
+          duplicateKey: logKey,
+          status: 'Skipped',
+        },
+        select: { id: true },
+      });
+      if (logged) return;
+    }
+    await prisma.automationExecution.create({
+      data: { ...row, status: 'Skipped', duplicateKey: logKey },
+    });
   }
 
   async fireEventTrigger(
@@ -1652,6 +2049,8 @@ export class AutomationsService {
   async cancelPendingFollowUpsForLead(params: {
     customerId: string;
     phone: string;
+    /** A Telegram reply stops only the follow-ups that go out on Telegram. */
+    channel?: 'Telegram';
   }): Promise<number> {
     const prisma = this.getPrisma();
     if (
@@ -1684,10 +2083,18 @@ export class AutomationsService {
       }
     }
 
+    let ruleIds: string[] | undefined;
+    if (params.channel === 'Telegram') {
+      const rules = await prisma.automation.findMany({ where: { customerId: params.customerId } });
+      ruleIds = rules.filter(isTelegramRule).map((rule) => rule.id);
+      if (ruleIds.length === 0) return 0;
+    }
+
     const res = await prisma.scheduledAutomationJob.updateMany({
       where: {
         customerId: params.customerId,
         status: 'Pending',
+        ...(ruleIds ? { automationId: { in: ruleIds } } : {}),
         eventType: { in: Array.from(FOLLOW_UP_EVENT_TYPES) },
         OR: [
           { recipientPhone: { in: variants } },
@@ -2242,6 +2649,13 @@ export class AutomationsService {
             ? (job.payload as Record<string, string>)
             : {};
 
+        // Kept across retries, which move scheduledFor, so a rule that already sent stays sent.
+        const fallbackKey =
+          payloadObj.__dedupeBase ||
+          `${job.eventType}:${job.appointmentId || job.invoiceId || job.id}:${job.scheduledFor
+            .toISOString()
+            .slice(0, 13)}`;
+
         try {
           const variables = {
             ...Object.fromEntries(
@@ -2265,14 +2679,15 @@ export class AutomationsService {
             now,
             variables,
           };
-          const fallbackKey = `${job.eventType}:${job.appointmentId || job.invoiceId || job.id}:${job.scheduledFor
-            .toISOString()
-            .slice(0, 13)}`;
 
           let status: string;
           let skipReason: string | undefined;
           let deferredFor: Date | undefined;
-          if (job.automationId) {
+          const deadline = payloadObj.__attempts ? await this.reminderRetryDeadline(job) : null;
+          if (deadline && now > deadline) {
+            status = 'Skipped';
+            skipReason = 'Too late to retry';
+          } else if (job.automationId) {
             // A job deferred for one rule replays that rule only.
             const result = await this.executeAutomationForRecipient({
               ...base,
@@ -2301,9 +2716,27 @@ export class AutomationsService {
           });
           processedJobs += 1;
         } catch {
-          // Leave the job due so the next tick retries it.
+          const attempts = Number(payloadObj.__attempts ?? 0) + 1;
+          const gap = job.eventType === 'appointment.day_reminder' ? retryGapMs(2) : SEND_RETRY_GAP_MS;
+          const retryAt = new Date(now.getTime() + gap);
+          const deadline = await this.reminderRetryDeadline(job).catch(() => null);
+          const tooLate = Boolean(deadline && retryAt > deadline);
           await prisma.scheduledAutomationJob
-            .update({ where: { id: job.id }, data: { status: 'Pending' } })
+            .update({
+              where: { id: job.id },
+              data:
+                attempts >= MAX_SEND_ATTEMPTS || tooLate
+                  ? {
+                      status: 'Failed',
+                      executedAt: new Date(),
+                      cancelReason: tooLate ? 'Too late to retry' : `Failed ${attempts} times`,
+                    }
+                  : {
+                      status: 'Pending',
+                      scheduledFor: retryAt,
+                      payload: { ...payloadObj, __attempts: String(attempts), __dedupeBase: fallbackKey },
+                    },
+            })
             .catch(() => {});
         }
       }
@@ -2370,6 +2803,744 @@ export class AutomationsService {
       }
     }
 
+    await this.runTelegramBirthdays(now);
+    await this.runRecipes(now);
+
     return { processedJobs, birthdaysTriggered };
+  }
+
+  /** Latest time a retried appointment reminder is still useful; null for other jobs. */
+  private async reminderRetryDeadline(job: {
+    customerId: string;
+    appointmentId?: string | null;
+    eventType: string;
+  }): Promise<Date | null> {
+    if (!job.appointmentId || !APPOINTMENT_REMINDER_EVENTS.has(job.eventType)) return null;
+    const at = (
+      await this.resolveAppointmentTimes(this.getPrisma(), job.customerId, [job.appointmentId])
+    ).get(job.appointmentId);
+    return at ? reminderDeadline(at, job.eventType === 'appointment.reminder' ? 24 : 2) : null;
+  }
+
+  private parseRecipe(raw: unknown): Recipe {
+    const parsed = recipeSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new BadRequestError(parsed.error.issues[0]?.message ?? 'Invalid recipe settings');
+    }
+    if (parsed.data.kind === 'custom') {
+      const { dateField, repeat } = parsed.data;
+      if (dateField.source === 'builtin' && !Object.hasOwn(BUILTIN_DATE_FIELDS, dateField.key)) {
+        throw new BadRequestError('Unknown date field');
+      }
+      if (dateField.source === 'builtin' && ONE_OFF_FIELDS.has(dateField.key) && repeat !== 'once') {
+        throw new BadRequestError('This date field can only be used for a one-off reminder');
+      }
+    }
+    return parsed.data;
+  }
+
+  private async prepareRecipeUpdate(
+    existing: { id: string; customerId: string; status: string; conditions: unknown },
+    dto: UpdateAutomationDto
+  ): Promise<{ recipe: Recipe } | null> {
+    const saved = recipeOf(existing);
+    const incoming = (dto.conditions as { recipe?: unknown } | null | undefined)?.recipe;
+    if (!saved) {
+      if (incoming) throw new BadRequestError('Create a new recipe instead of converting a rule');
+      return null;
+    }
+    if (dto.conditions !== undefined && !incoming) {
+      throw new BadRequestError('This is a recipe: change it in the recipe editor');
+    }
+    // Edits that touch neither the recipe nor its status (such as quiet hours) need no re-check.
+    if (!incoming && dto.status === undefined) return null;
+    const recipe = incoming ? this.parseRecipe(incoming) : { ...saved };
+    if (recipe.kind !== saved.kind) throw new BadRequestError('The recipe kind cannot be changed');
+    delete recipe.effectiveFrom;
+
+    if ((dto.status ?? existing.status) === 'Active') {
+      await this.assertRecipeCanRun(existing, recipe);
+      const unchanged =
+        existing.status === 'Active' && timingSignature(recipe) === timingSignature(saved);
+      recipe.effectiveFrom =
+        unchanged && saved.effectiveFrom ? saved.effectiveFrom : new Date().toISOString();
+    }
+    return { recipe };
+  }
+
+  private async assertRecipeCanRun(
+    existing: { id: string; customerId: string },
+    recipe: Recipe
+  ): Promise<void> {
+    const prisma = this.getPrisma();
+    const steps = enabledSteps(recipe);
+    if (steps.length === 0) throw new BadRequestError('Turn on at least one message');
+
+    const others = (
+      await prisma.automation.findMany({
+        where: { customerId: existing.customerId, status: 'Active', deletedAt: null },
+      })
+    ).filter((rule) => rule.id !== existing.id);
+    const conflict = others.find(
+      (rule) =>
+        this.sameSubject(rule, recipe) || steps.some((step) => this.isOldRuleFor(rule, step))
+    );
+    if (conflict) {
+      throw new BadRequestError(`Pause "${conflict.name}" first: it sends the same messages`);
+    }
+
+    for (const step of steps) {
+      if (step.channel === 'Telegram') {
+        this.assertTelegramText(recipe.kind, step);
+        continue;
+      }
+      const template = step.templateId
+        ? await prisma.whatsAppTemplate.findFirst({
+            where: { id: step.templateId, customerId: existing.customerId, deletedAt: null },
+          })
+        : null;
+      if (!template || template.status !== 'Approved') {
+        throw new BadRequestError(`Choose an approved template for the ${step.name} message`);
+      }
+      const mappings = this.toMappingRecord(step.variableMappings);
+      const offered = DATED_VARIABLES[recipe.kind];
+      if (offered && Object.values(mappings).some((m) => !offered.includes(m.source ?? ''))) {
+        throw new BadRequestError(`Choose a value from the list for the ${step.name} message`);
+      }
+      if (getBodyPlaceholderKeys(template.body).some((key) => !mappings[key])) {
+        throw new BadRequestError(`Fill every template variable of the ${step.name} message`);
+      }
+      const built = this.buildTemplateComponents({
+        template,
+        bodyParameters: [],
+        variableMappings: step.variableMappings,
+        vars: { name: 'Sample' },
+      });
+      if (!built.ok) throw new BadRequestError(built.errorReason);
+    }
+  }
+
+  private assertTelegramText(kind: Recipe['kind'], step: RecipeStep): void {
+    const text = step.telegramText?.trim();
+    if (!text) throw new BadRequestError(`Write the Telegram message for the ${step.name} reminder`);
+    const offered = TELEGRAM_VARIABLES[kind];
+    const used = [...text.matchAll(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g)].map((match) => match[1]!);
+    if (used.some((key) => !offered.includes(key))) {
+      throw new BadRequestError(
+        `The ${step.name} message can only use ${offered.map((v) => `{{${v}}}`).join(', ')}`
+      );
+    }
+  }
+
+  /**
+   * The birthday check above only reads WhatsApp opted-in contacts. Telegram rules also cover
+   * linked contacts without that opt-in.
+   */
+  private async runTelegramBirthdays(now: Date): Promise<void> {
+    const prisma = this.getPrisma();
+    if (typeof (prisma as unknown as { contact?: unknown }).contact !== 'object') return;
+    const rules = (
+      await prisma.automation.findMany({ where: { status: 'Active', deletedAt: null } })
+    ).filter((rule) => isTelegramRule(rule) && this.matchesEvent(rule, 'birthday'));
+
+    for (const rule of rules) {
+      const zone = await this.resolveTenantTimeZone(prisma, rule.customerId);
+      const today = getLocalPartsInTimeZone(now, zone);
+      await forEachPage(
+        (cursor) =>
+          prisma.contact.findMany({
+            where: {
+              customerId: rule.customerId,
+              deletedAt: null,
+              dateOfBirth: { not: null },
+              consentStatus: { not: 'Opted_In' },
+              ...TELEGRAM_CONTACTS,
+            },
+            select: { id: true, name: true, phone: true, dateOfBirth: true },
+            orderBy: { id: 'asc' },
+            ...cursor,
+          }),
+        async (contact) => {
+          const dob = contact.dateOfBirth;
+          if (!dob || dob.getUTCMonth() + 1 !== today.month || dob.getUTCDate() !== today.day) return;
+          await this.executeAutomationForRecipient({
+            automationId: rule.id,
+            customerId: rule.customerId,
+            recipientName: contact.name,
+            recipientPhone: contact.phone,
+            contactId: contact.id,
+            eventType: 'birthday',
+            duplicateKey: `${rule.id}:birthday:${contact.id}:${today.year}`,
+            variables: { name: contact.name },
+            now,
+          });
+        }
+      );
+    }
+  }
+
+  private async runRecipes(now: Date): Promise<void> {
+    const prisma = this.getPrisma();
+    if (typeof (prisma as unknown as { automation?: unknown }).automation !== 'object') return;
+    const active = await prisma.automation.findMany({
+      where: { status: 'Active', deletedAt: null, type: { startsWith: 'recipe_' } },
+    });
+
+    for (const rule of active) {
+      const recipe = recipeOf(rule);
+      if (!recipe?.effectiveFrom) continue;
+      try {
+        const legacy = (
+          await prisma.automation.findMany({
+            where: { customerId: rule.customerId, status: 'Active', deletedAt: null },
+          })
+        ).filter((other) => other.customerId === rule.customerId);
+        // An old rule switched on later keeps working; the recipe step steps aside.
+        const steps = enabledSteps(recipe).filter(
+          (step) => !legacy.some((other) => this.isOldRuleFor(other, step))
+        );
+        if (steps.length === 0) continue;
+        const { quietHours, timeZone } = await this.resolveQuietWindow(prisma, rule.customerId, rule);
+        if (isWithinQuietHours(quietHours, now, timeZone)) continue;
+
+        const context = { rule, now, quietHours, timeZone, since: new Date(recipe.effectiveFrom) };
+        if (recipe.kind === 'birthday') {
+          await this.runBirthdayRecipe(context, recipe.sendTime, steps[0]!);
+        } else if (recipe.kind === 'appointment') {
+          await this.runAppointmentRecipe(context, steps);
+        } else if (recipe.kind === 'custom') {
+          await this.runCustomRecipe(context, recipe, steps);
+        } else {
+          await this.runDatedRecipe(context, recipe.kind, recipe.sendTime, steps);
+        }
+      } catch {
+        // One broken recipe must not stop the others; it is tried again on the next tick.
+      }
+    }
+  }
+
+  private isOldRuleFor(
+    rule: { type: string; name: string; conditions: unknown },
+    step: RecipeStep
+  ): boolean {
+    if (recipeOf(rule)) return false;
+    if (step.legacyEvent !== 'renewal') {
+      return step.legacyEvent
+        .split('|')
+        .some((event) => Boolean(event) && this.matchesEvent(rule, event));
+    }
+    // Renewals had no event of their own, so old renewal rules are recognised by their wording.
+    const eventType = (rule.conditions as { eventType?: string } | null)?.eventType ?? '';
+    return /renew|expir/i.test(`${rule.type} ${eventType} ${rule.name}`);
+  }
+
+  /** A reminder on or before the appointment day must go at least an hour ahead of it. */
+  private isTooLate(context: RecipeContext, record: DateRecord, target: number): boolean {
+    if (!record.date || record.date.getTime() > target) return false;
+    const date = record.date.toISOString().slice(0, 10);
+    const at = parseAppointmentDateTime(date, record.time ?? '', context.timeZone);
+    return !at || context.now.getTime() > at.getTime() - 3_600_000;
+  }
+
+  private sameSubject(rule: { conditions: unknown }, recipe: Recipe): boolean {
+    const other = recipeOf(rule);
+    return Boolean(other) && subjectOf(other!) === subjectOf(recipe);
+  }
+
+  private async checkFeeRecord(
+    customerId: string,
+    invoiceId: string,
+    offsetDays: number,
+    expectedDay: number,
+    needsOptIn: boolean
+  ): Promise<RecordCheck> {
+    const prisma = this.getPrisma();
+    const invoice = await prisma.paymentInvoice.findFirst({ where: { id: invoiceId, customerId } });
+    if (!invoice) return { send: false, reason: 'invoice no longer exists', name: '', phone: '' };
+    const contact = await prisma.contact.findFirst({
+      where: {
+        customerId,
+        deletedAt: null,
+        ...(invoice.contactId
+          ? { id: invoice.contactId }
+          : { phone: { in: normalizePhoneVariants(invoice.phone) } }),
+      },
+    });
+    return withContact(
+      checkInvoice(invoice, offsetDays, expectedDay),
+      contact,
+      invoice.phone,
+      invoice.clientName,
+      needsOptIn
+    );
+  }
+
+  private async checkPlanRecord(
+    customerId: string,
+    planId: string,
+    expectedDay: number,
+    needsOptIn: boolean
+  ): Promise<RecordCheck> {
+    const prisma = this.getPrisma();
+    const plan = await prisma.contactMembership.findFirst({ where: { id: planId, customerId } });
+    if (!plan) return { send: false, reason: 'plan no longer exists', name: '', phone: '' };
+    const contact = await prisma.contact.findFirst({
+      where: { id: plan.contactId, customerId, deletedAt: null },
+    });
+    const others = await prisma.contactMembership.findMany({
+      where: { customerId, contactId: plan.contactId },
+    });
+    return withContact(checkPlan(plan, others, expectedDay), contact, null, '', needsOptIn);
+  }
+
+  private async runDatedRecipe(
+    context: RecipeContext,
+    kind: 'fee' | 'renewal',
+    sendTime: string,
+    steps: RecipeStep[]
+  ): Promise<void> {
+    const { rule } = context;
+    const prisma = this.getPrisma();
+    const window = this.reminderDay(context, sendTime);
+    if (!window) return;
+    const { todayDay, sinceDay } = window;
+
+    const candidates: Candidate[] = [];
+    for (const step of steps) {
+      const needsOptIn = step.channel !== 'Telegram';
+      const offsetDays = step.offsetDays ?? 0;
+      const target = todayDay - offsetDays * DAY_MS;
+      // Records dated before activation get no messages at all, follow-ups included.
+      if (target < sinceDay) continue;
+      const window = { gte: new Date(target), lt: new Date(target + DAY_MS) };
+      if (kind === 'fee') {
+        const invoices = await prisma.paymentInvoice.findMany({
+          where: { customerId: rule.customerId, dueDate: window },
+        });
+        for (const invoice of invoices) {
+          candidates.push({
+            id: invoice.id,
+            date: invoice.dueDate,
+            step,
+            check: () => this.checkFeeRecord(rule.customerId, invoice.id, offsetDays, target, needsOptIn),
+          });
+        }
+      } else {
+        const plans = await prisma.contactMembership.findMany({
+          where: { customerId: rule.customerId, expiryDate: window },
+        });
+        for (const plan of plans) {
+          candidates.push({
+            id: plan.id,
+            date: plan.expiryDate!,
+            step,
+            check: () => this.checkPlanRecord(rule.customerId, plan.id, target, needsOptIn),
+          });
+        }
+      }
+    }
+    await this.sendOnePerContact(context, candidates, window.dateKey);
+  }
+
+  /** Today's workspace date once the send time has come, or null when nothing should go now. */
+  private reminderDay(context: RecipeContext, sendTime: string) {
+    const { now, quietHours, timeZone, since } = context;
+    const today = getLocalPartsInTimeZone(now, timeZone);
+    const [hour, minute] = sendTime.split(':').map(Number) as [number, number];
+    let due = zonedLocalToUtc({ ...today, hour, minute, second: 0, timeZone });
+    if (isWithinQuietHours(quietHours, due, timeZone)) {
+      due = computeNextQuietHoursEndUtc(quietHours, due, timeZone);
+    }
+    // Reminders not sent by the evening are dropped, never carried to another day.
+    if (now < due || due < since || today.hour >= LAST_SEND_HOUR) return null;
+
+    const sinceLocal = getLocalPartsInTimeZone(since, timeZone);
+    return {
+      todayDay: Date.UTC(today.year, today.month - 1, today.day),
+      sinceDay: Date.UTC(sinceLocal.year, sinceLocal.month - 1, sinceLocal.day),
+      dateKey: `${today.year}-${today.month}-${today.day}`,
+    };
+  }
+
+  private async sendOnePerContact(
+    context: RecipeContext,
+    candidates: Candidate[],
+    dateKey: string
+  ): Promise<void> {
+    const { rule, now } = context;
+    // Oldest date first, so the most pressing record is the one that gets the day's message.
+    candidates.sort((a, b) => dayOf(a.date) - dayOf(b.date) || a.id.localeCompare(b.id));
+
+    const messaged = new Set<string>();
+    for (const candidate of candidates) {
+      try {
+        const found = await candidate.check();
+        const phone = found.phone.replace(/\D/g, '');
+        const skip = (reason: string) =>
+          this.recordSkip(
+            {
+              customerId: rule.customerId,
+              automationId: rule.id,
+              recipientName: found.name || 'Unknown',
+              recipientPhone: found.phone || 'unknown',
+              reason: `Skipped: ${reason}`.slice(0, 255),
+            },
+            `${rule.id}:skip:${candidate.id}:${dateKey}`
+          );
+        if (!found.send) {
+          await skip(found.reason);
+          continue;
+        }
+        // One message per number per day for this recipe, however many records are due.
+        const dayKey = `${rule.id}:recipe.day:${phone}:${dateKey}`;
+        if (messaged.has(phone)) {
+          await skip('one message a day per contact');
+          continue;
+        }
+        messaged.add(phone);
+        await this.executeAutomationForRecipient({
+          automationId: rule.id,
+          customerId: rule.customerId,
+          recipientName: found.name,
+          recipientPhone: found.phone,
+          contactId: found.contactId,
+          duplicateKey: dayKey,
+          variables: found.variables,
+          now,
+          step: candidate.step,
+          revalidate: candidate.check,
+        });
+      } catch {
+        // A record that cannot be read or checked is not sent; the next tick tries again.
+      }
+    }
+  }
+
+  private async runCustomRecipe(
+    context: RecipeContext,
+    recipe: CustomRecipe,
+    steps: RecipeStep[]
+  ): Promise<void> {
+    const { rule } = context;
+    const window = this.reminderDay(context, recipe.sendTime);
+    if (!window) return;
+    const { todayDay, sinceDay, dateKey } = window;
+    if (recipe.stop.endDate && todayDay > Date.parse(recipe.stop.endDate)) return;
+
+    // The occurrence each reminder is about today; none before activation.
+    const targets = steps
+      .map((step) => ({ step, target: todayDay - (step.offsetDays ?? 0) * DAY_MS }))
+      .filter(({ target }) => target >= sinceDay);
+    if (targets.length === 0) return;
+
+    const candidates: Candidate[] = [];
+    await this.forEachDateRecord(rule.customerId, recipe, undefined, async (record) => {
+      const date = record.date;
+      if (!date) return;
+      for (const { step, target } of targets) {
+        if (!occursOn(dayOf(date), target, recipe.repeat)) continue;
+        candidates.push({
+          id: record.id,
+          date,
+          step,
+          check: () => this.checkCustomRecord(context, recipe, record.id, target, dateKey),
+        });
+      }
+    });
+    await this.sendOnePerContact(context, candidates, dateKey);
+  }
+
+  /** Every record holding the recipe's date, or just one of them when an id is given. */
+  private async forEachDateRecord(
+    customerId: string,
+    recipe: CustomRecipe,
+    id: string | undefined,
+    handle: (record: DateRecord) => Promise<void>
+  ): Promise<void> {
+    const prisma = this.getPrisma();
+    const { source, key } = recipe.dateField;
+    const where = { customerId, ...(id ? { id } : {}) };
+
+    if (source === 'own') {
+      await forEachPage(
+        (cursor) =>
+          prisma.contactDateField.findMany({
+            where: { ...where, label: { equals: key, mode: 'insensitive' } },
+            orderBy: { id: 'asc' },
+            ...cursor,
+          }),
+        async (row) => {
+          // The database's case-insensitive match treats _ and % as wildcards, so compare again.
+          if (row.label.toLowerCase() !== key.toLowerCase()) return;
+          await handle({ id: row.id, date: row.value, contactId: row.contactId });
+        }
+      );
+      return;
+    }
+
+    switch (key) {
+      case 'birth_date':
+      case 'customer_since': {
+        const column = key === 'birth_date' ? 'dateOfBirth' : 'customerSince';
+        await forEachPage(
+          (cursor) =>
+            prisma.contact.findMany({
+              where: { ...where, deletedAt: null, [column]: { not: null } },
+              orderBy: { id: 'asc' },
+              ...cursor,
+            }),
+          (row) => handle({ id: row.id, date: row[column], contactId: row.id })
+        );
+        return;
+      }
+      case 'plan_start':
+      case 'plan_expiry':
+        await forEachPage(
+          (cursor) => prisma.contactMembership.findMany({ where, orderBy: { id: 'asc' }, ...cursor }),
+          (row) =>
+            handle({
+              id: row.id,
+              date: key === 'plan_start' ? row.startDate : row.expiryDate,
+              contactId: row.contactId,
+              problem: row.status === 'ACTIVE' ? undefined : `plan is ${row.status.toLowerCase()}`,
+            })
+        );
+        return;
+      case 'appointment_date':
+        await forEachPage(
+          (cursor) => prisma.appointment.findMany({ where, orderBy: { id: 'asc' }, ...cursor }),
+          (row) =>
+            handle({
+              id: row.id,
+              // Only a plain YYYY-MM-DD appointment date is trusted.
+              date: /^\d{4}-\d{2}-\d{2}$/.test(row.scheduledDate)
+                ? new Date(`${row.scheduledDate}T00:00:00Z`)
+                : null,
+              contactId: row.contactId,
+              phone: row.phone,
+              time: row.scheduledTime,
+              problem: ['Scheduled', 'Confirmed', 'Rescheduled'].includes(row.status)
+                ? undefined
+                : `appointment is ${row.status.toLowerCase()}`,
+            })
+        );
+        return;
+      case 'invoice_due':
+        await forEachPage(
+          (cursor) => prisma.paymentInvoice.findMany({ where, orderBy: { id: 'asc' }, ...cursor }),
+          (row) => {
+            const unpaid =
+              ['Pending', 'Overdue', 'Partially_Paid'].includes(row.status) &&
+              Number(row.outstandingAmount) >= 0.01;
+            return handle({
+              id: row.id,
+              date: row.dueDate,
+              contactId: row.contactId,
+              phone: row.phone,
+              problem: unpaid ? undefined : 'invoice is paid or unclear',
+            });
+          }
+        );
+    }
+  }
+
+  /** Reads the record and contact afresh and applies the stop conditions. */
+  private async checkCustomRecord(
+    context: RecipeContext,
+    recipe: CustomRecipe,
+    recordId: string,
+    target: number,
+    dateKey: string
+  ): Promise<RecordCheck> {
+    const prisma = this.getPrisma();
+    const { customerId, id: ruleId } = context.rule;
+    let record: DateRecord | undefined;
+    await this.forEachDateRecord(customerId, recipe, recordId, async (found) => {
+      record = found;
+    });
+    if (!record) return { send: false, reason: 'record no longer exists', name: '', phone: '' };
+
+    const contact = await prisma.contact.findFirst({
+      where: {
+        customerId,
+        deletedAt: null,
+        ...(record.contactId
+          ? { id: record.contactId }
+          : { phone: { in: normalizePhoneVariants(record.phone ?? '') } }),
+      },
+    });
+    const { source, key } = recipe.dateField;
+    const date = record.date;
+    const problem =
+      record.problem ??
+      (!date || date.getTime() !== dayOf(date)
+        ? 'date is missing or unclear'
+        : !occursOn(date.getTime(), target, recipe.repeat)
+          ? 'date changed'
+          : key === 'appointment_date' && source === 'builtin' && this.isTooLate(context, record, target)
+            ? 'too close to the appointment time'
+            : undefined);
+    const checked = withContact(
+      problem
+        ? { reason: problem }
+        : {
+            variables: {
+              date: new Date(target).toISOString().slice(0, 10),
+              fieldName: source === 'own' ? key : BUILTIN_DATE_FIELDS[key as BuiltinDateField],
+            },
+          },
+      contact,
+      record.phone ?? null,
+      '',
+      recipe.channel !== 'Telegram'
+    );
+    if (!checked.send) return checked;
+    const stop = (reason: string): RecordCheck => ({
+      send: false,
+      reason,
+      name: checked.name,
+      phone: checked.phone,
+    });
+
+    const stopLabel = recipe.stop.label?.trim().toLowerCase();
+    if (stopLabel && contact?.label?.trim().toLowerCase() === stopLabel) {
+      return stop('stopped by contact label');
+    }
+    if (recipe.stop.maxSends) {
+      const todayKey = `${ruleId}:recipe.day:${checked.phone.replace(/\D/g, '')}:${dateKey}`;
+      const history = await prisma.automationExecution.findMany({
+        where: { customerId, automationId: ruleId, recipientPhone: checked.phone },
+      });
+      const sends = history.filter(
+        (e) =>
+          !e.isTest &&
+          e.duplicateKey !== todayKey &&
+          (e.status === 'Success' ||
+            e.reason === SEND_STARTED ||
+            e.reason === TELEGRAM_UNCONFIRMED)
+      ).length;
+      if (sends >= recipe.stop.maxSends) return stop('send limit reached');
+    }
+    return checked;
+  }
+
+  private async runBirthdayRecipe(
+    context: RecipeContext,
+    sendTime: string,
+    step: RecipeStep
+  ): Promise<void> {
+    const { rule, now, quietHours, timeZone, since } = context;
+    const today = getLocalPartsInTimeZone(now, timeZone);
+    const [hour, minute] = sendTime.split(':').map(Number) as [number, number];
+    let due = zonedLocalToUtc({ ...today, hour, minute, second: 0, timeZone });
+    // A send time inside quiet hours waits for them to end.
+    if (isWithinQuietHours(quietHours, due, timeZone)) {
+      due = computeNextQuietHoursEndUtc(quietHours, due, timeZone);
+    }
+    if (now < due || due < since || today.hour >= LAST_SEND_HOUR) return;
+
+    await forEachPage(
+      (cursor) =>
+        this.getPrisma().contact.findMany({
+          where: {
+            customerId: rule.customerId,
+            deletedAt: null,
+            dateOfBirth: { not: null },
+            ...(step.channel === 'Telegram' ? TELEGRAM_CONTACTS : { consentStatus: 'Opted_In' }),
+          },
+          select: { id: true, name: true, phone: true, dateOfBirth: true },
+          orderBy: { id: 'asc' },
+          ...cursor,
+        }),
+      async (contact) => {
+        if (!contact.dateOfBirth || !isBirthdayOn(new Date(contact.dateOfBirth), today)) return;
+        await this.executeAutomationForRecipient({
+          automationId: rule.id,
+          customerId: rule.customerId,
+          recipientName: contact.name,
+          recipientPhone: contact.phone,
+          contactId: contact.id,
+          duplicateKey: `${rule.id}:recipe.birthday:${contact.id}:${today.year}`,
+          variables: { name: contact.name },
+          now,
+          step,
+        });
+      }
+    );
+  }
+
+  private async runAppointmentRecipe(context: RecipeContext, steps: RecipeStep[]): Promise<void> {
+    const { rule, now, quietHours, timeZone, since } = context;
+    const prisma = this.getPrisma();
+
+    // Read from the record on every tick, so cancelling stops and rescheduling resets by itself.
+    await forEachPage(
+      (cursor) =>
+        prisma.appointment.findMany({
+          where: {
+            customerId: rule.customerId,
+            status: { in: ['Scheduled', 'Confirmed', 'Rescheduled'] },
+          },
+          orderBy: { id: 'asc' },
+          ...cursor,
+        }),
+      async (appointment) => {
+        const zone = await this.resolveAppointmentTimeZone(
+          prisma,
+          rule.customerId,
+          appointment.timezone
+        );
+        const at = parseAppointmentDateTime(
+          appointment.scheduledDate,
+          appointment.scheduledTime,
+          zone
+        );
+        if (!at || at <= now) return;
+
+        for (const step of steps) {
+          let key = `${rule.id}:recipe.${step.name}:${appointment.id}`;
+          if (step.name === 'confirmation') {
+            const bookedAt = appointment.createdAt;
+            if (bookedAt < since || now.getTime() - bookedAt.getTime() > CONFIRMATION_WINDOW_MS) {
+              continue;
+            }
+          } else {
+            let due = new Date(at.getTime() - step.hoursBefore * 60 * 60 * 1000);
+            const deadline = reminderDeadline(at, step.hoursBefore);
+            if (isWithinQuietHours(quietHours, due, timeZone)) {
+              const quietEnd = computeNextQuietHoursEndUtc(quietHours, due, timeZone);
+              // Waiting would be too late, so it goes just before quiet hours begin.
+              due =
+                quietEnd <= deadline
+                  ? quietEnd
+                  : new Date(
+                      computeQuietHoursStartUtc(quietHours, due, timeZone).getTime() -
+                        PRE_QUIET_MARGIN_MS
+                    );
+            }
+            if (now < due || now > deadline || due < since) continue;
+            key += `:${at.toISOString()}`;
+          }
+
+          await this.executeAutomationForRecipient({
+            automationId: rule.id,
+            customerId: rule.customerId,
+            recipientName: appointment.customerName,
+            recipientPhone: appointment.phone,
+            contactId: appointment.contactId ?? undefined,
+            duplicateKey: key,
+            variables: {
+              name: appointment.customerName,
+              appointmentType: appointment.appointmentType,
+              counselorName: appointment.counselorName ?? '',
+              date: appointment.scheduledDate,
+              time: appointment.scheduledTime,
+            },
+            now,
+            step,
+          });
+        }
+      }
+    );
   }
 }
