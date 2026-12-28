@@ -29,8 +29,8 @@ const SUPER_1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 
 const SAMPLE_GO_CSV = [
   'input_id,link,title,category,address,website,phone,review_count,review_rating,place_id,complete_address,emails',
-  'id1,https://maps.google.com/?cid=1,"Smile Dental, Clinic",Dentist,"123 Main St, Mumbai",https://smiledental.in,+91 98765 43210,42,4.8,ChIJ_1,"{""city"":""Mumbai"",""country"":""India""}","info@smiledental.in, care@smiledental.in"',
-  'id2,https://maps.google.com/?cid=2,=SUM(A1),Clinic,"456 Park Ave",https://no-phone.in,,5,4.1,ChIJ_2,"{""city"":""Delhi"",""country"":""India""}",',
+  'id1,https://maps.google.com/?cid=1,"Smile Dental, Clinic",Dentist,"123 Main St, Mumbai",https://smiledental.in,+91 98765 43210,42,4.8,ChIJtestplace000000000000001,"{""city"":""Mumbai"",""country"":""India""}","info@smiledental.in, care@smiledental.in"',
+  'id2,https://maps.google.com/?cid=2,=SUM(A1),Clinic,"456 Park Ave",https://no-phone.in,,5,4.1,ChIJtestplace000000000000002,"{""city"":""Delhi"",""country"":""India""}",',
 ].join('\r\n');
 
 function createMockPrisma() {
@@ -295,12 +295,25 @@ describe('Google Scraper Sidecar Backend Integration (Mocked Go HTTP)', () => {
     expect(bizRes.status).toBe(200);
     expect(bizRes.body.data.total).toBe(2);
 
-    // 4. Import Selected to CRM Leads (1 imported, 1 skipped due to missing phone)
+    // LF-2: only the Place ID is stored, nothing else from the scraper
+    for (const item of bizRes.body.data.items) {
+      expect(item.name).toBe(item.placeId);
+      expect(item.source).toBe('Google Scraper (Place ID)');
+      expect([item.phone, item.email, item.address, item.website]).toEqual([undefined, undefined, undefined, undefined]);
+    }
+
+    // 4. Import with the team's own contact (1 imported, 1 skipped because none was entered)
     const ids = bizRes.body.data.items.map((b: { id: string }) => b.id);
     const importRes = await request(app)
       .post('/api/v1/google-places/businesses/import')
       .set('Authorization', `Bearer ${adminToken}`)
-      .send({ businessIds: ids, duplicateStrategy: 'skip' });
+      .send({
+        businessIds: ids,
+        duplicateStrategy: 'skip',
+        optInRecorded: true,
+        optInText: 'Signed form',
+        ownContacts: [{ businessId: ids[0], name: 'Our contact', phone: '+919800000042' }],
+      });
     expect(importRes.status).toBe(200);
     expect(importRes.body.data).toMatchObject({ imported: 1, skippedNoPhone: 1, duplicates: 0 });
     expect(mockDb.leads).toHaveLength(1);

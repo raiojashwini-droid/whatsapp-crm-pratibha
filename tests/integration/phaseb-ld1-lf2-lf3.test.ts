@@ -314,8 +314,77 @@ describe('LF-2 Place ID only', () => {
   });
 });
 
+describe('LF-2 scraper results, owner and notes', () => {
+  const PLACE_ID = 'ChIJtestplace000000000000001';
+  const csv = [
+    'title,phone,cid,place_id',
+    `Apex,+919800000001,1651958,${PLACE_ID}`,
+    'No place id,+919800000002,16519582940102929223,',
+    'Data id only,+919800000003,1,0x14e732fd76f0d90d:0xe5415928d6702b47',
+  ].join('\r\n');
+
+  it('saves only the Place ID, skips rows without one and leaves existing data alone', async () => {
+    const upserts: any[] = [];
+    const prisma = {
+      googleExtractedBusiness: { upsert: async (args: any) => upserts.push(args) },
+      googlePlacesSearch: { updateMany: async () => ({ count: 1 }) },
+    };
+    const goClient = { getJob: async () => ({ status: 'ok' }), downloadCsv: async () => csv, deleteJob: async () => {} };
+    const service = new GoogleService(() => prisma as unknown as PrismaClient, env, {
+      goScraperClient: goClient as never,
+      walletService: {} as never,
+    });
+    await service.processSearchJob({ customerId: CUST, searchId: 's1', externalJobId: 'j1', extractEmails: true, chargedAmount: 0 });
+
+    expect(upserts).toHaveLength(1);
+    expect(upserts[0].create).toEqual({
+      customerId: CUST,
+      searchId: 's1',
+      name: PLACE_ID,
+      placeId: PLACE_ID,
+      source: 'Google Scraper (Place ID)',
+      status: 'Extracted',
+    });
+    expect(upserts[0].update).toEqual({ searchId: 's1' });
+  });
+
+  it('explains why details cannot open without a Places key, and charges nothing', async () => {
+    const biz = { id: 'biz-1', customerId: CUST, placeId: PLACE_ID, rating: null, source: 'Google Scraper (Place ID)' };
+    let calls = 0;
+    const prisma = { googleExtractedBusiness: { findFirst: async () => biz } };
+    const service = new GoogleService(
+      () => prisma as unknown as PrismaClient,
+      { ...env, GOOGLE_PLACES_API_KEY: undefined },
+      { walletService: {} as never, fetchImpl: (async () => (calls++, new Response('{}'))) as typeof fetch }
+    );
+    const result = await service.getBusinessLiveDetails(CUST, 'biz-1');
+    expect(result.liveDetails).toBeNull();
+    expect(result.detailsMessage).toContain('not charged');
+    expect(calls).toBe(0);
+  });
+
+  it('saves owner and notes only for a user of the same workspace', async () => {
+    const updates: any[] = [];
+    const prisma = {
+      googleExtractedBusiness: {
+        findFirst: async () => ({ id: 'biz-1' }),
+        update: async (args: any) => (updates.push(args.data), args.data),
+      },
+      user: { findFirst: async ({ where }: any) => (where.id === 'own-user' && where.customerId === CUST ? { id: where.id } : null) },
+    };
+    const service = new GoogleService(() => prisma as unknown as PrismaClient, env, { walletService: {} as never });
+    await service.updateBusinessStatus(CUST, 'biz-1', { ownerUserId: 'own-user', notes: 'Call Monday' });
+    await expect(service.updateBusinessStatus(CUST, 'biz-1', { ownerUserId: 'other' })).rejects.toThrow('workspace');
+    await service.updateBusinessStatus(CUST, 'biz-1', { status: 'Qualified' });
+    expect(updates).toEqual([
+      { status: undefined, ownerUserId: 'own-user', notes: 'Call Monday' },
+      { status: 'Qualified', ownerUserId: undefined, notes: undefined },
+    ]);
+  });
+});
+
 describe('LF-3 exports', () => {
-  const google = ['Google Places API', 'Google Maps Scraper', 'Google Places'];
+  const google = ['Google Places API', 'Google Maps Scraper', 'Google Places', 'Google Scraper (Place ID)'];
   const admin = { ...actor, dashboardTier: DASHBOARD_TIERS.CUSTOMER_ADMIN };
 
   it('excludes only Google sources from the leads export and keeps the caller filters', async () => {

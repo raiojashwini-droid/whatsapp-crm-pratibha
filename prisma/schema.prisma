@@ -1218,6 +1218,8 @@ model GoogleExtractedBusiness {
   source      String   @default("Google Places") @db.VarChar(64)
   status      String   @default("Extracted") @db.VarChar(32)
   extractedAt DateTime @default(now())
+  ownerUserId String?  @db.Uuid
+  notes       String?  @db.Text
 
   customer Customer            @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   search   GooglePlacesSearch? @relation(fields: [searchId], references: [id], onDelete: SetNull, onUpdate: Cascade)
