@@ -15,6 +15,8 @@ export interface SendWhatsAppMessageParams {
   templateName?: string;
   templateLanguage?: string;
   templateComponents?: unknown[];
+  /** Echoed back by Meta in this message's status webhooks. */
+  callbackData?: string;
 }
 
 export interface SubmitWhatsAppTemplateParams {
@@ -366,6 +368,8 @@ export class MetaGraphClient {
     if (params.messagingAccountId) {
       payload.messaging_account_id = params.messagingAccountId;
     }
+
+    if (params.callbackData) payload.biz_opaque_callback_data = params.callbackData;
 
     const res = await this.requestJson<{ messages?: Array<{ id?: string }> }>(
       this.buildUrl(`/${params.phoneNumberId}/messages`),

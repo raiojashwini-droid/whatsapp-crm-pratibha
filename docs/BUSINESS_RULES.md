@@ -25,6 +25,7 @@ All rules below are verified in the existing frontend implementation (`whatsappc
 - **No Negative Balance (backend):** A charge is refused when the available balance is below its price, whatever `autoPauseOnZeroBalance` is set to; the setting is stored but has no effect. Campaigns do not pause on a low balance: each recipient that cannot be paid for is marked `Failed` and can be retried after a recharge.
 - **Wallet ledger (backend):** The ledger is append-only and only a payment matching the recharge order (amount and currency) is credited. Unfinished and failed checkouts do not appear in wallet history. See WALLET_LEDGER.md.
 - **Recharge (backend):** Only the signed Razorpay webhook credits a wallet, in INR. Payments that cannot be credited are listed for the super admin.
+- **Message charges (backend):** With `WALLET_HOLDS_ENABLED=true` the price is held on send, debited when WhatsApp reports a billable delivery, and released on failure. Held money cannot be spent. See WALLET_LEDGER.md.
 
 ## 4. Messaging, Automations & Guardrails
 - **24-Hour Service Window (`SimpleInbox.jsx`):** Tracks `lastInboundAt`; freeform messages outside the 24h window require an approved template in production.

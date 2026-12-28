@@ -1525,6 +1525,29 @@ export class WebhooksService {
               },
             });
 
+            // Settle the hold first: a billable delivery debits it, a failure releases it.
+            const pricing = (st as { pricing?: { billable?: unknown } }).pricing;
+            const chargeKey = (st as { biz_opaque_callback_data?: unknown }).biz_opaque_callback_data;
+            try {
+              await new WalletService(this.getPrisma, this.env).applyDeliveryStatus({
+                customerId: channelAccount.customerId,
+                status: nextStatus,
+                externalMessageId: st.id,
+                ...(typeof chargeKey === 'string' ? { chargeKey } : {}),
+                ...(typeof pricing?.billable === 'boolean' ? { billable: pricing.billable } : {}),
+              });
+            } catch (err) {
+              createLogger(this.env).error(
+                {
+                  err: err instanceof Error ? err.message : String(err),
+                  customerId: channelAccount.customerId,
+                  externalMessageId: st.id,
+                },
+                'Wallet hold settlement failed for WhatsApp message'
+              );
+              deferredError = deferredError ?? err;
+            }
+
             // Checked on the message's current state, not on msgUpdate.count, so a redelivered or
             // retried event still refunds a charge that an earlier run missed. Delivered and read
             // messages never become 'failed'.

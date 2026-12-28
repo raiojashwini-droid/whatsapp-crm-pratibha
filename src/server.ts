@@ -204,6 +204,10 @@ const schedulerTimer = setInterval(() => {
     .catch((err) => {
       logger.warn({ err }, 'Quota sweep error');
     });
+  // Runs with holds off too, so holds taken earlier still settle.
+  walletService.expireHolds().catch((err) => {
+    logger.warn({ err }, 'Wallet hold expiry sweep error');
+  });
   subscriptionService.runExpirySweep().catch((err) => {
     logger.warn({ err }, 'Subscription expiry sweep error');
   });

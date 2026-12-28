@@ -328,7 +328,7 @@ describe.skipIf(!url)('wallet ledger and recharge (real PostgreSQL, append-only)
 
   it('message and lead-search refunds append Refund rows once', async () => {
     const w = await workspace();
-    const charge = await wallet.deductForMessage({ customerId: w.id, category: 'Service', idempotencyKey: `wa_msg_${w.id}` });
+    const charge = await wallet.deductForMessage({ customerId: w.id, category: 'Service', idempotencyKey: `wa_msg_${w.id}`, usageReference: 'test' });
     expect(charge.ok).toBe(true);
     const refund = () =>
       wallet.refundMessageDeduction({ customerId: w.id, amount: 1, idempotencyKey: `wa_msg_${w.id}` });
@@ -348,7 +348,7 @@ describe.skipIf(!url)('wallet ledger and recharge (real PostgreSQL, append-only)
       data: { customerId: w.id, name: 'c', audienceSource: 'manual' },
     });
     const row = await db.walletTransaction.create({
-      data: { customerId: w.id, campaignId: campaign.id, type: 'Deduction', entryType: 'Debit', amount: 1, balanceAfter: 99, status: 'Success' },
+      data: { customerId: w.id, campaignId: campaign.id, type: 'Deduction', entryType: 'Debit', amount: 1, balanceAfter: 99, status: 'Success', usageReference: 'test' },
     });
 
     await expect(db.walletTransaction.update({ where: { id: row.id }, data: { note: 'x' } })).rejects.toThrow('append-only: UPDATE');

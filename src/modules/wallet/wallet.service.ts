@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { PaymentFollowUpReason, PricingCategory, Prisma, PrismaClient } from '@prisma/client';
+import type { MessageHold, PaymentFollowUpReason, PricingCategory, Prisma, PrismaClient } from '@prisma/client';
 import {
   BadRequestError,
   ForbiddenError,
@@ -39,6 +39,15 @@ export interface FollowUpInput {
 
 const toPaise = (amount: number) => Math.round(amount * 100);
 
+/** A Meta delivery status, matched to its send by the echoed key or the provider message id. */
+export interface DeliveryStatusInput {
+  customerId: string;
+  status: 'sent' | 'delivered' | 'read' | 'failed';
+  externalMessageId: string;
+  chargeKey?: string;
+  billable?: boolean;
+}
+
 export interface WalletActorContext {
   userId: string;
   ipAddress?: string;
@@ -52,6 +61,10 @@ export interface DeductForMessageInput {
   campaignId?: string | null;
   note?: string;
   idempotencyKey?: string;
+  /** The message being paid for. With holds enabled, the price is held until delivery. */
+  messageId?: string;
+  /** What a non-message debit is for, e.g. `google_search:<id>`. */
+  usageReference?: string;
 }
 
 export type DeductForMessageResult =
@@ -61,6 +74,8 @@ export type DeductForMessageResult =
       unitPrice: number;
       balanceAfter: number;
       alreadyCharged?: boolean;
+      /** Amount held, not yet debited, for this send. `deducted` is then 0. */
+      held?: number;
       /** Ledger key of this charge. Refunds must use it, not the key that was asked for. */
       chargeKey?: string;
     }
@@ -109,6 +124,9 @@ const MAX_CHARGES_PER_KEY = 1000;
 async function findLatestCharge(tx: Prisma.TransactionClient, baseKey: string) {
   for (let n = 0; n < MAX_CHARGES_PER_KEY; n += 1) {
     const key = n === 0 ? baseKey : `${baseKey}:r${n}`;
+    // A key whose hold was ever released is finished, even if a late delivery debited it.
+    const hold = await tx.messageHold?.findUnique({ where: { chargeKey: key } });
+    if (hold?.releaseReason) continue;
     const charge = await tx.walletTransaction.findUnique({ where: { gatewayReference: key } });
     if (!charge || charge.status !== 'Success') return { key, charge: null };
     const refund = await tx.walletTransaction.findUnique({
@@ -1117,6 +1135,21 @@ export class WalletService {
         }
       }
 
+      if (chargeKey && input.messageId) {
+        const open = await tx.messageHold?.findUnique({ where: { chargeKey } });
+        if (open?.status === 'Held') {
+          return {
+            ok: true,
+            deducted: 0,
+            held: Number(open.amount),
+            unitPrice,
+            balanceAfter: Number(lockedCustomer.walletBalance),
+            alreadyCharged: true,
+            chargeKey,
+          };
+        }
+      }
+
       const walletBalance = Number(lockedCustomer.walletBalance);
       if (totalCost <= 0) {
         return { ok: true, deducted: 0, unitPrice: 0, balanceAfter: walletBalance, chargeKey };
@@ -1139,6 +1172,8 @@ export class WalletService {
             amount: totalCost.toFixed(4),
             balanceAfter: walletBalance.toFixed(4),
             status: 'Failed',
+            messageId: input.messageId ?? null,
+            usageReference: input.usageReference ?? null,
             note: input.note
               ? `${input.note} (Insufficient balance)`
               : `Insufficient wallet balance for ${input.category}`,
@@ -1154,6 +1189,47 @@ export class WalletService {
 
       // Obsolete Customer.monthlySpendCap is intentionally not enforced to avoid blocking
       // legitimate paid wallet deductions while preserving historical DB columns and monthlySpend tracking.
+
+      if (this.env.WALLET_HOLDS_ENABLED && input.messageId && chargeKey) {
+        await tx.customer.update({
+          where: { id: input.customerId },
+          data: { reservedBalance: (reservedBalance + totalCost).toFixed(4) },
+        });
+        await tx.walletTransaction.create({
+          data: {
+            customerId: input.customerId,
+            campaignId: input.campaignId ?? null,
+            messageId: input.messageId,
+            type: 'Hold',
+            entryType: 'Hold',
+            category: input.category,
+            quantity,
+            unitPrice: unitPrice.toFixed(4),
+            amount: totalCost.toFixed(4),
+            balanceAfter: walletBalance.toFixed(4),
+            status: 'Held',
+            gatewayReference: `${chargeKey}:hold`,
+            note: input.note ?? `Held for ${input.category} WhatsApp message`,
+          },
+        });
+        await tx.messageHold.create({
+          data: {
+            customerId: input.customerId,
+            messageId: input.messageId,
+            chargeKey,
+            amount: totalCost.toFixed(4),
+            expiresAt: new Date(Date.now() + this.env.WALLET_HOLD_EXPIRY_DAYS * 86_400_000),
+          },
+        });
+        return {
+          ok: true,
+          deducted: 0,
+          held: totalCost,
+          unitPrice,
+          balanceAfter: walletBalance,
+          chargeKey,
+        };
+      }
 
       const nextBalance = Number((walletBalance - totalCost).toFixed(4));
       const nextMonthlySpend = Number((monthlySpend + totalCost).toFixed(4));
@@ -1179,6 +1255,8 @@ export class WalletService {
           balanceAfter: nextBalance.toFixed(4),
           status: 'Success',
           ...(chargeKey ? { gatewayReference: chargeKey } : {}),
+          messageId: input.messageId ?? null,
+          usageReference: input.usageReference ?? null,
           note: input.note ?? `${input.category} WhatsApp message deduction`,
         },
       });
@@ -1323,6 +1401,11 @@ export class WalletService {
         return { ok: false, refunded: 0 };
       }
 
+      // A debit that came from a hold was confirmed by a delivery status; it is not refunded.
+      if (await tx.messageHold?.findUnique({ where: { chargeKey: input.idempotencyKey } })) {
+        return { ok: true, refunded: 0 };
+      }
+
       if (typeof tx.walletTransaction.findUnique === 'function') {
         const existingRefund = await tx.walletTransaction.findUnique({
           where: { gatewayReference: refundRef },
@@ -1401,6 +1484,12 @@ export class WalletService {
       }
 
       const { key, charge } = await findLatestCharge(tx, messageChargeKey(input.messageId));
+      const hold = await tx.messageHold?.findUnique({ where: { chargeKey: key } });
+      if (hold) {
+        // Held: nothing was debited, so release it. Debited: Meta confirmed delivery.
+        if (hold.status === 'Held') await this.releaseHeld(tx, hold, 'send_failed');
+        return { refunded: 0 };
+      }
       if (!charge) return { refunded: 0 };
       const amount = Number(charge.amount);
       if (!(amount > 0)) return { refunded: 0 };
@@ -1437,5 +1526,191 @@ export class WalletService {
       });
       return { refunded: amount };
     });
+  }
+  private async lockBalances(tx: Prisma.TransactionClient, customerId: string) {
+    const rows = await tx.$queryRaw<
+      Array<{ walletBalance: string; reservedBalance: string; monthlySpend: string }>
+    >`
+      SELECT "walletBalance", "reservedBalance", "monthlySpend"
+      FROM "Customer" WHERE "id" = ${customerId}::uuid FOR UPDATE
+    `;
+    const row = rows[0];
+    if (!row) throw new NotFoundError('Customer workspace not found');
+    return {
+      wallet: Number(row.walletBalance),
+      reserved: Number(row.reservedBalance),
+      spend: Number(row.monthlySpend),
+    };
+  }
+
+  /** Releases an open hold. The caller holds the customer row lock. */
+  private async releaseHeld(tx: Prisma.TransactionClient, hold: MessageHold, reason: string) {
+    const balances = await this.lockBalances(tx, hold.customerId);
+    const amount = Number(hold.amount);
+    await tx.customer.update({
+      where: { id: hold.customerId },
+      data: { reservedBalance: Math.max(0, balances.reserved - amount).toFixed(4) },
+    });
+    const held = await tx.walletTransaction.findUnique({
+      where: { gatewayReference: `${hold.chargeKey}:hold` },
+    });
+    await tx.walletTransaction.create({
+      data: {
+        customerId: hold.customerId,
+        campaignId: held?.campaignId ?? null,
+        messageId: hold.messageId,
+        type: 'Release',
+        entryType: 'Release',
+        category: held?.category ?? null,
+        amount: amount.toFixed(4),
+        balanceAfter: balances.wallet.toFixed(4),
+        status: 'Released',
+        gatewayReference: `${hold.chargeKey}:release`,
+        note: `Hold released: ${reason.replace(/_/g, ' ')}`,
+      },
+    });
+    await tx.messageHold.update({
+      where: { id: hold.id },
+      data: { status: 'Released', releaseReason: reason },
+    });
+  }
+
+  /**
+   * Debits a delivered send. A held amount is always covered. After a release (a late delivery) the
+   * debit happens only if the available balance covers it; otherwise it is listed for follow-up.
+   */
+  private async debitDelivered(tx: Prisma.TransactionClient, hold: MessageHold) {
+    const balances = await this.lockBalances(tx, hold.customerId);
+    const amount = Number(hold.amount);
+    const stillHeld = hold.status === 'Held';
+    if (!stillHeld && balances.wallet - balances.reserved + 1e-9 < amount) {
+      await this.recordFollowUp(tx, {
+        customerId: hold.customerId,
+        orderReference: null,
+        paymentReference: hold.messageId,
+        eventReference: hold.chargeKey,
+        amount,
+        currency: 'INR',
+        reason: 'UncollectedDelivery',
+      });
+      return;
+    }
+    const nextBalance = Number((balances.wallet - amount).toFixed(4));
+    await tx.customer.update({
+      where: { id: hold.customerId },
+      data: {
+        walletBalance: nextBalance.toFixed(4),
+        monthlySpend: (balances.spend + amount).toFixed(4),
+        ...(stillHeld
+          ? { reservedBalance: Math.max(0, balances.reserved - amount).toFixed(4) }
+          : {}),
+      },
+    });
+    const held = await tx.walletTransaction.findUnique({
+      where: { gatewayReference: `${hold.chargeKey}:hold` },
+    });
+    await tx.walletTransaction.create({
+      data: {
+        customerId: hold.customerId,
+        campaignId: held?.campaignId ?? null,
+        messageId: hold.messageId,
+        type: 'Deduction',
+        entryType: 'Debit',
+        category: held?.category ?? null,
+        quantity: held?.quantity ?? 1,
+        unitPrice: held?.unitPrice ?? null,
+        amount: amount.toFixed(4),
+        balanceAfter: nextBalance.toFixed(4),
+        status: 'Success',
+        gatewayReference: hold.chargeKey,
+        note: `Delivered WhatsApp message (${hold.messageId})`,
+      },
+    });
+    await tx.messageHold.update({ where: { id: hold.id }, data: { status: 'Debited' } });
+  }
+
+  /**
+   * Settles the hold a Meta status refers to. Safe to call for every event, in any order and any
+   * number of times: the decision is made from the hold's own state under the customer row lock.
+   */
+  async applyDeliveryStatus(input: DeliveryStatusInput): Promise<void> {
+    const prisma = this.getPrisma();
+    if (!prisma.messageHold) return;
+
+    let found = input.chargeKey
+      ? await prisma.messageHold.findFirst({
+          where: { chargeKey: input.chargeKey, customerId: input.customerId },
+        })
+      : null;
+    if (!found) {
+      const message = await prisma.message.findFirst({
+        where: { customerId: input.customerId, externalMessageId: input.externalMessageId },
+        select: { id: true },
+      });
+      if (!message) return;
+      found = await prisma.messageHold.findFirst({
+        where: { messageId: message.id, customerId: input.customerId },
+        orderBy: { createdAt: 'desc' },
+      });
+    }
+    // No hold: the message was debited on send, or is not charged.
+    if (!found) return;
+    const holdId = found.id;
+
+    await prisma.$transaction(async (tx) => {
+      await this.lockBalances(tx, input.customerId);
+      const hold = await tx.messageHold.findUnique({ where: { id: holdId } });
+      if (!hold || hold.status === 'Debited') return;
+      if (input.billable !== undefined && hold.metaBillable === null) {
+        await tx.messageHold.update({
+          where: { id: hold.id },
+          data: { metaBillable: input.billable },
+        });
+      }
+      const billable = input.billable ?? hold.metaBillable ?? true;
+
+      if (input.status === 'failed' || !billable) {
+        if (hold.status === 'Held') {
+          await this.releaseHeld(tx, hold, billable ? 'delivery_failed' : 'not_billable');
+        }
+        return;
+      }
+      if (input.status === 'sent' || hold.releaseReason === 'not_billable') return;
+      await this.debitDelivered(tx, hold);
+    });
+  }
+
+  /**
+   * Settles holds that got no final status in time. A message already marked delivered is debited;
+   * the rest are released.
+   */
+  async expireHolds(now: Date = new Date()): Promise<number> {
+    const prisma = this.getPrisma();
+    if (!prisma.messageHold) return 0;
+    const due = await prisma.messageHold.findMany({
+      where: { status: 'Held', expiresAt: { lte: now } },
+      orderBy: { expiresAt: 'asc' },
+      take: 200,
+    });
+    let settled = 0;
+    for (const item of due) {
+      await prisma.$transaction(async (tx) => {
+        await this.lockBalances(tx, item.customerId);
+        const hold = await tx.messageHold.findUnique({ where: { id: item.id } });
+        if (hold?.status !== 'Held') return;
+        const message = await tx.message.findUnique({
+          where: { id: hold.messageId },
+          select: { status: true },
+        });
+        const delivered = message?.status === 'delivered' || message?.status === 'read';
+        if (delivered && hold.metaBillable !== false) {
+          await this.debitDelivered(tx, hold);
+        } else {
+          await this.releaseHeld(tx, hold, 'expired');
+        }
+        settled += 1;
+      });
+    }
+    return settled;
   }
 }

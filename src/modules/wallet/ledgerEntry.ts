@@ -17,7 +17,12 @@ export function ledgerEntryType(row: {
   return row.type;
 }
 
-/** Keeps unfinished checkouts (old pending recharge rows) out of wallet history. */
+/**
+ * Keeps unfinished checkouts (old pending recharge rows) and message holds out of wallet history:
+ * customers see the debits, and the held total on the wallet.
+ */
 export const HISTORY_FILTER: Prisma.WalletTransactionWhereInput = {
-  NOT: { AND: [{ type: 'Recharge' }, { status: 'Held' }] },
+  NOT: {
+    OR: [{ AND: [{ type: 'Recharge' }, { status: 'Held' }] }, { type: { in: ['Hold', 'Release'] } }],
+  },
 };

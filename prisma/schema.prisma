@@ -242,6 +242,7 @@ enum PaymentFollowUpReason {
   WorkspaceUnavailable
   Refunded
   Disputed
+  UncollectedDelivery
 }
 
 enum PaymentFollowUpStatus {
@@ -324,6 +325,7 @@ model Customer {
   walletTransactions    WalletTransaction[]
   rechargeOrders        RechargeOrder[]
   paymentFollowUps      PaymentFollowUp[]
+  messageHolds          MessageHold[]
   leadSources           LeadSource[]
   metaAdsWorkspace      MetaAdsWorkspace?
   externalIntegrations  ExternalIntegration[]
@@ -706,6 +708,9 @@ model Message {
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade, onUpdate: Cascade)
   senderUser   User?        @relation(fields: [senderUserId], references: [id], onDelete: SetNull, onUpdate: Cascade)
 
+  walletTransactions WalletTransaction[]
+  holds              MessageHold[]
+
   @@index([customerId, conversationId, createdAt])
   @@index([customerId, conversationId, providerTimestamp])
 }
@@ -1070,15 +1075,20 @@ model WalletTransaction {
   createdAt        DateTime                @default(now())
   /// WL-2 entry type. NULL on rows written before it existed; see wallet/ledgerEntry.ts.
   entryType        LedgerEntryType?
+  /// What a debit, hold or release is for: a message, or another usage record.
+  messageId        String?                 @db.Uuid
+  usageReference   String?                 @db.VarChar(191)
 
   customer  Customer        @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   actorUser User?           @relation("WalletActorUser", fields: [actorUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   campaign  Campaign?       @relation(fields: [campaignId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   pricing   MessagePricing? @relation(fields: [category], references: [category], onDelete: Restrict, onUpdate: Restrict)
   rechargeOrder RechargeOrder?
+  message       Message?        @relation(fields: [messageId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
   @@index([customerId, createdAt])
   @@index([customerId, type, status])
+  @@index([messageId])
 }
 
 /// A payment-gateway order. It changes as the payment progresses; the ledger only gets the credit.
@@ -1544,4 +1554,31 @@ model MetaWebhookEvent {
   @@index([status, createdAt])
   @@index([customerId, createdAt])
   @@index([phoneNumberId, createdAt])
+}
+
+enum MessageHoldStatus {
+  Held
+  Debited
+  Released
+}
+
+/// Money reserved for one send attempt until delivery is confirmed. The ledger records each change.
+model MessageHold {
+  id            String            @id @default(uuid()) @db.Uuid
+  customerId    String            @db.Uuid
+  messageId     String            @db.Uuid
+  chargeKey     String            @unique @db.VarChar(191)
+  amount        Decimal           @db.Decimal(12, 4)
+  status        MessageHoldStatus @default(Held)
+  metaBillable  Boolean?
+  releaseReason String?           @db.VarChar(64)
+  expiresAt     DateTime
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  message  Message  @relation(fields: [messageId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@index([status, expiresAt])
+  @@index([messageId])
 }

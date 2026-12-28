@@ -35,6 +35,12 @@ export const envSchema = z.object({
   JWT_REFRESH_EXPIRES_IN: z.string().trim().min(1).default('7d'),
   JWT_REFRESH_TTL_DAYS: z.coerce.number().int().min(1).max(90).default(7),
   WALLET_WEBHOOK_SECRET: z.string().trim().min(16).optional(),
+  // Hold the price on send and debit on delivery, instead of debiting on send.
+  WALLET_HOLDS_ENABLED: z
+    .union([z.boolean(), z.enum(['true', 'false'])])
+    .default('false')
+    .transform((val) => val === true || val === 'true'),
+  WALLET_HOLD_EXPIRY_DAYS: z.coerce.number().int().min(1).max(90).default(30),
   TELEGRAM_WEBHOOK_SECRET: z.string().trim().min(16).optional(),
   ENCRYPTION_KEY: z.string().trim().min(32).optional(),
   INBOUND_SIGNATURE_TOLERANCE_SEC: z.coerce.number().int().min(30).max(3600).default(300),

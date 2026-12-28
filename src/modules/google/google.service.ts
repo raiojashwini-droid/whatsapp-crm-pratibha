@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { applyNewLeadSettings } from '../leads/leadAutomation';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
@@ -520,8 +521,11 @@ export class GoogleService {
         );
       }
 
+      // The debit names the search record it pays for.
+      const searchId = crypto.randomUUID();
       const deduction = await this.walletService.deductForMessage({
         customerId,
+        usageReference: `google_search:${searchId}`,
         category: 'LeadFinder_Search',
         quantity: 1,
         note: `Google Places API search: ${dto.keyword}${dto.location ? ` (${dto.location})` : ''}`,
@@ -536,6 +540,7 @@ export class GoogleService {
 
       const searchRecord = await prisma.googlePlacesSearch.create({
         data: {
+          id: searchId,
           customerId,
           keyword: dto.keyword,
           category: dto.category ?? null,
@@ -716,8 +721,11 @@ export class GoogleService {
     }
 
     // Deduct LeadFinder_Search quota from workspace wallet before launching Go job
+    // The debit names the search record it pays for.
+    const searchId = crypto.randomUUID();
     const deduction = await this.walletService.deductForMessage({
       customerId,
+      usageReference: `google_search:${searchId}`,
       category: 'LeadFinder_Search',
       quantity: 1,
       note: `Google Scraper search: ${dto.keyword}${dto.location ? ` (${dto.location})` : ''}`,
@@ -732,6 +740,7 @@ export class GoogleService {
 
     const searchRecord = await prisma.googlePlacesSearch.create({
       data: {
+        id: searchId,
         customerId,
         keyword: dto.keyword,
         category: dto.category ?? null,
@@ -1015,8 +1024,11 @@ export class GoogleService {
     if (!pricingRow || Number(pricingRow.unitPrice) <= 0) {
       throw new BadRequestError('LeadFinder_Search pricing rate card is not configured or is zero');
     }
+    // The debit names the search record it pays for.
+    const searchId = crypto.randomUUID();
     const deduction = await this.walletService.deductForMessage({
       customerId,
+      usageReference: `google_search:${searchId}`,
       category: 'LeadFinder_Search',
       quantity: 1,
       note: 'Google Places lead details',
@@ -1029,7 +1041,7 @@ export class GoogleService {
       );
     }
     const record = await prisma.googlePlacesSearch.create({
-      data: { customerId, keyword: marker, totalFound: 1, status: DETAIL_OK, completedAt: new Date() },
+      data: { id: searchId, customerId, keyword: marker, totalFound: 1, status: DETAIL_OK, completedAt: new Date() },
     });
     try {
       return await this.fetchOfficialPlaceDetails(placeId);
