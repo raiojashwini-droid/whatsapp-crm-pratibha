@@ -4,6 +4,7 @@ import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
 import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { buildSignatureHeaders } from '../../common/utils/requestSignature';
+import type { WriteBack } from '../integrations/writeBack';
 import {
   parsePublicUrl,
   safePublicRequest,
@@ -531,6 +532,7 @@ export class AutomationsService {
       transport?: PageTransport;
       telegram?: Pick<TelegramDispatchService, 'sendAutomationMessage'>;
       lookup?: HostLookup;
+      writeBack?: Pick<WriteBack, 'link'>;
     } = {}
   ) {}
 
@@ -1774,6 +1776,11 @@ export class AutomationsService {
       if (!res.ok) {
         execStatus = 'Failed';
         execReason = (res.errorReason || 'WhatsApp dispatch failed').slice(0, 255);
+      } else if ('messageId' in res && res.messageId) {
+        await this.options.writeBack?.link(params.customerId, res.messageId, {
+          appointmentId: params.appointmentId,
+          invoiceId: params.invoiceId,
+        });
       }
     } else {
       execReason = 'Dispatch service unavailable in current context';

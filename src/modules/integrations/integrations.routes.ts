@@ -30,6 +30,7 @@ import {
   updateAdCampaignDtoSchema,
   updateExternalIntegrationDtoSchema,
   updateInstagramRuleDtoSchema,
+  writeBackDtoSchema,
   upsertLeadSourceDtoSchema,
   upsertMetaAdsDtoSchema,
 } from './integrations.service';
@@ -277,6 +278,13 @@ export function createExternalIntegrationsRouter(
     sendSuccess(res, await service.updateIntegrationLicenseStatus(customerId, 'Revoked', getActor(req)));
   }));
 
+  router.get('/write-back', asyncHandler(async (req, res) => {
+    sendSuccess(res, await service.getWriteBack(getActor(req)));
+  }));
+  router.put('/write-back', asyncHandler(async (req, res) => {
+    const { url } = writeBackDtoSchema.parse(req.body);
+    sendSuccess(res, await service.saveWriteBack(url, getActor(req)));
+  }));
   router.get('/logs', asyncHandler(async (req, res) => {
     sendSuccess(res, await service.listExternalSyncLogs(getActor(req)));
   }));
