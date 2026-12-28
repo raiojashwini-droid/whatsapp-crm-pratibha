@@ -1108,35 +1108,29 @@ export class MetaGraphClient {
     );
   }
 
-  async sendConversionEvent(params: {
-    pixelId: string;
+  /** The dataset linked to a WhatsApp Business Account; Meta returns the existing one. */
+  async getOrCreateDataset(params: { wabaId: string; accessToken: string }): Promise<string> {
+    const res = await this.requestJson<{ id?: string }>(
+      this.buildUrl(`/${encodeURIComponent(params.wabaId)}/dataset`),
+      params.accessToken,
+      { method: 'POST', body: JSON.stringify({}) }
+    );
+    if (!res.id) throw new MetaGraphError('Meta returned no dataset for this WhatsApp account', 502);
+    return String(res.id);
+  }
+
+  /** Sent once: requestJson does not repeat a POST. */
+  async sendBusinessMessagingEvent(params: {
+    datasetId: string;
     accessToken: string;
     eventName: string;
     eventTime: number;
     eventId: string;
-    actionSource?: 'business_messaging' | 'website' | 'system_generated';
-    phone?: string;
-    email?: string;
-    ctwaClid?: string;
-    customData?: Record<string, unknown>;
+    wabaId: string;
+    ctwaClid: string;
   }): Promise<{ events_received?: number; fbtrace_id?: string }> {
-    const hashSha256 = (val: string) =>
-      crypto.createHash('sha256').update(val.trim().toLowerCase()).digest('hex');
-
-    const userData: Record<string, unknown> = {};
-    if (params.phone) {
-      const digits = params.phone.replace(/\D/g, '');
-      if (digits) userData.ph = [hashSha256(digits)];
-    }
-    if (params.email) {
-      userData.em = [hashSha256(params.email)];
-    }
-    if (params.ctwaClid) {
-      userData.ctwa_clid = params.ctwaClid;
-    }
-
     return this.requestJson<{ events_received?: number; fbtrace_id?: string }>(
-      this.buildUrl(`/${encodeURIComponent(params.pixelId)}/events`),
+      this.buildUrl(`/${encodeURIComponent(params.datasetId)}/events`),
       params.accessToken,
       {
         method: 'POST',
@@ -1146,14 +1140,26 @@ export class MetaGraphClient {
               event_name: params.eventName,
               event_time: params.eventTime,
               event_id: params.eventId,
-              action_source: params.actionSource ?? 'business_messaging',
-              user_data: userData,
-              ...(params.customData ? { custom_data: params.customData } : {}),
+              action_source: 'business_messaging',
+              messaging_channel: 'whatsapp',
+              user_data: {
+                whatsapp_business_account_id: params.wabaId,
+                ctwa_clid: params.ctwaClid,
+              },
             },
           ],
         }),
       }
     );
+  }
+
+  async getAdCampaignId(params: { adId: string; accessToken: string }): Promise<string | null> {
+    const res = await this.requestJson<{ campaign?: { id?: string } }>(
+      this.buildUrl(`/${encodeURIComponent(params.adId)}?fields=campaign{id}`),
+      params.accessToken,
+      { method: 'GET' }
+    );
+    return res.campaign?.id ?? null;
   }
 }
 

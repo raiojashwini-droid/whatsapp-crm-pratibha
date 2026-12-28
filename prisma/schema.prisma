@@ -347,6 +347,8 @@ model Customer {
   contactDateFields     ContactDateField[]
   adConnections     AdConnection[]
   adConnectSessions AdConnectSession[]
+  adClicks         AdClick[]
+  conversionEvents ConversionEvent[]
 
   @@index([status, deletedAt])
   @@index([subscriptionExpiresAt])
@@ -503,6 +505,8 @@ model Lead {
   notes         LeadNote[]
   contacts      Contact[]
   conversations Conversation[]
+  adClicks         AdClick[]
+  conversionEvents ConversionEvent[]
 
   @@index([customerId, phone])
   @@index([customerId, email])
@@ -642,6 +646,7 @@ model ChannelAccount {
 
   customer      Customer       @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   conversations Conversation[]
+  capiDatasetId String? @db.VarChar(64)
 
   @@index([customerId, channelType])
   @@index([customerId, phoneNumberId])
@@ -1230,6 +1235,9 @@ model MetaAdsWorkspace {
   dailySpendCap      Decimal? @db.Decimal(12, 4)
   conversionFeedback Boolean  @default(false)
   campaignsSnapshot  Json?
+  /// Conversion events are sent only when the switch is on and an admin accepted the notice.
+  conversionSharingAcceptedAt DateTime?
+  conversionSharingAcceptedBy String?   @db.Uuid
   updatedAt          DateTime @updatedAt
 
   customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
@@ -1292,6 +1300,64 @@ model AdConnectSession {
   user     User     @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
 
   @@index([customerId, platform])
+}
+
+enum ConversionEventStatus {
+  Pending
+  Sending
+  Sent
+  Failed
+  Unknown
+  Skipped
+}
+
+/// One Click-to-WhatsApp ad click.
+model AdClick {
+  id                String    @id @default(uuid()) @db.Uuid
+  customerId        String    @db.Uuid
+  leadId            String    @db.Uuid
+  channelAccountId  String?   @db.Uuid
+  ctwaClid          String    @db.VarChar(512)
+  adId              String?   @db.VarChar(128)
+  sourceType        String?   @db.VarChar(32)
+  campaignId        String?   @db.VarChar(128)
+  campaignCheckedAt DateTime?
+  clickedAt         DateTime
+  createdAt         DateTime  @default(now())
+
+  customer         Customer          @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  lead             Lead              @relation(fields: [leadId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  conversionEvents ConversionEvent[]
+
+  @@unique([customerId, ctwaClid])
+  @@index([customerId, leadId, clickedAt])
+}
+
+/// Send queue. One row per workspace, lead and event name.
+model ConversionEvent {
+  id            String                @id @default(uuid()) @db.Uuid
+  customerId    String                @db.Uuid
+  leadId        String                @db.Uuid
+  adClickId     String                @db.Uuid
+  eventName     String                @db.VarChar(32)
+  status        ConversionEventStatus @default(Pending)
+  eventTime     DateTime
+  attempts      Int                   @default(0)
+  nextAttemptAt DateTime              @default(now())
+  claimedAt     DateTime?
+  sentAt        DateTime?
+  lastError     String?               @db.VarChar(500)
+  fbtraceId     String?               @db.VarChar(128)
+  createdAt     DateTime              @default(now())
+  updatedAt     DateTime              @updatedAt
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  lead     Lead     @relation(fields: [leadId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  adClick  AdClick  @relation(fields: [adClickId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@unique([customerId, leadId, eventName])
+  @@index([status, nextAttemptAt])
+  @@index([customerId, status])
 }
 
 model ExternalIntegration {

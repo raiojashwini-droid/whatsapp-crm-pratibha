@@ -382,26 +382,10 @@ describe('Facebook Page OAuth, Meta Ads OAuth, Lead Ads Webhook, CTWA Attributio
     expect(db.leadSources[0].metadata.pixelId).toBe('pixel-777');
   });
 
-  it('verifies Lead Ads webhook signatures, captures CTWA referral attribution, and sends deduplicated CAPI events with retry', async () => {
+  it('verifies Lead Ads webhook signatures, and captures CTWA referral attribution', async () => {
     const db = createFacebookMockPrisma();
-    let capiAttempts = 0;
-    const capiFetch: typeof fetch = async (input) => {
-      const url = String(input);
-      if (url.includes('/events')) {
-        capiAttempts += 1;
-        if (capiAttempts === 1) {
-          return new Response(
-            JSON.stringify({ error: { message: 'Temporary Meta outage', code: 2 } }),
-            { status: 503, headers: { 'Content-Type': 'application/json' } }
-          );
-        }
-        return new Response(
-          JSON.stringify({ events_received: 1, fbtrace_id: 'fbtrace-ok-1' }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        );
-      }
-      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
-    };
+    const noNetwork: typeof fetch = async () =>
+      new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
 
     const webhooksService = new WebhooksService(() => db.prisma, testEnv);
     const leadGenCalls: Array<Record<string, unknown>> = [];
@@ -409,7 +393,7 @@ describe('Facebook Page OAuth, Meta Ads OAuth, Lead Ads Webhook, CTWA Attributio
       leadGenCalls.push(p);
     });
 
-    const integrationsService = new IntegrationsService(() => db.prisma, testEnv, capiFetch);
+    const integrationsService = new IntegrationsService(() => db.prisma, testEnv, noNetwork);
 
     const app = express();
     app.use(
@@ -510,61 +494,5 @@ describe('Facebook Page OAuth, Meta Ads OAuth, Lead Ads Webhook, CTWA Attributio
       externalAdId: 'ad-900',
     });
     expect(db.conversations[0].leadId).toBe(ctwaLead?.id);
-
-    // 4. Meta CAPI using leadId: retries transient 503, succeeds, and deduplicates repeat calls
-    const { encryptSecret } = await import('../../src/common/utils/crypto');
-    db.leadSources.push({
-      id: 'ls-meta-a',
-      customerId: CUST_A,
-      sourceKey: 'meta_ads',
-      name: 'Meta Ads',
-      connected: true,
-      enabled: true,
-      tokenExpiresAt: new Date(Date.now() + 3600_000),
-      credentialsEncrypted: {
-        encrypted: encryptSecret(JSON.stringify({ marketingAccessToken: 'capi-tok-1' }), testEnv),
-      },
-      metadata: { pixelId: 'pixel-777' },
-    });
-
-    const adminTokenA = makeAdminToken(CUST_A);
-
-    // Cross-tenant leadId rejected with 404
-    const crossCapi = await request(app)
-      .post('/api/v1/meta-ads/conversions')
-      .set('Authorization', `Bearer ${adminTokenA}`)
-      .send({ eventName: 'Lead', eventId: 'evt-cross-1', leadId: LEAD_B });
-    expect(crossCapi.status).toBe(404);
-
-    // Valid CAPI send retries transient 503 and succeeds
-    const capi1 = await request(app)
-      .post('/api/v1/meta-ads/conversions')
-      .set('Authorization', `Bearer ${adminTokenA}`)
-      .send({ eventName: 'Lead', eventId: 'evt-ctwa-1', leadId: ctwaLead!.id, value: 499, currency: 'INR' });
-    expect(capi1.status).toBe(200);
-    expect(capi1.body.data).toMatchObject({
-      deduplicated: false,
-      eventId: 'evt-ctwa-1',
-      eventsReceived: 1,
-      fbtraceId: 'fbtrace-ok-1',
-    });
-    expect(capiAttempts).toBe(2);
-
-    // Duplicate CAPI eventId is deduplicated via InboundEventReceipt
-    const capiDup = await request(app)
-      .post('/api/v1/meta-ads/conversions')
-      .set('Authorization', `Bearer ${adminTokenA}`)
-      .send({ eventName: 'Lead', eventId: 'evt-ctwa-1', leadId: ctwaLead!.id });
-    expect(capiDup.status).toBe(200);
-    expect(capiDup.body.data.deduplicated).toBe(true);
-    expect(capiAttempts).toBe(2);
-
-    // Expired token fails with 401
-    db.leadSources[0].tokenExpiresAt = new Date(Date.now() - 1000);
-    const expiredCapi = await request(app)
-      .post('/api/v1/meta-ads/conversions')
-      .set('Authorization', `Bearer ${adminTokenA}`)
-      .send({ eventName: 'Lead', eventId: 'evt-expired-1', leadId: ctwaLead!.id });
-    expect(expiredCapi.status).toBe(401);
   });
 });

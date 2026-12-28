@@ -9,6 +9,7 @@ import {
   type TelegramCommandRequest,
 } from './telegramCommands';
 import { replyAction, type WriteBack } from '../integrations/writeBack';
+import { recordAdClick } from '../integrations/conversions';
 import crypto from 'node:crypto';
 import type { Prisma, PrismaClient, TemplateCategory, TemplateStatus } from '@prisma/client';
 import { z } from 'zod';
@@ -1397,6 +1398,18 @@ export class WebhooksService {
                   'merge_preserve'
                 ).catch(() => null);
                 if (upsertedLead?.leadCreated) newAdLead = upsertedLead.lead;
+
+                if (upsertedLead?.lead?.id && msg.referral.ctwa_clid) {
+                  await recordAdClick(prisma, {
+                    customerId: channelAccount.customerId,
+                    leadId: upsertedLead.lead.id,
+                    channelAccountId: channelAccount.id,
+                    ctwaClid: msg.referral.ctwa_clid,
+                    adId: msg.referral.source_id,
+                    sourceType: msg.referral.source_type,
+                    clickedAt: now,
+                  });
+                }
 
                 if (
                   upsertedLead?.lead?.id &&

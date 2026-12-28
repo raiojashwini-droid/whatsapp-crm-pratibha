@@ -435,7 +435,7 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
     expect(budgetCall?.body).toContain('65000000');
   });
 
-  it('sends Meta Conversions API (CAPI) events with deduplication', async () => {
+  it('keeps connection fields server-owned and requires accepting data sharing', async () => {
     const app = buildApp();
     const token = makeToken(ADMIN_A, CUST_A, ACTIVE_ROLES.CUSTOMER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN);
     const connectRes = await request(app)
@@ -455,45 +455,19 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
     }
     expect(mockDb.state.metaAdsWorkspaces[0].adAccountId).toBe('act_998877');
 
-    // Enable conversionFeedback on workspace before sending CAPI event
-    const enableCapiRes = await request(app)
-      .put('/api/v1/meta-ads')
-      .set('Authorization', `Bearer ${token}`)
-      .send({ conversionFeedback: true });
-    expect(enableCapiRes.status).toBe(200);
+    // Switching feedback on needs the accepted notice
+    const put = (body: object) =>
+      request(app).put('/api/v1/meta-ads').set('Authorization', `Bearer ${token}`).send(body);
+    expect((await put({ conversionFeedback: true })).status).toBe(400);
+    const on = await put({ conversionFeedback: true, acceptDataSharing: true });
+    expect(on.body.data.conversionFeedback).toBe(true);
 
-    // Send CAPI conversion event
-    const capiRes1 = await request(app)
+    // The manual send endpoint is gone
+    const manual = await request(app)
       .post('/api/v1/meta-ads/conversions')
       .set('Authorization', `Bearer ${token}`)
-      .send({
-        eventName: 'Schedule',
-        eventId: 'evt-booking-101',
-        pixelId: 'pixel-998877',
-        phone: '+919876543210',
-        value: 150,
-        currency: 'USD',
-      });
-    expect(capiRes1.status).toBe(200);
-    expect(capiRes1.body.data.deduplicated).toBe(false);
-    expect(capiRes1.body.data.eventsReceived).toBe(1);
-    const capiCall = fetchCalls.find((c) => c.url.includes('/pixel-998877/events'));
-    expect(capiCall).toBeTruthy();
-    expect(capiCall?.body).not.toContain('+919876543210');
-
-    // Duplicate eventId is deduplicated without calling Meta again
-    const capiRes2 = await request(app)
-      .post('/api/v1/meta-ads/conversions')
-      .set('Authorization', `Bearer ${token}`)
-      .send({
-        eventName: 'Schedule',
-        eventId: 'evt-booking-101',
-        pixelId: 'pixel-998877',
-        phone: '+919876543210',
-      });
-    expect(capiRes2.status).toBe(200);
-    expect(capiRes2.body.data.deduplicated).toBe(true);
-    expect(fetchCalls.filter((c) => c.url.includes('/pixel-998877/events'))).toHaveLength(1);
+      .send({ eventName: 'Lead', eventId: 'evt-1', phone: '+919876543210' });
+    expect(manual.status).toBe(404);
   });
 
   it('computes real CRM attribution from Lead, Conversation, and Appointment records', async () => {

@@ -88,11 +88,12 @@ describe.skipIf(!url)('ad connections (real PostgreSQL)', () => {
         phone: '+10000000000',
       },
     });
-    const role = await db.role.upsert({
-      where: { code: 'CUSTOMER_ADMIN' },
-      update: {},
-      create: { code: 'CUSTOMER_ADMIN', dashboardTier: 'CUSTOMER_ADMIN', name: 'Admin' },
+    // Another test file may be seeding the same role
+    await db.role.createMany({
+      data: [{ code: 'CUSTOMER_ADMIN', dashboardTier: 'CUSTOMER_ADMIN', name: 'Admin' }],
+      skipDuplicates: true,
     });
+    const role = await db.role.findUniqueOrThrow({ where: { code: 'CUSTOMER_ADMIN' } });
     const user = await db.user.create({
       data: { customerId: customer.id, roleId: role.id, name: 'Admin', email: `u-${tag}@example.test`, passwordHash: 'x' },
     });

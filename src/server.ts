@@ -197,6 +197,9 @@ const subscriptionService = new SubscriptionService(getPrismaClient);
 const handoverService = new HandoverService(getPrismaClient);
 const quotaService = new QuotaService(getPrismaClient);
 const schedulerTimer = setInterval(() => {
+  integrationsService.processDueConversionEvents().catch((err) => {
+    logger.warn({ err }, 'Conversion event sender error');
+  });
   campaignsService.runDueScheduledCampaigns().catch((err) => {
     logger.warn({ err }, 'Scheduled campaign poller error');
   });

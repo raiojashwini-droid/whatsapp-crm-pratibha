@@ -19,6 +19,7 @@ import { z } from 'zod';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError, UnauthorizedError } from '../../common/errors/AppError';
 import { AdConnectionService, EXPIRY_WARNING_DAYS, type AdPlatform, type ResolvedAdAccount } from './adConnections';
+import { ConversionSender, listConversionEvents, resolveClickCampaigns } from './conversions';
 import { GoogleAdsClient, GoogleAdsError } from '../../common/services/googleAdsClient';
 import { extractMetaLeadCount, MetaGraphClient, MetaGraphError } from '../../common/services/metaGraphClient';
 import { decryptSecret, encryptSecret } from '../../common/utils/crypto';
@@ -54,6 +55,8 @@ export const upsertMetaAdsDtoSchema = z
     pageName: z.string().trim().max(191).nullable().optional(),
     dailySpendCap: z.coerce.number().min(0).max(100000).nullable().optional(),
     conversionFeedback: z.boolean().optional(),
+    // Required when switching conversion feedback on
+    acceptDataSharing: z.literal(true).optional(),
   })
   .strict();
 
@@ -79,23 +82,6 @@ export const confirmAdAccountDtoSchema = z
     accountId: z.string().trim().min(1).max(64),
   })
   .strict();
-
-export const sendMetaConversionEventDtoSchema = z
-  .object({
-    eventName: z.enum(['Lead', 'Purchase', 'Schedule', 'CompleteRegistration', 'Contact']).default('Lead'),
-    eventId: z.string().trim().min(4).max(128),
-    leadId: z.string().uuid().optional(),
-    pixelId: z.string().trim().min(4).max(64).optional(),
-    phone: z.string().trim().max(32).optional(),
-    email: z.string().trim().email().optional(),
-    ctwaClid: z.string().trim().max(255).optional(),
-    value: z.coerce.number().min(0).max(10000000).optional(),
-    currency: z.string().trim().length(3).optional(),
-  })
-  .strict()
-  .refine((val) => Boolean(val.leadId || val.phone || val.email || val.ctwaClid), {
-    message: 'leadId or at least one user identifier (phone, email, or ctwaClid) is required for Meta CAPI',
-  });
 
 export const updateAdCampaignDtoSchema = z
   .object({
@@ -237,7 +223,6 @@ export class IntegrationsService {
   private readonly metaClient: MetaGraphClient;
   private readonly googleAdsClient: GoogleAdsClient;
   private readonly adsSyncInFlight = new Set<string>();
-  private readonly capiSentEvents = new Set<string>();
   private readonly adConnections: AdConnectionService;
 
   constructor(
@@ -604,7 +589,7 @@ export class IntegrationsService {
       .map((c) => (typeof c.id === 'string' ? c.id : null))
       .filter((id): id is string => Boolean(id));
 
-    const adSources = ['Meta Ads', 'Google Ads', 'meta_ads', 'google_ads', 'Meta', 'Google'];
+    const adSources = ['Click-to-WhatsApp', 'Meta Ads', 'Google Ads', 'meta_ads', 'google_ads', 'Meta', 'Google'];
     const createdAtFilter =
       filters?.startDate || filters?.endDate
         ? {
@@ -747,7 +732,9 @@ export class IntegrationsService {
     };
 
     return {
-      ...(ws ?? { customerId, pageName: null, conversionFeedback: false }),
+      ...(ws ?? { customerId, pageName: null }),
+      // Shown as on only when an admin has accepted the data-sharing notice
+      conversionFeedback: Boolean(ws?.conversionFeedback && ws.conversionSharingAcceptedAt),
       connected: Boolean(meta || google),
       adAccountId: meta?.accountId ?? null,
       dailySpendCap: ws && ws.dailySpendCap !== null ? Number(ws.dailySpendCap) : null,
@@ -1036,6 +1023,7 @@ export class IntegrationsService {
           }
 
           await this.adConnections.recordSync(customerId, meta, 'Synced', true);
+          await resolveClickCampaigns(prisma, this.metaClient, customerId, metaAccessToken);
           if (meta.method === 'token') {
             await this.saveAdLocale(customerId, 'meta_ads', metaAdAccountId, async () => {
               const accounts = await this.metaClient.getAdAccounts({ accessToken: metaAccessToken });
@@ -1400,189 +1388,29 @@ export class IntegrationsService {
     return this.getMetaAds(actor);
   }
 
-  async sendMetaConversionEvent(
-    dto: z.infer<typeof sendMetaConversionEventDtoSchema>,
-    actor: IntegrationActorContext
-  ) {
-    const prisma = this.getPrisma();
-    const customerId = this.requireCustomerId(actor);
-    const dedupKey = `${customerId}:${dto.eventId}`;
+  async listConversionEvents(actor: IntegrationActorContext) {
+    return listConversionEvents(this.getPrisma(), this.requireCustomerId(actor));
+  }
 
-    const dedupExternalId = `capi_${dto.eventId}`;
-
-    if (this.capiSentEvents.has(dedupKey)) {
-      return { deduplicated: true, eventId: dto.eventId, eventsReceived: 0 };
-    }
-
-    const receiptModel = (prisma as unknown as {
-      inboundEventReceipt?: {
-        findUnique?: (args: unknown) => Promise<{ id: string } | null>;
-        create?: (args: unknown) => Promise<unknown>;
-      };
-    }).inboundEventReceipt;
-
-    if (typeof receiptModel?.findUnique === 'function') {
-      const existingReceipt = await receiptModel
-        .findUnique({
-          where: {
-            customerId_externalEventId: {
-              customerId,
-              externalEventId: dedupExternalId,
-            },
-          },
-          select: { id: true },
-        })
-        .catch(() => null);
-      if (existingReceipt) {
-        this.capiSentEvents.add(dedupKey);
-        return { deduplicated: true, eventId: dto.eventId, eventsReceived: 0 };
-      }
-    }
-
-    const [ws, meta, metaSource, leadRow] = await Promise.all([
-      prisma.metaAdsWorkspace.findUnique({ where: { customerId } }),
-      this.adConnections.resolve(customerId, 'meta'),
-      prisma.leadSource.findUnique({
-        where: { customerId_sourceKey: { customerId, sourceKey: 'meta_ads' } },
-      }),
-      dto.leadId && typeof prisma.lead?.findFirst === 'function'
-        ? prisma.lead.findFirst({
-            where: { id: dto.leadId, customerId, deletedAt: null },
-            select: { phone: true, email: true, attributionMeta: true, externalAdId: true },
-          })
-        : Promise.resolve(null),
-    ]);
-
-    if (dto.leadId && !leadRow) {
-      throw new NotFoundError('Lead not found in this workspace');
-    }
-
-    if (ws && !ws.conversionFeedback) {
-      throw new BadRequestError('Meta Conversion Feedback is disabled for this workspace');
-    }
-    // Conversions need only a token and a pixel, so a lead source with a token but no ad account still works
-    let capiToken: string;
-    if (meta) {
-      capiToken = await this.adConnections.accessToken(customerId, meta);
-    } else {
-      if (!metaSource?.connected) {
-        throw new BadRequestError('Meta Ads account is not connected');
-      }
-      if (metaSource.tokenExpiresAt && metaSource.tokenExpiresAt.getTime() <= Date.now()) {
-        throw new UnauthorizedError('Meta Ads token has expired. Please reconnect Meta Ads.');
-      }
-      const creds = this.decryptSourceCredentials(metaSource.credentialsEncrypted);
-      capiToken = creds.marketingAccessToken || creds.accessToken || '';
-      if (!capiToken) {
-        throw new UnauthorizedError('Meta Ads access token is missing');
-      }
-    }
-
-    const leadAttr =
-      leadRow?.attributionMeta && typeof leadRow.attributionMeta === 'object'
-        ? (leadRow.attributionMeta as Record<string, unknown>)
-        : {};
-    const leadRawMeta =
-      leadAttr.rawMeta && typeof leadAttr.rawMeta === 'object'
-        ? (leadAttr.rawMeta as Record<string, unknown>)
-        : {};
-    const leadLatestMeta =
-      leadAttr.latestMeta && typeof leadAttr.latestMeta === 'object'
-        ? (leadAttr.latestMeta as Record<string, unknown>)
-        : {};
-    const resolvedPhone = dto.phone || leadRow?.phone || undefined;
-    const resolvedEmail = dto.email || leadRow?.email || undefined;
-    const resolvedCtwaClid =
-      dto.ctwaClid ||
-      (typeof leadAttr.ctwaClid === 'string'
-        ? leadAttr.ctwaClid
-        : typeof leadLatestMeta.ctwaClid === 'string'
-        ? leadLatestMeta.ctwaClid
-        : typeof leadRawMeta.ctwaClid === 'string'
-        ? leadRawMeta.ctwaClid
-        : undefined);
-
-    if (!resolvedPhone && !resolvedEmail && !resolvedCtwaClid) {
-      throw new BadRequestError(
-        'Lead has no phone, email, or ctwaClid identifier for Meta CAPI'
-      );
-    }
-
-    const metadata = (metaSource?.metadata ?? {}) as Record<string, unknown>;
-    const pixelId = dto.pixelId || (typeof metadata.pixelId === 'string' ? metadata.pixelId : '');
-    if (!pixelId) {
-      throw new BadRequestError('Meta Pixel / Dataset ID is required for Conversions API feedback');
-    }
-
-    const customData =
-      dto.value !== undefined
-        ? {
-            value: dto.value,
-            currency: (dto.currency || meta?.currency || readAdLocale(metadata).currency || 'USD').toUpperCase(),
-          }
-        : undefined;
-
-    let result: { events_received?: number; fbtrace_id?: string } | null = null;
-    let lastErr: unknown = null;
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
-      try {
-        result = await this.metaClient.sendConversionEvent({
-          pixelId,
-          accessToken: capiToken,
-          eventName: dto.eventName,
-          eventTime: Math.floor(Date.now() / 1000),
-          eventId: dto.eventId,
-          actionSource: 'business_messaging',
-          ...(resolvedPhone ? { phone: resolvedPhone } : {}),
-          ...(resolvedEmail ? { email: resolvedEmail } : {}),
-          ...(resolvedCtwaClid ? { ctwaClid: resolvedCtwaClid } : {}),
-          ...(customData ? { customData } : {}),
-        });
-        break;
-      } catch (err) {
-        lastErr = err;
-        const status = (err as { statusCode?: number }).statusCode;
-        const retryable = status === undefined || status === 429 || status >= 500;
-        if (!retryable || attempt >= 3) {
-          throw err;
-        }
-        const delayMs = this.env.NODE_ENV === 'test' ? 10 : 300 * 2 ** (attempt - 1);
-        await new Promise((r) => setTimeout(r, delayMs));
-      }
-    }
-    if (!result) {
-      throw lastErr;
-    }
-
-    this.capiSentEvents.add(dedupKey);
-    if (typeof receiptModel?.create === 'function') {
-      await receiptModel
-        .create({
-          data: {
-            customerId,
-            externalEventId: dedupExternalId,
-            eventType: 'meta_capi',
-            status: 'processed',
-            responseSummary: {
-              eventName: dto.eventName,
-              eventsReceived: result.events_received ?? 1,
-              fbtraceId: result.fbtrace_id ?? null,
-            } as Prisma.InputJsonValue,
-          },
-        })
-        .catch(() => {});
-    }
-    return {
-      deduplicated: false,
-      eventId: dto.eventId,
-      eventsReceived: result.events_received ?? 1,
-      fbtraceId: result.fbtrace_id ?? null,
-    };
+  /** Called by the scheduler. */
+  async processDueConversionEvents(now?: Date): Promise<void> {
+    await new ConversionSender(this.getPrisma, this.env, this.metaClient).processDue(now);
   }
 
   async upsertMetaAds(dto: z.infer<typeof upsertMetaAdsDtoSchema>, actor: IntegrationActorContext) {
     const prisma = this.getPrisma();
     const customerId = this.requireCustomerId(actor);
+    if (dto.conversionFeedback === true && !dto.acceptDataSharing) {
+      throw new BadRequestError('Accept the data-sharing notice to switch conversion feedback on');
+    }
+    const sharing =
+      dto.conversionFeedback === undefined
+        ? {}
+        : {
+            conversionFeedback: dto.conversionFeedback,
+            conversionSharingAcceptedAt: dto.conversionFeedback ? new Date() : null,
+            conversionSharingAcceptedBy: dto.conversionFeedback ? actor.userId : null,
+          };
     const updated = await prisma.metaAdsWorkspace.upsert({
       where: { customerId },
       update: {
@@ -1590,9 +1418,7 @@ export class IntegrationsService {
         ...(dto.dailySpendCap !== undefined
           ? { dailySpendCap: dto.dailySpendCap !== null ? dto.dailySpendCap.toFixed(4) : null }
           : {}),
-        ...(dto.conversionFeedback !== undefined
-          ? { conversionFeedback: dto.conversionFeedback }
-          : {}),
+        ...sharing,
       },
       create: {
         customerId,
@@ -1602,12 +1428,13 @@ export class IntegrationsService {
           dto.dailySpendCap !== undefined && dto.dailySpendCap !== null
             ? dto.dailySpendCap.toFixed(4)
             : null,
-        conversionFeedback: dto.conversionFeedback ?? false,
+        ...sharing,
       },
     });
 
     return {
       ...updated,
+      conversionFeedback: Boolean(updated.conversionFeedback && updated.conversionSharingAcceptedAt),
       dailySpendCap: updated.dailySpendCap !== null ? Number(updated.dailySpendCap) : null,
     };
   }

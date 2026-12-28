@@ -59,6 +59,8 @@ export const envSchema = z.object({
   META_ADS_REDIRECT_URI: z.string().trim().url().optional(),
   // Frontend page that receives the ad OAuth result. Defaults to <first CORS origin>/ads-connect.
   ADS_CONNECT_RETURN_URL: z.string().trim().url().optional(),
+  // How old an ad click may be to get credit for a conversion. Meta documents no limit.
+  CAPI_CLICK_MAX_AGE_DAYS: z.coerce.number().int().min(1).max(3650).default(90),
   // Pasting a Meta token by hand. Turn off once Meta approves the app.
   ADS_TOKEN_PASTE_ENABLED: z
     .union([z.boolean(), z.enum(['true', 'false'])])

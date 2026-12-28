@@ -27,7 +27,6 @@ import {
   metaAdsAnalyticsQuerySchema,
   metaConnectPageDtoSchema,
   metaOAuthPagesDtoSchema,
-  sendMetaConversionEventDtoSchema,
   syncMetaAdsDtoSchema,
   updateAdCampaignDtoSchema,
   updateExternalIntegrationDtoSchema,
@@ -221,9 +220,8 @@ export function createMetaAdsRouter(options: CreateIntegrationsRouterOptions = {
     const dto = updateAdCampaignDtoSchema.parse(req.body);
     sendSuccess(res, await service.updateAdCampaign(campaignId, dto, getActor(req)));
   }));
-  router.post('/conversions', asyncHandler(async (req, res) => {
-    const dto = sendMetaConversionEventDtoSchema.parse(req.body);
-    sendSuccess(res, await service.sendMetaConversionEvent(dto, getActor(req)));
+  router.get('/conversion-events', asyncHandler(async (req, res) => {
+    sendSuccess(res, await service.listConversionEvents(getActor(req)));
   }));
 
   return router;
