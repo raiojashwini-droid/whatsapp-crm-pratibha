@@ -1,9 +1,8 @@
-import dns from 'node:dns/promises';
 import crypto from 'node:crypto';
 import express from 'express';
 import type { PrismaClient } from '@prisma/client';
 import request from 'supertest';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseEnv } from '../../src/config/env';
 import { createLogger } from '../../src/config/logger';
 import { decryptSecret, encryptSecret } from '../../src/common/utils/crypto';
@@ -485,20 +484,20 @@ describe('INT-2 signing secret management', () => {
 });
 
 describe('INT-2 outbound workflow webhook signing', () => {
-  let fetchSpy: ReturnType<typeof vi.spyOn>;
-  beforeEach(() => {
-    vi.spyOn(dns, 'lookup').mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
-    fetchSpy = vi
-      .spyOn(globalThis, 'fetch')
-      .mockImplementation(async () => new Response('{}', { status: 200 }));
-  });
-  afterEach(() => vi.restoreAllMocks());
-
   async function runWebhook(config: Record<string, unknown>) {
     const prisma = {
       automationExecution: { create: async ({ data }: { data: Record<string, unknown> }) => ({ id: 'ex-1', ...data }) },
     } as unknown as PrismaClient;
-    const svc = new AutomationsService(() => prisma);
+    const transport = vi.fn(async (_req: { headers: Record<string, string>; body?: string }) => ({
+      status: 200,
+      headers: {},
+      body: Buffer.alloc(0),
+      truncated: false,
+    }));
+    const svc = new AutomationsService(() => prisma, undefined, {
+      transport,
+      lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    });
     const graph = {
       version: 1,
       nodes: [
@@ -512,11 +511,10 @@ describe('INT-2 outbound workflow webhook signing', () => {
       graph,
       recipientName: 'N',
       recipientPhone: '+919800000001',
-      isTest: true,
+      isTest: false,
     } as never);
-    const call = fetchSpy.mock.calls[0]!;
-    const init = call[1] as { headers: Record<string, string>; body: string };
-    return init;
+    const sent = transport.mock.calls[0]![0];
+    return { headers: sent.headers, body: sent.body! };
   }
 
   it('v1 mode sends X-WCRM-Timestamp and sha256= signature that a receiver can verify', async () => {

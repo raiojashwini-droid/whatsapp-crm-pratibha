@@ -1,11 +1,23 @@
 import crypto from 'node:crypto';
-import dns from 'node:dns/promises';
-import net from 'node:net';
 import type { PricingCategory, Prisma, PrismaClient } from '@prisma/client';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
 import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { buildSignatureHeaders } from '../../common/utils/requestSignature';
+import {
+  parsePublicUrl,
+  safePublicRequest,
+  UnsafeUrlError,
+  type HostLookup,
+  type PageTransport,
+} from '../../common/utils/safePublicFetch';
+import type { AppEnv } from '../../config/env';
+import {
+  isAllowedAuthHeader,
+  maskWorkflowSecrets,
+  protectWorkflowSecrets,
+  revealSecret,
+} from './workflowSecrets';
 import { getPrismaClient } from '../../config/database';
 import { DEFAULT_QUIET_HOURS, DEFAULT_QUIET_TIMEZONE } from '../../common/utils/quietDefaults';
 import { enqueueAutomationJob, type AutomationRunJobData } from '../../queues';
@@ -411,7 +423,12 @@ export function planReminder(params: {
 export class AutomationsService {
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
-    private readonly whatsappDispatch?: WhatsAppDispatchService
+    private readonly whatsappDispatch?: WhatsAppDispatchService,
+    private readonly options: {
+      env?: AppEnv;
+      transport?: PageTransport;
+      lookup?: HostLookup;
+    } = {}
   ) {}
 
   private resolveCustomerId(
@@ -457,7 +474,7 @@ export class AutomationsService {
     ]);
 
     return {
-      items,
+      items: items.map(maskWorkflowSecrets),
       meta: buildPaginationMeta(total, query.page, query.limit),
     };
   }
@@ -498,7 +515,9 @@ export class AutomationsService {
       workflowGraphSchema.parse((dto.conditions as { workflowGraph: unknown }).workflowGraph);
     }
 
-    return prisma.automation.create({
+    const conditions = protectWorkflowSecrets(dto.conditions, null, this.options.env);
+
+    const created = await prisma.automation.create({
       data: {
         customerId,
         templateId: dto.templateId ?? null,
@@ -507,7 +526,7 @@ export class AutomationsService {
         type: dto.type,
         triggerType: dto.triggerType,
         quietHours: dto.quietHours ? (dto.quietHours as Prisma.InputJsonValue) : undefined,
-        conditions: dto.conditions ? (dto.conditions as Prisma.InputJsonValue) : undefined,
+        conditions: conditions ? (conditions as Prisma.InputJsonValue) : undefined,
         audienceConfig: dto.audienceConfig
           ? (dto.audienceConfig as Prisma.InputJsonValue)
           : undefined,
@@ -518,6 +537,7 @@ export class AutomationsService {
         status: dto.status,
       },
     });
+    return maskWorkflowSecrets(created);
   }
 
   private async findScopedAutomation(id: string, actor: AutomationActorContext) {
@@ -559,7 +579,13 @@ export class AutomationsService {
       workflowGraphSchema.parse((dto.conditions as { workflowGraph: unknown }).workflowGraph);
     }
 
-    return prisma.automation.update({
+    const conditions = protectWorkflowSecrets(
+      dto.conditions,
+      existing.conditions,
+      this.options.env
+    );
+
+    const updated = await prisma.automation.update({
       where: { id },
       data: {
         ...(dto.templateId !== undefined ? { templateId: dto.templateId } : {}),
@@ -571,7 +597,7 @@ export class AutomationsService {
           ? { quietHours: dto.quietHours as Prisma.InputJsonValue }
           : {}),
         ...(dto.conditions !== undefined
-          ? { conditions: dto.conditions as Prisma.InputJsonValue }
+          ? { conditions: conditions as Prisma.InputJsonValue }
           : {}),
         ...(dto.audienceConfig !== undefined
           ? { audienceConfig: dto.audienceConfig as Prisma.InputJsonValue }
@@ -585,6 +611,7 @@ export class AutomationsService {
         ...(dto.status !== undefined ? { status: dto.status } : {}),
       },
     });
+    return maskWorkflowSecrets(updated);
   }
 
   async softDelete(id: string, actor: AutomationActorContext) {
@@ -594,49 +621,6 @@ export class AutomationsService {
       where: { id },
       data: { deletedAt: new Date() },
     });
-  }
-
-  private isPrivateIpAddress(ip: string): boolean {
-    const clean = ip.replace(/^\[|\]$/g, '').toLowerCase();
-    if (clean.startsWith('::ffff:')) {
-      return this.isPrivateIpAddress(clean.slice(7));
-    }
-    if (clean === '::1' || clean === '::' || clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')) {
-      return true;
-    }
-    const parts = clean.split('.').map((p) => Number(p));
-    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
-      return false;
-    }
-    const a = parts[0] ?? -1;
-    const b = parts[1] ?? -1;
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    return false;
-  }
-
-  private async assertSafeExternalUrl(rawUrl: string): Promise<boolean> {
-    try {
-      const parsed = new URL(rawUrl);
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-      const host = parsed.hostname.toLowerCase();
-      if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.internal')) {
-        return false;
-      }
-      if (net.isIP(host)) {
-        return !this.isPrivateIpAddress(host);
-      }
-      const records = await dns.lookup(host, { all: true }).catch(() => null);
-      if (!records || records.length === 0) {
-        return false;
-      }
-      return records.every((rec) => !this.isPrivateIpAddress(rec.address));
-    } catch {
-      return false;
-    }
   }
 
   private interpolateTemplate(text: string, vars: Record<string, string>): string {
@@ -671,6 +655,106 @@ export class AutomationsService {
     const candidate = (buttonPayload || replyText || '').trim().toLowerCase();
     if (!candidate || rawKeywords.length === 0) return false;
     return rawKeywords.some((kw) => candidate === kw || candidate.includes(kw));
+  }
+
+  /**
+   * Runs an HTTP or webhook step. The returned detail is stored and shown to users, so it holds
+   * only the method, host and status: never the path, query, headers, body or a raw error.
+   */
+  private async runHttpNode(params: {
+    node: WorkflowNode;
+    vars: Record<string, string>;
+    automationId: string;
+    recipientName: string;
+    phone: string;
+    isTest: boolean;
+  }): Promise<{ ok: boolean; detail: string }> {
+    const { node, vars } = params;
+    const config = node.config || {};
+    const restricted = { ok: false, detail: 'Invalid or restricted HTTP/Webhook URL' };
+
+    let url: URL;
+    try {
+      url = parsePublicUrl(String(config.url || ''));
+    } catch {
+      return restricted;
+    }
+    const method =
+      node.type === 'webhook' ? 'POST' : String(config.method || 'POST').toUpperCase();
+    if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+      return { ok: false, detail: 'Unsupported HTTP method' };
+    }
+    const target = `${method} ${url.host}`;
+
+    if (params.isTest) {
+      return { ok: true, detail: `Test: ${target} not called` };
+    }
+
+    const bodyRaw = this.interpolateTemplate(
+      String(
+        config.bodyTemplate ||
+          JSON.stringify({
+            automationId: params.automationId,
+            name: params.recipientName,
+            phone: params.phone,
+          })
+      ),
+      vars
+    );
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+
+    let secret = '';
+    let authValue = '';
+    try {
+      if (node.type === 'webhook' && typeof config.secret === 'string' && config.secret) {
+        secret = revealSecret(config.secret, this.options.env);
+      }
+      if (typeof config.authHeaderValue === 'string' && config.authHeaderValue) {
+        authValue = revealSecret(config.authHeaderValue, this.options.env);
+      }
+    } catch {
+      return { ok: false, detail: `Stored secret could not be read; save it again (${target})` };
+    }
+
+    const authName = String(config.authHeaderName || '').trim();
+    if (authName && authValue) {
+      if (!isAllowedAuthHeader(authName, authValue)) {
+        return { ok: false, detail: `Invalid auth header (${target})` };
+      }
+      headers[authName] = authValue;
+    }
+
+    if (secret) {
+      // INT-2: timestamped HMAC-SHA256 over `${timestamp}.${body}`.
+      const signed = buildSignatureHeaders(secret, bodyRaw);
+      headers['X-WCRM-Timestamp'] = signed.timestamp;
+      if (config.signatureVersion === 'v1') {
+        headers['X-WCRM-Signature'] = signed.signature; // sha256=<hex>
+      } else {
+        // Legacy receivers keep working: bare hex of the body in X-WCRM-Signature.
+        // New receivers verify the additive X-WCRM-Signature-V1 header instead.
+        headers['X-WCRM-Signature'] = crypto.createHmac('sha256', secret).update(bodyRaw).digest('hex');
+        headers['X-WCRM-Signature-V1'] = signed.signature;
+      }
+    }
+
+    try {
+      const { status } = await safePublicRequest(url.toString(), {
+        method,
+        headers,
+        body: method === 'GET' ? undefined : bodyRaw,
+        timeoutMs: 8000,
+        transport: this.options.transport,
+        lookup: this.options.lookup,
+      });
+      if (status >= 300 && status < 400) {
+        return { ok: false, detail: `Unsafe HTTP redirect (${status}) blocked: ${target}` };
+      }
+      return { ok: status >= 200 && status < 300, detail: `${target} -> ${status}` };
+    } catch (err) {
+      if (err instanceof UnsafeUrlError) return restricted;
+      return { ok: false, detail: `${target} failed: no response` };
+    }
   }
 
   async executeWorkflowGraph(params: {
@@ -897,107 +981,24 @@ export class AutomationsService {
           });
         }
       } else if (current.type === 'http' || current.type === 'webhook') {
-        const rawUrl = String(current.config?.url || '').trim();
-        if (!(await this.assertSafeExternalUrl(rawUrl))) {
+        const outcome = await this.runHttpNode({
+          node: current,
+          vars,
+          automationId: params.automation.id,
+          recipientName: params.recipientName,
+          phone: normalizedPhone,
+          isTest: params.isTest,
+        });
+        stepResults.push({
+          nodeId: current.id,
+          type: current.type,
+          label: current.label,
+          status: outcome.ok ? 'completed' : 'failed',
+          detail: outcome.detail,
+        });
+        if (!outcome.ok) {
           overallStatus = 'Failed';
-          failureReason = 'Invalid or restricted HTTP/Webhook URL';
-          stepResults.push({
-            nodeId: current.id,
-            type: current.type,
-            label: current.label,
-            status: 'failed',
-            detail: failureReason,
-          });
-          break;
-        }
-        const method =
-          current.type === 'webhook'
-            ? 'POST'
-            : String(current.config?.method || 'POST').toUpperCase();
-        const bodyRaw = this.interpolateTemplate(
-          String(
-            current.config?.bodyTemplate ||
-              JSON.stringify({
-                automationId: params.automation.id,
-                name: params.recipientName,
-                phone: normalizedPhone,
-              })
-          ),
-          vars
-        );
-
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-        };
-        if (current.type === 'webhook' && typeof current.config?.secret === 'string' && current.config.secret) {
-          // INT-2: timestamped HMAC-SHA256 over `${timestamp}.${body}`.
-          const signed = buildSignatureHeaders(current.config.secret, bodyRaw);
-          headers['X-WCRM-Timestamp'] = signed.timestamp;
-          if (current.config.signatureVersion === 'v1') {
-            headers['X-WCRM-Signature'] = signed.signature; // sha256=<hex>
-          } else {
-            // Legacy receivers keep working: bare hex of the body in X-WCRM-Signature.
-            // New receivers verify the additive X-WCRM-Signature-V1 header instead.
-            headers['X-WCRM-Signature'] = crypto
-              .createHmac('sha256', current.config.secret)
-              .update(bodyRaw)
-              .digest('hex');
-            headers['X-WCRM-Signature-V1'] = signed.signature;
-          }
-        }
-
-        try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 8000);
-          const resp = await fetch(rawUrl, {
-            method,
-            headers,
-            redirect: 'manual',
-            ...(method !== 'GET' && method !== 'HEAD' ? { body: bodyRaw } : {}),
-            signal: controller.signal,
-          });
-          clearTimeout(timer);
-          if (resp.status >= 300 && resp.status < 400) {
-            overallStatus = 'Failed';
-            failureReason = `Unsafe HTTP redirect (${resp.status}) blocked for ${rawUrl}`;
-            stepResults.push({
-              nodeId: current.id,
-              type: current.type,
-              label: current.label,
-              status: 'failed',
-              detail: failureReason,
-            });
-            break;
-          }
-          if (!resp.ok) {
-            overallStatus = 'Failed';
-            failureReason = `HTTP ${resp.status} from ${rawUrl}`;
-            stepResults.push({
-              nodeId: current.id,
-              type: current.type,
-              label: current.label,
-              status: 'failed',
-              detail: failureReason,
-            });
-            break;
-          }
-          stepResults.push({
-            nodeId: current.id,
-            type: current.type,
-            label: current.label,
-            status: 'completed',
-            detail: `${method} ${rawUrl} -> ${resp.status}`,
-          });
-        } catch (err) {
-          overallStatus = 'Failed';
-          failureReason = err instanceof Error ? err.message : 'HTTP request failed';
-          stepResults.push({
-            nodeId: current.id,
-            type: current.type,
-            label: current.label,
-            status: 'failed',
-            detail: failureReason,
-          });
+          failureReason = outcome.detail;
           break;
         }
       }
