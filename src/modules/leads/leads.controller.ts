@@ -1,3 +1,4 @@
+import { MAX_FOLLOW_UP_STEPS } from './leadAutomation';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { UnauthorizedError } from '../../common/errors/AppError';
@@ -42,8 +43,27 @@ export class LeadsController {
   updateAutomationSettings = async (req: Request, res: Response): Promise<void> => {
     const actor = getLeadActor(req);
     const { customerId } = automationSettingsQuerySchema.parse(req.query);
-    const { enabled } = z.object({ enabled: z.boolean() }).strict().parse(req.body);
-    sendSuccess(res, await this.leadsService.updateAutomationSettings(customerId, enabled, actor));
+    const { enabled, followUpSteps } = z
+      .object({
+        enabled: z.boolean(),
+        followUpSteps: z
+          .array(
+            z
+              .object({
+                automationId: z.string().uuid(),
+                afterHours: z.coerce.number().int().min(1).max(720),
+              })
+              .strict()
+          )
+          .max(MAX_FOLLOW_UP_STEPS)
+          .optional(),
+      })
+      .strict()
+      .parse(req.body);
+    sendSuccess(
+      res,
+      await this.leadsService.updateAutomationSettings(customerId, enabled, actor, followUpSteps)
+    );
   };
 
   list = async (req: Request, res: Response): Promise<void> => {

@@ -1,4 +1,10 @@
-import { applyNewLeadSettings, isLeadAutomationEnabled } from '../leads/leadAutomation';
+import {
+  applyNewLeadSettings,
+  cancelFollowUpSteps,
+  isLeadAutomationEnabled,
+  readFollowUpSteps,
+  type FollowUpStep,
+} from '../leads/leadAutomation';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { DASHBOARD_TIERS, type ActiveRole, type DashboardTier } from '../../common/constants/roles';
 import {
@@ -60,13 +66,21 @@ export class LeadsService {
   async getAutomationSettings(customerId: string | undefined, actor: LeadActorContext) {
     const id = this.resolveScopedCustomerId(customerId, actor);
     if (!id) throw new BadRequestError('Select a workspace first');
-    return { enabled: await isLeadAutomationEnabled(this.getPrisma(), id) };
+    const customer = await this.getPrisma().customer.findFirst({
+      where: { id, deletedAt: null },
+      select: { brandingConfig: true },
+    });
+    return {
+      enabled: await isLeadAutomationEnabled(this.getPrisma(), id),
+      followUpSteps: readFollowUpSteps(customer?.brandingConfig),
+    };
   }
 
   async updateAutomationSettings(
     customerId: string | undefined,
     enabled: boolean,
-    actor: LeadActorContext
+    actor: LeadActorContext,
+    followUpSteps?: FollowUpStep[]
   ) {
     const id = this.resolveScopedCustomerId(customerId, actor);
     if (!id) throw new BadRequestError('Select a workspace first');
@@ -77,12 +91,35 @@ export class LeadsService {
     });
     if (!customer) throw new NotFoundError('Workspace not found');
     const config = (customer.brandingConfig ?? {}) as Record<string, unknown>;
+    // A step sends outside the 24 hour window, so it needs an active rule with a template.
+    for (const step of followUpSteps ?? []) {
+      const rule = await prisma.automation.findFirst({
+        where: {
+          id: step.automationId,
+          customerId: id,
+          deletedAt: null,
+          status: 'Active',
+          templateId: { not: null },
+        },
+        select: { id: true },
+      });
+      if (!rule) {
+        throw new BadRequestError('Each follow-up step needs an active automation with a template');
+      }
+    }
     await prisma.customer.update({
       where: { id },
       // merged: other workspace settings live in the same column
-      data: { brandingConfig: { ...config, leadAutomation: enabled } as Prisma.InputJsonValue },
+      data: {
+        brandingConfig: {
+          ...config,
+          leadAutomation: enabled,
+          ...(followUpSteps ? { leadFollowUpSteps: followUpSteps } : {}),
+        } as unknown as Prisma.InputJsonValue,
+      },
     });
-    return { enabled };
+    if (!enabled) await cancelFollowUpSteps(prisma, id);
+    return { enabled, followUpSteps: followUpSteps ?? readFollowUpSteps(config) };
   }
 
   private resolveScopedCustomerId(

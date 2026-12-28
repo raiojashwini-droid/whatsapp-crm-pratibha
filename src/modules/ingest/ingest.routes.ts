@@ -12,6 +12,7 @@ import {
   IngestService,
   publicLeadDtoSchema,
 } from './ingest.service';
+import { requiresEventSignature } from './apiKeyAccess';
 
 const customerIdParamsSchema = z.object({
   customerId: z.string().uuid('Valid customerId is required'),
@@ -58,7 +59,7 @@ export function createIngestRouter(options: CreateIngestRouterOptions = {}): Rou
       const apiKey = await service.authenticateApiKey(headerKey || bearerKey);
       // INT-2: optional (or required) HMAC over the exact raw request bytes.
       enforceInboundSignature({
-        key: apiKey,
+        key: requiresEventSignature(apiKey.scopes) ? { ...apiKey, signatureRequired: true } : apiKey,
         rawBody: (req as typeof req & { rawBody?: Buffer }).rawBody,
         getHeader: (name) => req.get(name),
         env,

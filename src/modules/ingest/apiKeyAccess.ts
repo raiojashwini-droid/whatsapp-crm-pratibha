@@ -2,6 +2,16 @@
 export const API_KEY_SCOPES = ['events:write', 'contacts:write'] as const;
 export type ApiKeyScope = (typeof API_KEY_SCOPES)[number];
 
+/**
+ * Stored next to the scopes of keys issued since signing became the default: event webhooks must be
+ * signed, other REST APIs behave as for any key. Keys issued earlier never carry it.
+ */
+export const EVENT_SIGNING_MARKER = 'events:signed';
+
+export function requiresEventSignature(scopes: unknown): boolean {
+  return Array.isArray(scopes) && scopes.includes(EVENT_SIGNING_MARKER);
+}
+
 /** Keys without stored scopes (all keys issued before scopes existed) keep full access. */
 export function keyHasScope(scopes: unknown, scope: ApiKeyScope): boolean {
   return !Array.isArray(scopes) || scopes.includes(scope);

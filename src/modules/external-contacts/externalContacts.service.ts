@@ -143,6 +143,48 @@ function mapAppointmentStatus(status: NonNullable<ExternalContactItem['appointme
   }
 }
 
+/**
+ * Cancels the pending reminders of exactly the records this push cancelled or marked Paid. Other
+ * messages (booking, cancellation notice, receipt) are left alone, and a failure here never fails
+ * the push.
+ */
+async function cancelSettledReminders(
+  prisma: PrismaClient,
+  customerId: string,
+  settled: { cancelledAppointmentIds: string[]; paidInvoiceIds: string[] }
+): Promise<void> {
+  const targets = [
+    {
+      ids: settled.cancelledAppointmentIds,
+      where: { eventType: { in: ['appointment.reminder', 'appointment.day_reminder'] } },
+      key: 'appointmentId',
+      reason: 'Appointment cancelled',
+    },
+    {
+      ids: settled.paidInvoiceIds,
+      where: { eventType: { in: ['payment.due'] } },
+      key: 'invoiceId',
+      reason: 'Payment received',
+    },
+  ];
+  for (const target of targets) {
+    if (target.ids.length === 0) continue;
+    try {
+      await prisma.scheduledAutomationJob?.updateMany({
+        where: {
+          customerId,
+          status: 'Pending',
+          ...target.where,
+          [target.key]: { in: target.ids },
+        },
+        data: { status: 'Cancelled', cancelReason: target.reason },
+      });
+    } catch {
+      // the records are saved; the reminder can still be cancelled from the CRM
+    }
+  }
+}
+
 function mapInvoiceStatus(status: NonNullable<ExternalContactItem['payments']>[number]['status']): InvoiceStatus {
   switch (status) {
     case 'PAID':
@@ -295,6 +337,8 @@ export class ExternalContactsService {
           }
 
           let aptCount = 0;
+          const cancelledAppointmentIds: string[] = [];
+          const paidInvoiceIds: string[] = [];
           if (data.appointments && data.appointments.length > 0) {
             for (const apt of data.appointments) {
               const aptPayload = {
@@ -311,7 +355,7 @@ export class ExternalContactsService {
                 status: mapAppointmentStatus(apt.status),
                 source: data.source ?? 'External Software API',
               };
-              await tx.appointment.upsert({
+              const saved = await tx.appointment.upsert({
                 where: {
                   customerId_externalAppointmentId: {
                     customerId: context.customerId,
@@ -325,6 +369,7 @@ export class ExternalContactsService {
                   ...aptPayload,
                 },
               });
+              if (aptPayload.status === 'Cancelled' && saved?.id) cancelledAppointmentIds.push(saved.id);
               aptCount += 1;
             }
           }
@@ -411,6 +456,7 @@ export class ExternalContactsService {
                   where: { id: existingPay.id },
                   data: payPayload,
                 });
+                if (mappedStatus === 'Paid') paidInvoiceIds.push(existingPay.id);
               } else {
                 await tx.paymentInvoice.create({
                   data: {
@@ -423,13 +469,15 @@ export class ExternalContactsService {
             }
           }
 
-          return { wasCreated, aptCount, memCount, payCount };
+          return { wasCreated, aptCount, memCount, payCount, cancelledAppointmentIds, paidInvoiceIds };
         };
 
         const txResult =
           typeof prisma.$transaction === 'function'
             ? await prisma.$transaction((tx) => runTx(tx as PrismaClient))
             : await runTx(prisma);
+
+        await cancelSettledReminders(prisma, context.customerId, txResult);
 
         if (txResult.wasCreated) created += 1;
         else updated += 1;

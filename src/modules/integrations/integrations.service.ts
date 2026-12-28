@@ -2573,7 +2573,7 @@ export class IntegrationsService {
 
       if (upsertRes.leadCreated) {
         importedLeads += 1;
-        await applyNewLeadSettings(prisma, upsertRes.lead, { followUp: false });
+        await applyNewLeadSettings(prisma, upsertRes.lead, { followUp: false, sequence: false });
         if (upsertRes.lead.customerId) {
           realtimeEmitter.emitToTenant(upsertRes.lead.customerId, 'lead:created', upsertRes.lead);
         } else {

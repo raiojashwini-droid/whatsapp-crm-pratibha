@@ -418,10 +418,37 @@ describe('INT-2 signing secret management', () => {
     expect(listed.keys.find((k) => k.id === 'k-legacy')).toMatchObject({ signingEnabled: false, signatureRequired: false });
   });
 
-  it('creating a key without signing options is unchanged (no secret, not required)', async () => {
-    const created = await m.ingestService.createApiKey(T1, { name: 'Plain' });
+  it('a caller that opts out gets a key without a secret, as before', async () => {
+    const created = await m.ingestService.createApiKey(T1, { name: 'Plain', signatureRequired: false });
     expect(created.signingSecret).toBeUndefined();
     expect(created.signingEnabled).toBe(false);
+    expect(created.eventsSignatureRequired).toBe(false);
+  });
+
+  it('a new key must sign event webhooks only', async () => {
+    const created = await m.ingestService.createApiKey(T1, { name: 'New default' });
+    expect(created.signingSecret).toMatch(/^whsec_/);
+    expect(created).toMatchObject({ signatureRequired: false, eventsSignatureRequired: true });
+
+    const unsigned = await post(m.app, '/ingest/events', created.apiKey, eventBody('evt-new-1'));
+    expect(unsigned.status).toBe(401);
+    const body = eventBody('evt-new-2');
+    const signed = await post(m.app, '/ingest/events', created.apiKey, body, sign(created.signingSecret!, body));
+    expect(signed.status).toBe(201);
+
+    // the other REST API takes the same key unsigned, exactly as before
+    const rest = await post(m.app, '/external/contacts', created.apiKey, JSON.stringify({}));
+    expect(rest.status).not.toBe(401);
+    expect(rest.status).not.toBe(403);
+
+    // an existing key is untouched
+    const legacy = await post(m.app, '/ingest/events', KEY_LEGACY, eventBody('evt-new-3'));
+    expect(legacy.status).toBe(201);
+
+    const id = m.keys.find((k) => k.id.startsWith('k-new'))!.id;
+    await m.ingestService.updateApiKeySigning(T1, id, { signatureRequired: false });
+    const allowed = await post(m.app, '/ingest/events', created.apiKey, eventBody('evt-new-4'));
+    expect(allowed.status).toBe(201);
   });
 
   it('enables signing on a legacy key, rotates the secret (old one stops working), and toggles required', async () => {

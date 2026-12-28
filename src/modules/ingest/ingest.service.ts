@@ -1,6 +1,6 @@
 import { applyNewLeadSettings } from '../leads/leadAutomation';
 import crypto from 'node:crypto';
-import { API_KEY_SCOPES, keyHasScope, licenseBlockReason } from './apiKeyAccess';
+import { API_KEY_SCOPES, keyHasScope, licenseBlockReason, EVENT_SIGNING_MARKER, requiresEventSignature } from './apiKeyAccess';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import {
@@ -86,6 +86,8 @@ export const googleAdsLeadWebhookDtoSchema = z
   })
   .passthrough();
 
+const PUBLIC_FORM_OPT_IN_TEXT = 'I agree to receive WhatsApp messages about my enquiry.';
+
 export const publicLeadDtoSchema = z
   .object({
     name: z.string().trim().min(1).max(191),
@@ -96,6 +98,8 @@ export const publicLeadDtoSchema = z
     message: z.string().trim().max(2000).nullable().optional(),
     source: z.string().trim().min(1).max(64).default('Website'),
     websiteHoneypot: z.string().trim().max(128).optional(),
+    whatsappOptIn: z.boolean().optional(),
+    optInText: z.string().trim().max(255).optional(),
   })
   .strict();
 
@@ -329,8 +333,12 @@ export class IngestService {
     const rawSecret = `wcrm_live_${crypto.randomBytes(24).toString('hex')}`;
     const keyPrefix = rawSecret.slice(0, 18);
     const keyHash = hashApiKey(rawSecret);
-    const wantsSigning = dto.enableSigning === true || dto.signatureRequired === true;
+    const scopes: string[] = [...(dto.scopes ?? API_KEY_SCOPES)];
+    // Unless the caller chooses, a new key must sign its event webhooks (only those).
+    const signEvents = dto.signatureRequired === undefined && scopes.includes('events:write');
+    const wantsSigning = signEvents || dto.enableSigning === true || dto.signatureRequired === true;
     const signingSecret = wantsSigning ? generateSigningSecret() : null;
+    const storedScopes = signEvents ? [...scopes, EVENT_SIGNING_MARKER] : dto.scopes;
 
     const record = await prisma.workspaceApiKey.create({
       data: {
@@ -339,7 +347,7 @@ export class IngestService {
         name: dto.name,
         keyPrefix,
         keyHash,
-        ...(dto.scopes ? { scopes: dto.scopes } : {}),
+        ...(storedScopes ? { scopes: storedScopes } : {}),
         ...(signingSecret
           ? {
               signingSecretEncrypted: encryptSecret(signingSecret, this.env),
@@ -376,12 +384,18 @@ export class IngestService {
   /** Strips the ciphertext; exposes only whether signing is enabled/required. */
   private publicKeyView<T extends SigningAwareKey>(
     key: T
-  ): Omit<T, 'signingSecretEncrypted'> & { signingEnabled: boolean; signatureRequired: boolean } {
+  ): Omit<T, 'signingSecretEncrypted'> & {
+    signingEnabled: boolean;
+    signatureRequired: boolean;
+    eventsSignatureRequired: boolean;
+  } {
     const { signingSecretEncrypted, ...rest } = key;
     return {
       ...rest,
       signingEnabled: Boolean(signingSecretEncrypted),
       signatureRequired: key.signatureRequired === true,
+      eventsSignatureRequired:
+        key.signatureRequired === true || requiresEventSignature((key as { scopes?: unknown }).scopes),
     };
   }
 
@@ -393,7 +407,13 @@ export class IngestService {
     const prisma = this.getPrisma();
     const existing = await prisma.workspaceApiKey.findFirst({
       where: { id: keyId, customerId },
-      select: { id: true, revokedAt: true, signingSecretEncrypted: true, signatureRequired: true },
+      select: {
+        id: true,
+        revokedAt: true,
+        signingSecretEncrypted: true,
+        signatureRequired: true,
+        scopes: true,
+      },
     });
     if (!existing) throw new NotFoundError('API key not found');
     if (existing.revokedAt) throw new BadRequestError('Cannot change signing for a revoked API key');
@@ -413,6 +433,12 @@ export class IngestService {
       data: {
         ...(signingSecret ? { signingSecretEncrypted: encryptSecret(signingSecret, this.env) } : {}),
         signatureRequired: nextRequired,
+        // Explicitly allowing unsigned requests also lifts the event-webhook requirement.
+        ...(dto.signatureRequired === false && requiresEventSignature(existing.scopes)
+          ? {
+              scopes: (existing.scopes as string[]).filter((s) => s !== EVENT_SIGNING_MARKER),
+            }
+          : {}),
       },
       select: {
         id: true,
@@ -420,6 +446,7 @@ export class IngestService {
         keyPrefix: true,
         signingSecretEncrypted: true,
         signatureRequired: true,
+        scopes: true,
       },
     });
     return { ...this.publicKeyView(updated), ...(signingSecret ? { signingSecret } : {}) };
@@ -1337,10 +1364,20 @@ export class IngestService {
         country: dto.country ?? null,
         source: dto.source || 'Website',
         stage: 'New',
-        consentStatus: 'Opted_In',
+        // Opted in only when the visitor ticked the consent box; the lead is kept either way.
+        consentStatus: dto.whatsappOptIn === true ? 'Opted_In' : 'Consent_Pending',
         attribution: {
           platform: 'Website',
           inquiryMessage: dto.message ?? null,
+          ...(dto.whatsappOptIn === true
+            ? {
+                rawMeta: {
+                  optInText: dto.optInText || PUBLIC_FORM_OPT_IN_TEXT,
+                  optInAt: new Date().toISOString(),
+                  optInSource: 'public_lead_form',
+                },
+              }
+            : {}),
         },
       },
       'merge_preserve'
