@@ -7,6 +7,7 @@ import { createAuthenticateJwt } from '../../middleware/authenticateJwt';
 import { enforceTenantScope } from '../../middleware/enforceTenantScope';
 import { requireDashboardTiers } from '../../middleware/requireRoles';
 import { ContactsController } from './contacts.controller';
+import { createContactDateFieldHandlers } from './contactDateFields';
 import { ContactsService } from './contacts.service';
 
 export interface CreateContactsRouterOptions {
@@ -22,6 +23,13 @@ export function createContactsRouter(options: CreateContactsRouterOptions = {}):
 
   const router = Router();
   router.use(authenticate, enforceTenantScope());
+
+  const dateFields = createContactDateFieldHandlers(contactsService, getPrismaClient);
+  const adminOnly = requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN);
+  router.get('/date-field-labels', adminOnly, asyncHandler(dateFields.labels));
+  router.get('/:id/date-fields', asyncHandler(dateFields.list));
+  router.put('/:id/date-fields', adminOnly, asyncHandler(dateFields.save));
+  router.delete('/:id/date-fields/:fieldId', adminOnly, asyncHandler(dateFields.remove));
 
   router.get(
     '/export',

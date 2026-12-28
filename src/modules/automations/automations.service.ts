@@ -19,13 +19,18 @@ import {
   revealSecret,
 } from './workflowSecrets';
 import {
+  BUILTIN_DATE_FIELDS,
   CONFIRMATION_WINDOW_MS,
   enabledSteps,
   isBirthdayOn,
   LAST_SEND_HOUR,
+  occursOn,
+  ONE_OFF_FIELDS,
+  subjectOf,
   recipeOf,
   recipeSchema,
   reminderDeadline,
+  type BuiltinDateField,
   retryGapMs,
   timingSignature,
   type Recipe,
@@ -451,7 +456,28 @@ const SEND_STARTED = 'Send started, result not recorded';
 const DATED_VARIABLES: Partial<Record<Recipe['kind'], string[]>> = {
   fee: ['name', 'amount', 'dueDate', 'invoiceNumber', 'paymentLink', 'custom'],
   renewal: ['name', 'planName', 'expiryDate', 'custom'],
+  custom: ['name', 'date', 'fieldName', 'custom'],
 };
+
+type CustomRecipe = Extract<Recipe, { kind: 'custom' }>;
+
+interface Candidate {
+  id: string;
+  date: Date;
+  step: RecipeStep;
+  check: () => Promise<RecordCheck>;
+}
+
+interface DateRecord {
+  id: string;
+  date: Date | null;
+  contactId: string | null;
+  /** Set when the record holds its own number, which must match the contact's. */
+  phone?: string;
+  /** Appointment time of day, so a same-day reminder is never late. */
+  time?: string;
+  problem?: string;
+}
 
 interface RecipeContext {
   rule: { id: string; customerId: string };
@@ -2613,6 +2639,15 @@ export class AutomationsService {
     if (!parsed.success) {
       throw new BadRequestError(parsed.error.issues[0]?.message ?? 'Invalid recipe settings');
     }
+    if (parsed.data.kind === 'custom') {
+      const { dateField, repeat } = parsed.data;
+      if (dateField.source === 'builtin' && !Object.hasOwn(BUILTIN_DATE_FIELDS, dateField.key)) {
+        throw new BadRequestError('Unknown date field');
+      }
+      if (dateField.source === 'builtin' && ONE_OFF_FIELDS.has(dateField.key) && repeat !== 'once') {
+        throw new BadRequestError('This date field can only be used for a one-off reminder');
+      }
+    }
     return parsed.data;
   }
 
@@ -2660,7 +2695,7 @@ export class AutomationsService {
     ).filter((rule) => rule.id !== existing.id);
     const conflict = others.find(
       (rule) =>
-        recipeOf(rule)?.kind === recipe.kind || steps.some((step) => this.isOldRuleFor(rule, step))
+        this.sameSubject(rule, recipe) || steps.some((step) => this.isOldRuleFor(rule, step))
     );
     if (conflict) {
       throw new BadRequestError(`Pause "${conflict.name}" first: it sends the same messages`);
@@ -2722,6 +2757,8 @@ export class AutomationsService {
           await this.runBirthdayRecipe(context, recipe.sendTime, steps[0]!);
         } else if (recipe.kind === 'appointment') {
           await this.runAppointmentRecipe(context, steps);
+        } else if (recipe.kind === 'custom') {
+          await this.runCustomRecipe(context, recipe, steps);
         } else {
           await this.runDatedRecipe(context, recipe.kind, recipe.sendTime, steps);
         }
@@ -2736,10 +2773,27 @@ export class AutomationsService {
     step: RecipeStep
   ): boolean {
     if (recipeOf(rule)) return false;
-    if (step.legacyEvent !== 'renewal') return this.matchesEvent(rule, step.legacyEvent);
+    if (step.legacyEvent !== 'renewal') {
+      return step.legacyEvent
+        .split('|')
+        .some((event) => Boolean(event) && this.matchesEvent(rule, event));
+    }
     // Renewals had no event of their own, so old renewal rules are recognised by their wording.
     const eventType = (rule.conditions as { eventType?: string } | null)?.eventType ?? '';
     return /renew|expir/i.test(`${rule.type} ${eventType} ${rule.name}`);
+  }
+
+  /** A reminder on or before the appointment day must go at least an hour ahead of it. */
+  private isTooLate(context: RecipeContext, record: DateRecord, target: number): boolean {
+    if (!record.date || record.date.getTime() > target) return false;
+    const date = record.date.toISOString().slice(0, 10);
+    const at = parseAppointmentDateTime(date, record.time ?? '', context.timeZone);
+    return !at || context.now.getTime() > at.getTime() - 3_600_000;
+  }
+
+  private sameSubject(rule: { conditions: unknown }, recipe: Recipe): boolean {
+    const other = recipeOf(rule);
+    return Boolean(other) && subjectOf(other!) === subjectOf(recipe);
   }
 
   private async checkFeeRecord(
@@ -2791,28 +2845,12 @@ export class AutomationsService {
     sendTime: string,
     steps: RecipeStep[]
   ): Promise<void> {
-    const { rule, now, quietHours, timeZone, since } = context;
+    const { rule } = context;
     const prisma = this.getPrisma();
-    const today = getLocalPartsInTimeZone(now, timeZone);
-    const [hour, minute] = sendTime.split(':').map(Number) as [number, number];
-    let due = zonedLocalToUtc({ ...today, hour, minute, second: 0, timeZone });
-    if (isWithinQuietHours(quietHours, due, timeZone)) {
-      due = computeNextQuietHoursEndUtc(quietHours, due, timeZone);
-    }
-    // Reminders not sent by the evening are dropped, never carried to another day.
-    if (now < due || due < since || today.hour >= LAST_SEND_HOUR) return;
+    const window = this.reminderDay(context, sendTime);
+    if (!window) return;
+    const { todayDay, sinceDay } = window;
 
-    const todayDay = Date.UTC(today.year, today.month - 1, today.day);
-    const sinceLocal = getLocalPartsInTimeZone(since, timeZone);
-    const sinceDay = Date.UTC(sinceLocal.year, sinceLocal.month - 1, sinceLocal.day);
-    const dateKey = `${today.year}-${today.month}-${today.day}`;
-
-    interface Candidate {
-      id: string;
-      date: Date;
-      step: RecipeStep;
-      check: () => Promise<RecordCheck>;
-    }
     const candidates: Candidate[] = [];
     for (const step of steps) {
       const offsetDays = step.offsetDays ?? 0;
@@ -2846,6 +2884,35 @@ export class AutomationsService {
         }
       }
     }
+    await this.sendOnePerContact(context, candidates, window.dateKey);
+  }
+
+  /** Today's workspace date once the send time has come, or null when nothing should go now. */
+  private reminderDay(context: RecipeContext, sendTime: string) {
+    const { now, quietHours, timeZone, since } = context;
+    const today = getLocalPartsInTimeZone(now, timeZone);
+    const [hour, minute] = sendTime.split(':').map(Number) as [number, number];
+    let due = zonedLocalToUtc({ ...today, hour, minute, second: 0, timeZone });
+    if (isWithinQuietHours(quietHours, due, timeZone)) {
+      due = computeNextQuietHoursEndUtc(quietHours, due, timeZone);
+    }
+    // Reminders not sent by the evening are dropped, never carried to another day.
+    if (now < due || due < since || today.hour >= LAST_SEND_HOUR) return null;
+
+    const sinceLocal = getLocalPartsInTimeZone(since, timeZone);
+    return {
+      todayDay: Date.UTC(today.year, today.month - 1, today.day),
+      sinceDay: Date.UTC(sinceLocal.year, sinceLocal.month - 1, sinceLocal.day),
+      dateKey: `${today.year}-${today.month}-${today.day}`,
+    };
+  }
+
+  private async sendOnePerContact(
+    context: RecipeContext,
+    candidates: Candidate[],
+    dateKey: string
+  ): Promise<void> {
+    const { rule, now } = context;
     // Oldest date first, so the most pressing record is the one that gets the day's message.
     candidates.sort((a, b) => dayOf(a.date) - dayOf(b.date) || a.id.localeCompare(b.id));
 
@@ -2892,6 +2959,211 @@ export class AutomationsService {
         // A record that cannot be read or checked is not sent; the next tick tries again.
       }
     }
+  }
+
+  private async runCustomRecipe(
+    context: RecipeContext,
+    recipe: CustomRecipe,
+    steps: RecipeStep[]
+  ): Promise<void> {
+    const { rule } = context;
+    const window = this.reminderDay(context, recipe.sendTime);
+    if (!window) return;
+    const { todayDay, sinceDay, dateKey } = window;
+    if (recipe.stop.endDate && todayDay > Date.parse(recipe.stop.endDate)) return;
+
+    // The occurrence each reminder is about today; none before activation.
+    const targets = steps
+      .map((step) => ({ step, target: todayDay - (step.offsetDays ?? 0) * DAY_MS }))
+      .filter(({ target }) => target >= sinceDay);
+    if (targets.length === 0) return;
+
+    const candidates: Candidate[] = [];
+    await this.forEachDateRecord(rule.customerId, recipe, undefined, async (record) => {
+      const date = record.date;
+      if (!date) return;
+      for (const { step, target } of targets) {
+        if (!occursOn(dayOf(date), target, recipe.repeat)) continue;
+        candidates.push({
+          id: record.id,
+          date,
+          step,
+          check: () => this.checkCustomRecord(context, recipe, record.id, target, dateKey),
+        });
+      }
+    });
+    await this.sendOnePerContact(context, candidates, dateKey);
+  }
+
+  /** Every record holding the recipe's date, or just one of them when an id is given. */
+  private async forEachDateRecord(
+    customerId: string,
+    recipe: CustomRecipe,
+    id: string | undefined,
+    handle: (record: DateRecord) => Promise<void>
+  ): Promise<void> {
+    const prisma = this.getPrisma();
+    const { source, key } = recipe.dateField;
+    const where = { customerId, ...(id ? { id } : {}) };
+
+    if (source === 'own') {
+      await forEachPage(
+        (cursor) =>
+          prisma.contactDateField.findMany({
+            where: { ...where, label: { equals: key, mode: 'insensitive' } },
+            orderBy: { id: 'asc' },
+            ...cursor,
+          }),
+        async (row) => {
+          // The database's case-insensitive match treats _ and % as wildcards, so compare again.
+          if (row.label.toLowerCase() !== key.toLowerCase()) return;
+          await handle({ id: row.id, date: row.value, contactId: row.contactId });
+        }
+      );
+      return;
+    }
+
+    switch (key) {
+      case 'birth_date':
+      case 'customer_since': {
+        const column = key === 'birth_date' ? 'dateOfBirth' : 'customerSince';
+        await forEachPage(
+          (cursor) =>
+            prisma.contact.findMany({
+              where: { ...where, deletedAt: null, [column]: { not: null } },
+              orderBy: { id: 'asc' },
+              ...cursor,
+            }),
+          (row) => handle({ id: row.id, date: row[column], contactId: row.id })
+        );
+        return;
+      }
+      case 'plan_start':
+      case 'plan_expiry':
+        await forEachPage(
+          (cursor) => prisma.contactMembership.findMany({ where, orderBy: { id: 'asc' }, ...cursor }),
+          (row) =>
+            handle({
+              id: row.id,
+              date: key === 'plan_start' ? row.startDate : row.expiryDate,
+              contactId: row.contactId,
+              problem: row.status === 'ACTIVE' ? undefined : `plan is ${row.status.toLowerCase()}`,
+            })
+        );
+        return;
+      case 'appointment_date':
+        await forEachPage(
+          (cursor) => prisma.appointment.findMany({ where, orderBy: { id: 'asc' }, ...cursor }),
+          (row) =>
+            handle({
+              id: row.id,
+              // Only a plain YYYY-MM-DD appointment date is trusted.
+              date: /^\d{4}-\d{2}-\d{2}$/.test(row.scheduledDate)
+                ? new Date(`${row.scheduledDate}T00:00:00Z`)
+                : null,
+              contactId: row.contactId,
+              phone: row.phone,
+              time: row.scheduledTime,
+              problem: ['Scheduled', 'Confirmed', 'Rescheduled'].includes(row.status)
+                ? undefined
+                : `appointment is ${row.status.toLowerCase()}`,
+            })
+        );
+        return;
+      case 'invoice_due':
+        await forEachPage(
+          (cursor) => prisma.paymentInvoice.findMany({ where, orderBy: { id: 'asc' }, ...cursor }),
+          (row) => {
+            const unpaid =
+              ['Pending', 'Overdue', 'Partially_Paid'].includes(row.status) &&
+              Number(row.outstandingAmount) >= 0.01;
+            return handle({
+              id: row.id,
+              date: row.dueDate,
+              contactId: row.contactId,
+              phone: row.phone,
+              problem: unpaid ? undefined : 'invoice is paid or unclear',
+            });
+          }
+        );
+    }
+  }
+
+  /** Reads the record and contact afresh and applies the stop conditions. */
+  private async checkCustomRecord(
+    context: RecipeContext,
+    recipe: CustomRecipe,
+    recordId: string,
+    target: number,
+    dateKey: string
+  ): Promise<RecordCheck> {
+    const prisma = this.getPrisma();
+    const { customerId, id: ruleId } = context.rule;
+    let record: DateRecord | undefined;
+    await this.forEachDateRecord(customerId, recipe, recordId, async (found) => {
+      record = found;
+    });
+    if (!record) return { send: false, reason: 'record no longer exists', name: '', phone: '' };
+
+    const contact = await prisma.contact.findFirst({
+      where: {
+        customerId,
+        deletedAt: null,
+        ...(record.contactId
+          ? { id: record.contactId }
+          : { phone: { in: normalizePhoneVariants(record.phone ?? '') } }),
+      },
+    });
+    const { source, key } = recipe.dateField;
+    const date = record.date;
+    const problem =
+      record.problem ??
+      (!date || date.getTime() !== dayOf(date)
+        ? 'date is missing or unclear'
+        : !occursOn(date.getTime(), target, recipe.repeat)
+          ? 'date changed'
+          : key === 'appointment_date' && source === 'builtin' && this.isTooLate(context, record, target)
+            ? 'too close to the appointment time'
+            : undefined);
+    const checked = withContact(
+      problem
+        ? { reason: problem }
+        : {
+            variables: {
+              date: new Date(target).toISOString().slice(0, 10),
+              fieldName: source === 'own' ? key : BUILTIN_DATE_FIELDS[key as BuiltinDateField],
+            },
+          },
+      contact,
+      record.phone ?? null,
+      ''
+    );
+    if (!checked.send) return checked;
+    const stop = (reason: string): RecordCheck => ({
+      send: false,
+      reason,
+      name: checked.name,
+      phone: checked.phone,
+    });
+
+    const stopLabel = recipe.stop.label?.trim().toLowerCase();
+    if (stopLabel && contact?.label?.trim().toLowerCase() === stopLabel) {
+      return stop('stopped by contact label');
+    }
+    if (recipe.stop.maxSends) {
+      const todayKey = `${ruleId}:recipe.day:${checked.phone.replace(/\D/g, '')}:${dateKey}`;
+      const history = await prisma.automationExecution.findMany({
+        where: { customerId, automationId: ruleId, recipientPhone: checked.phone },
+      });
+      const sends = history.filter(
+        (e) =>
+          !e.isTest &&
+          e.duplicateKey !== todayKey &&
+          (e.status === 'Success' || e.reason === SEND_STARTED)
+      ).length;
+      if (sends >= recipe.stop.maxSends) return stop('send limit reached');
+    }
+    return checked;
   }
 
   private async runBirthdayRecipe(

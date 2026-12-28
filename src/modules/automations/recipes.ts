@@ -43,7 +43,38 @@ const sendTime = (fallback: string) =>
     .regex(/^([01]\d|20):[0-5]\d$/, 'Send time must be between 00:00 and 20:59')
     .default(fallback);
 
+/** Dates a custom reminder can follow, besides the workspace's own date fields. */
+export const BUILTIN_DATE_FIELDS = {
+  birth_date: 'Birth date',
+  customer_since: 'Customer since',
+  plan_start: 'Plan start date',
+  plan_expiry: 'Plan expiry date',
+  appointment_date: 'Appointment date',
+  invoice_due: 'Invoice due date',
+} as const;
+export type BuiltinDateField = keyof typeof BUILTIN_DATE_FIELDS;
+/** These belong to one booking, invoice or plan term, so they do not come round again. */
+export const ONE_OFF_FIELDS = new Set<string>(['plan_expiry', 'appointment_date', 'invoice_due']);
+
 export const recipeSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('custom'),
+    dateField: z.object({
+      source: z.enum(['builtin', 'own']),
+      key: z.string().trim().min(1).max(64),
+    }),
+    repeat: z.enum(['once', 'monthly', 'yearly']).default('once'),
+    sendTime: sendTime('10:00'),
+    reminders: datedReminders(-365, 365, [0]),
+    stop: z
+      .object({
+        endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+        maxSends: z.number().int().min(1).max(100).nullable().optional(),
+        label: z.string().trim().max(64).nullable().optional(),
+      })
+      .default({}),
+    effectiveFrom: z.string().optional(),
+  }),
   z.object({
     kind: z.literal('fee'),
     sendTime: sendTime('10:00'),
@@ -92,13 +123,31 @@ export function recipeOf(rule: { conditions?: unknown }): Recipe | null {
   return parsed.success ? parsed.data : null;
 }
 
+/** What a recipe reminds about; two Active recipes may not share it. */
+export function subjectOf(recipe: Recipe): string {
+  if (recipe.kind === 'birthday') return 'birth_date';
+  if (recipe.kind === 'appointment') return 'appointment_date';
+  if (recipe.kind === 'fee') return 'invoice_due';
+  if (recipe.kind === 'renewal') return 'plan_expiry';
+  const { source, key } = recipe.dateField;
+  return source === 'builtin' ? key : `own:${key.toLowerCase()}`;
+}
+
+/** Events of the old rules that would repeat a custom reminder on a built-in date. */
+const OLD_EVENTS: Record<string, string> = {
+  birth_date: 'birthday',
+  appointment_date: 'appointment.booked|appointment.reminder|appointment.day_reminder',
+  invoice_due: 'payment.due',
+  plan_expiry: 'renewal',
+};
+
 export function enabledSteps(recipe: Recipe): RecipeStep[] {
   if (recipe.kind === 'birthday') {
     const { templateId, variableMappings } = recipe;
     return [{ name: 'birthday', legacyEvent: 'birthday', templateId, variableMappings, hoursBefore: 0 }];
   }
-  if (recipe.kind === 'fee' || recipe.kind === 'renewal') {
-    const legacyEvent = recipe.kind === 'fee' ? 'payment.due' : 'renewal';
+  if (recipe.kind === 'fee' || recipe.kind === 'renewal' || recipe.kind === 'custom') {
+    const legacyEvent = OLD_EVENTS[subjectOf(recipe)] ?? '';
     return recipe.reminders
       .filter((reminder) => reminder.enabled)
       .map(({ offsetDays, templateId, variableMappings }) => ({
@@ -123,6 +172,10 @@ export function enabledSteps(recipe: Recipe): RecipeStep[] {
 
 /** Changing any of these restarts the "nothing due before this" clock. */
 export function timingSignature(recipe: Recipe): string {
+  if (recipe.kind === 'custom') {
+    const offsets = recipe.reminders.map((x) => [x.offsetDays, x.enabled]);
+    return JSON.stringify([recipe.sendTime, recipe.repeat, subjectOf(recipe), offsets]);
+  }
   if (recipe.kind === 'fee' || recipe.kind === 'renewal') {
     return JSON.stringify([recipe.sendTime, recipe.reminders.map((r) => [r.offsetDays, r.enabled])]);
   }
@@ -143,6 +196,17 @@ export function isBirthdayOn(dob: Date, today: { year: number; month: number; da
   if (month === today.month && day === today.day) return true;
   const leap = new Date(Date.UTC(today.year, 1, 29)).getUTCMonth() === 1;
   return month === 2 && day === 29 && !leap && today.month === 2 && today.day === 28;
+}
+
+/** Whether a date, or its monthly or yearly return, falls on the target day (UTC midnights). */
+export function occursOn(base: number, target: number, repeat: 'once' | 'monthly' | 'yearly'): boolean {
+  if (repeat === 'once' || target <= base) return base === target;
+  const day = new Date(target);
+  const parts = { year: day.getUTCFullYear(), month: day.getUTCMonth() + 1, day: day.getUTCDate() };
+  if (repeat === 'yearly') return isBirthdayOn(new Date(base), parts);
+  // The 31st falls on the last day of a shorter month.
+  const last = new Date(Date.UTC(parts.year, parts.month, 0)).getUTCDate();
+  return parts.day === Math.min(new Date(base).getUTCDate(), last);
 }
 
 /** Latest useful time for a reminder: half its lead time (24h reminder: 12h; 2h reminder: 1h). */
