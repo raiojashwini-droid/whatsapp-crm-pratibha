@@ -31,6 +31,14 @@ import {
   type Recipe,
   type RecipeStep,
 } from './recipes';
+import {
+  checkInvoice,
+  checkPlan,
+  DAY_MS,
+  dayOf,
+  withContact,
+  type RecordCheck,
+} from './moneyRecipes';
 import { getPrismaClient } from '../../config/database';
 import { DEFAULT_QUIET_HOURS, DEFAULT_QUIET_TIMEZONE } from '../../common/utils/quietDefaults';
 import { enqueueAutomationJob, type AutomationRunJobData } from '../../queues';
@@ -438,6 +446,12 @@ const MAX_SEND_ATTEMPTS = 3;
 const SEND_RETRY_GAP_MS = 60 * 60 * 1000;
 /** Left on an attempt whose outcome was never recorded; it is not retried, so it cannot send twice. */
 const SEND_STARTED = 'Send started, result not recorded';
+
+/** A template of a money reminder may only use these; "custom" is fixed text. */
+const DATED_VARIABLES: Partial<Record<Recipe['kind'], string[]>> = {
+  fee: ['name', 'amount', 'dueDate', 'invoiceNumber', 'paymentLink', 'custom'],
+  renewal: ['name', 'planName', 'expiryDate', 'custom'],
+};
 
 interface RecipeContext {
   rule: { id: string; customerId: string };
@@ -1417,6 +1431,8 @@ export class AutomationsService {
     deferIfQuietHours?: boolean;
     /** A recipe step: it brings its own template, and the poller has already applied the timing. */
     step?: RecipeStep;
+    /** Reads the record again just before sending; a reason means do not send. */
+    revalidate?: () => Promise<RecordCheck>;
   }): Promise<{ status: 'Success' | 'Failed' | 'Skipped'; reason: string; deferredFor?: Date }> {
     const prisma = this.getPrisma();
 
@@ -1600,10 +1616,37 @@ export class AutomationsService {
       return { status: 'Skipped', reason: consent.reason };
     }
 
+    let variables = params.variables;
+    if (params.revalidate) {
+      let fresh = await params.revalidate();
+      if (fresh.send) {
+        const values = fresh.variables;
+        const empty = Object.values(this.toMappingRecord(automation.variableMappings)).some(
+          (m) => m.source && m.source !== 'custom' && m.source !== 'phone' && !values[m.source]?.trim()
+        );
+        if (empty) fresh = { ...fresh, send: false, reason: 'a template value is missing' };
+      }
+      if (!fresh.send || fresh.phone !== params.recipientPhone) {
+        const reason = `Skipped: ${fresh.send ? 'phone number changed' : fresh.reason}`;
+        await this.recordSkip(
+          {
+            customerId: params.customerId,
+            automationId: automation.id,
+            recipientName: params.recipientName,
+            recipientPhone: params.recipientPhone,
+            reason: reason.slice(0, 255),
+          },
+          polled ? this.dailyLogKey(params.duplicateKey!, 'check', now, effectiveTz) : null
+        );
+        return { status: 'Skipped', reason };
+      }
+      variables = fresh.variables;
+    }
+
     const vars: Record<string, string> = {
       name: params.recipientName,
       phone: params.recipientPhone,
-      ...(params.variables ?? {}),
+      ...(variables ?? {}),
     };
 
     const resolvedParams = this.resolveTemplateParameters({
@@ -2617,8 +2660,7 @@ export class AutomationsService {
     ).filter((rule) => rule.id !== existing.id);
     const conflict = others.find(
       (rule) =>
-        recipeOf(rule)?.kind === recipe.kind ||
-        steps.some((step) => this.matchesEvent(rule, step.legacyEvent))
+        recipeOf(rule)?.kind === recipe.kind || steps.some((step) => this.isOldRuleFor(rule, step))
     );
     if (conflict) {
       throw new BadRequestError(`Pause "${conflict.name}" first: it sends the same messages`);
@@ -2634,6 +2676,10 @@ export class AutomationsService {
         throw new BadRequestError(`Choose an approved template for the ${step.name} message`);
       }
       const mappings = this.toMappingRecord(step.variableMappings);
+      const offered = DATED_VARIABLES[recipe.kind];
+      if (offered && Object.values(mappings).some((m) => !offered.includes(m.source ?? ''))) {
+        throw new BadRequestError(`Choose a value from the list for the ${step.name} message`);
+      }
       if (getBodyPlaceholderKeys(template.body).some((key) => !mappings[key])) {
         throw new BadRequestError(`Fill every template variable of the ${step.name} message`);
       }
@@ -2665,7 +2711,7 @@ export class AutomationsService {
         ).filter((other) => other.customerId === rule.customerId);
         // An old rule switched on later keeps working; the recipe step steps aside.
         const steps = enabledSteps(recipe).filter(
-          (step) => !legacy.some((other) => this.matchesEvent(other, step.legacyEvent))
+          (step) => !legacy.some((other) => this.isOldRuleFor(other, step))
         );
         if (steps.length === 0) continue;
         const { quietHours, timeZone } = await this.resolveQuietWindow(prisma, rule.customerId, rule);
@@ -2674,11 +2720,176 @@ export class AutomationsService {
         const context = { rule, now, quietHours, timeZone, since: new Date(recipe.effectiveFrom) };
         if (recipe.kind === 'birthday') {
           await this.runBirthdayRecipe(context, recipe.sendTime, steps[0]!);
-        } else {
+        } else if (recipe.kind === 'appointment') {
           await this.runAppointmentRecipe(context, steps);
+        } else {
+          await this.runDatedRecipe(context, recipe.kind, recipe.sendTime, steps);
         }
       } catch {
         // One broken recipe must not stop the others; it is tried again on the next tick.
+      }
+    }
+  }
+
+  private isOldRuleFor(
+    rule: { type: string; name: string; conditions: unknown },
+    step: RecipeStep
+  ): boolean {
+    if (recipeOf(rule)) return false;
+    if (step.legacyEvent !== 'renewal') return this.matchesEvent(rule, step.legacyEvent);
+    // Renewals had no event of their own, so old renewal rules are recognised by their wording.
+    const eventType = (rule.conditions as { eventType?: string } | null)?.eventType ?? '';
+    return /renew|expir/i.test(`${rule.type} ${eventType} ${rule.name}`);
+  }
+
+  private async checkFeeRecord(
+    customerId: string,
+    invoiceId: string,
+    offsetDays: number,
+    expectedDay: number
+  ): Promise<RecordCheck> {
+    const prisma = this.getPrisma();
+    const invoice = await prisma.paymentInvoice.findFirst({ where: { id: invoiceId, customerId } });
+    if (!invoice) return { send: false, reason: 'invoice no longer exists', name: '', phone: '' };
+    const contact = await prisma.contact.findFirst({
+      where: {
+        customerId,
+        deletedAt: null,
+        ...(invoice.contactId
+          ? { id: invoice.contactId }
+          : { phone: { in: normalizePhoneVariants(invoice.phone) } }),
+      },
+    });
+    return withContact(
+      checkInvoice(invoice, offsetDays, expectedDay),
+      contact,
+      invoice.phone,
+      invoice.clientName
+    );
+  }
+
+  private async checkPlanRecord(
+    customerId: string,
+    planId: string,
+    expectedDay: number
+  ): Promise<RecordCheck> {
+    const prisma = this.getPrisma();
+    const plan = await prisma.contactMembership.findFirst({ where: { id: planId, customerId } });
+    if (!plan) return { send: false, reason: 'plan no longer exists', name: '', phone: '' };
+    const contact = await prisma.contact.findFirst({
+      where: { id: plan.contactId, customerId, deletedAt: null },
+    });
+    const others = await prisma.contactMembership.findMany({
+      where: { customerId, contactId: plan.contactId },
+    });
+    return withContact(checkPlan(plan, others, expectedDay), contact, null, '');
+  }
+
+  private async runDatedRecipe(
+    context: RecipeContext,
+    kind: 'fee' | 'renewal',
+    sendTime: string,
+    steps: RecipeStep[]
+  ): Promise<void> {
+    const { rule, now, quietHours, timeZone, since } = context;
+    const prisma = this.getPrisma();
+    const today = getLocalPartsInTimeZone(now, timeZone);
+    const [hour, minute] = sendTime.split(':').map(Number) as [number, number];
+    let due = zonedLocalToUtc({ ...today, hour, minute, second: 0, timeZone });
+    if (isWithinQuietHours(quietHours, due, timeZone)) {
+      due = computeNextQuietHoursEndUtc(quietHours, due, timeZone);
+    }
+    // Reminders not sent by the evening are dropped, never carried to another day.
+    if (now < due || due < since || today.hour >= LAST_SEND_HOUR) return;
+
+    const todayDay = Date.UTC(today.year, today.month - 1, today.day);
+    const sinceLocal = getLocalPartsInTimeZone(since, timeZone);
+    const sinceDay = Date.UTC(sinceLocal.year, sinceLocal.month - 1, sinceLocal.day);
+    const dateKey = `${today.year}-${today.month}-${today.day}`;
+
+    interface Candidate {
+      id: string;
+      date: Date;
+      step: RecipeStep;
+      check: () => Promise<RecordCheck>;
+    }
+    const candidates: Candidate[] = [];
+    for (const step of steps) {
+      const offsetDays = step.offsetDays ?? 0;
+      const target = todayDay - offsetDays * DAY_MS;
+      // Records dated before activation get no messages at all, follow-ups included.
+      if (target < sinceDay) continue;
+      const window = { gte: new Date(target), lt: new Date(target + DAY_MS) };
+      if (kind === 'fee') {
+        const invoices = await prisma.paymentInvoice.findMany({
+          where: { customerId: rule.customerId, dueDate: window },
+        });
+        for (const invoice of invoices) {
+          candidates.push({
+            id: invoice.id,
+            date: invoice.dueDate,
+            step,
+            check: () => this.checkFeeRecord(rule.customerId, invoice.id, offsetDays, target),
+          });
+        }
+      } else {
+        const plans = await prisma.contactMembership.findMany({
+          where: { customerId: rule.customerId, expiryDate: window },
+        });
+        for (const plan of plans) {
+          candidates.push({
+            id: plan.id,
+            date: plan.expiryDate!,
+            step,
+            check: () => this.checkPlanRecord(rule.customerId, plan.id, target),
+          });
+        }
+      }
+    }
+    // Oldest date first, so the most pressing record is the one that gets the day's message.
+    candidates.sort((a, b) => dayOf(a.date) - dayOf(b.date) || a.id.localeCompare(b.id));
+
+    const messaged = new Set<string>();
+    for (const candidate of candidates) {
+      try {
+        const found = await candidate.check();
+        const phone = found.phone.replace(/\D/g, '');
+        const skip = (reason: string) =>
+          this.recordSkip(
+            {
+              customerId: rule.customerId,
+              automationId: rule.id,
+              recipientName: found.name || 'Unknown',
+              recipientPhone: found.phone || 'unknown',
+              reason: `Skipped: ${reason}`.slice(0, 255),
+            },
+            `${rule.id}:skip:${candidate.id}:${dateKey}`
+          );
+        if (!found.send) {
+          await skip(found.reason);
+          continue;
+        }
+        // One message per number per day for this recipe, however many records are due.
+        const dayKey = `${rule.id}:recipe.day:${phone}:${dateKey}`;
+        if (messaged.has(phone)) {
+          await skip('one message a day per contact');
+          continue;
+        }
+        messaged.add(phone);
+        await this.executeAutomationForRecipient({
+          automationId: rule.id,
+          customerId: rule.customerId,
+          recipientName: found.name,
+          recipientPhone: found.phone,
+          contactId: found.contactId,
+          duplicateKey: dayKey,
+          variables: found.variables,
+          now,
+          step: candidate.step,
+          revalidate: candidate.check,
+        });
+      } catch {
+        // A record that cannot be read or checked is not sent; the next tick tries again.
       }
     }
   }
