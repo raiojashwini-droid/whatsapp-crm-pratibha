@@ -2822,7 +2822,7 @@ export class AutomationsService {
           }
           const localNow = getLocalPartsInTimeZone(now, tenantTz);
           const dob = new Date(contact.dateOfBirth);
-          if (dob.getUTCMonth() + 1 !== localNow.month || dob.getUTCDate() !== localNow.day) {
+          if (!isBirthdayOn(dob, localNow)) {
             continue;
           }
 
@@ -3006,7 +3006,7 @@ export class AutomationsService {
           }),
         async (contact) => {
           const dob = contact.dateOfBirth;
-          if (!dob || dob.getUTCMonth() + 1 !== today.month || dob.getUTCDate() !== today.day) return;
+          if (!dob || !isBirthdayOn(dob, today)) return;
           await this.executeAutomationForRecipient({
             automationId: rule.id,
             customerId: rule.customerId,
