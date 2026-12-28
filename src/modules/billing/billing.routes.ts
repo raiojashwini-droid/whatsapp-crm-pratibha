@@ -25,6 +25,8 @@ export function createBillingRouter(options: CreateBillingRouterOptions = {}): R
   router.get('/overview', asyncHandler(controller.overview));
   router.post('/adjust', asyncHandler(controller.adjust));
   router.put('/pricing', asyncHandler(controller.updatePricing));
+  router.get('/payment-followups', asyncHandler(controller.listFollowUps));
+  router.post('/payment-followups/:id/resolve', asyncHandler(controller.resolveFollowUp));
 
   return router;
 }

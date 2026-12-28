@@ -22,6 +22,9 @@ All rules below are verified in the existing frontend implementation (`whatsappc
 - **Health Thresholds (`mockWalletConfig`):** Critical/Insufficient `<= $25`, Low `<= $150`, Healthy `> $150`.
 - **Campaign Reserve Workflow:** Launching a `Running` WhatsApp campaign calls `holdCustomerWalletBalance` (moves `estimatedCost` from `walletBalance` to `reservedBalance`). If balance is insufficient, the campaign is saved as `Paused` and a notification is dispatched. On completion, `releaseCustomerWalletHold` deducts actual delivered cost and refunds unused hold.
 - **Auto-Recharge & Caps:** Configurable `autoRechargeEnabled`, `autoRechargeThreshold` (min $10), `autoRechargeAmount` (min $10), `monthlySpendCap` (min $50), and `autoPauseOnZeroBalance`.
+- **No Negative Balance (backend):** A charge is refused when the available balance is below its price, whatever `autoPauseOnZeroBalance` is set to; the setting is stored but has no effect. Campaigns do not pause on a low balance: each recipient that cannot be paid for is marked `Failed` and can be retried after a recharge.
+- **Wallet ledger (backend):** The ledger is append-only and only a payment matching the recharge order (amount and currency) is credited. Unfinished and failed checkouts do not appear in wallet history. See WALLET_LEDGER.md.
+- **Recharge (backend):** Only the signed Razorpay webhook credits a wallet, in INR. Payments that cannot be credited are listed for the super admin.
 
 ## 4. Messaging, Automations & Guardrails
 - **24-Hour Service Window (`SimpleInbox.jsx`):** Tracks `lastInboundAt`; freeform messages outside the 24h window require an approved template in production.

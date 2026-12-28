@@ -8,9 +8,11 @@ import { decryptSecret } from '../../common/utils/crypto';
 import { sanitizeProviderErrorReason } from '../../common/utils/errorSanitizer';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
+import { createLogger } from '../../config/logger';
 import { realtimeEmitter } from '../../realtime/socket';
+import { readCampaignLink, syncCampaignRecipient } from '../campaigns/campaignRecipientSync';
 import { QuotaService, quotaExhaustedMessage } from '../quota/quota.service';
-import { WalletService } from '../wallet/wallet.service';
+import { WalletService, messageChargeKey } from '../wallet/wallet.service';
 
 export interface ResolvedWhatsAppCredentials {
   channelAccountId: string;
@@ -31,6 +33,8 @@ export interface SendDirectWhatsAppParams {
   templateComponents?: unknown[];
   pricingCategory?: PricingCategory;
   campaignId?: string | null;
+  /** Stored on the message so an inbox retry can keep the recipient in step. */
+  campaignRecipientId?: string;
   note?: string;
 }
 
@@ -130,6 +134,23 @@ export class WhatsAppDispatchService {
     return null;
   }
 
+  /** A failure here must not be mistaken for a failed send. */
+  private async syncRecipient(customerId: string, messageId: string): Promise<void> {
+    await syncCampaignRecipient(this.getPrisma(), messageId).catch((err: unknown) => {
+      createLogger(this.env).error(
+        { err: err instanceof Error ? err.message : String(err), customerId, messageId },
+        'Campaign recipient sync failed'
+      );
+    });
+  }
+
+  private logRefundError(err: unknown, customerId: string, messageId: string): void {
+    createLogger(this.env).error(
+      { err: err instanceof Error ? err.message : String(err), customerId, messageId },
+      'Wallet refund failed for WhatsApp message'
+    );
+  }
+
   private async handleMetaTokenRevoked(
     customerId: string,
     channelAccountId: string
@@ -181,12 +202,26 @@ export class WhatsAppDispatchService {
     if (msg.status !== 'queued') return;
 
     const failMessage = async (reason: string) => {
+      // An earlier attempt of this job may have charged before this one gave up. Refund while the
+      // message is still 'queued', so a Retry click cannot overlap the refund.
+      if (typeof this.walletService.refundLatestMessageCharge === 'function') {
+        await this.walletService
+          .refundLatestMessageCharge({
+            customerId: msg.customerId,
+            messageId: msg.id,
+            expect: { status: 'queued' },
+            note: `Refund for unsent outbound WhatsApp message (${msg.id})`,
+          })
+          .catch((err) => this.logRefundError(err, msg.customerId, msg.id));
+      }
       const updated = await prisma.message.update({
         where: { id: msg.id },
         data: { status: 'failed', errorReason: sanitizeProviderErrorReason(reason) },
       });
       realtimeEmitter.emitToTenant(msg.customerId, 'conversation:message', updated);
+      await this.syncRecipient(msg.customerId, msg.id);
     };
+    const campaign = readCampaignLink(msg.metadata);
 
     if (msg.conversation.optedOut) {
       await failMessage('Contact has opted out (STOP)');
@@ -212,14 +247,15 @@ export class WhatsAppDispatchService {
 
     const template = msg.messageType === 'template' ? readStoredTemplate(msg.metadata) : null;
     const pricingCategory: PricingCategory =
-      template?.category ?? (msg.messageType === 'template' ? 'Utility' : 'Service');
-    const chargeKey = `wa_msg_${msg.id}`;
-
+      template?.category ??
+      campaign.pricingCategory ??
+      (msg.messageType === 'template' ? 'Utility' : 'Service');
     const deduction = await this.walletService.deductForMessage({
       customerId: msg.customerId,
       category: pricingCategory,
       quantity: 1,
-      idempotencyKey: chargeKey,
+      idempotencyKey: messageChargeKey(msg.id),
+      campaignId: campaign.campaignId ?? null,
       note: `Outbound WhatsApp message (${msg.id})`,
     });
 
@@ -232,6 +268,7 @@ export class WhatsAppDispatchService {
       );
       return;
     }
+    const chargeKey = deduction.chargeKey ?? messageChargeKey(msg.id);
 
     try {
       const msgType = template
@@ -267,6 +304,7 @@ export class WhatsAppDispatchService {
       });
       await this.quotaService.consume(msg.id);
       realtimeEmitter.emitToTenant(msg.customerId, 'conversation:message', updated);
+      await this.syncRecipient(msg.customerId, msg.id);
     } catch (err) {
       if (err instanceof MetaGraphError && (err.metaCode === 190 || err.statusCode === 401)) {
         await this.handleMetaTokenRevoked(msg.customerId, creds.channelAccountId);
@@ -296,9 +334,10 @@ export class WhatsAppDispatchService {
             idempotencyKey: chargeKey,
             amount: deduction.deducted,
             category: pricingCategory,
+            campaignId: campaign.campaignId ?? null,
             note: `Refund for failed outbound WhatsApp message (${msg.id})`,
           })
-          .catch(() => {});
+          .catch((err) => this.logRefundError(err, msg.customerId, msg.id));
       }
 
       await failMessage(reason);
@@ -371,15 +410,26 @@ export class WhatsAppDispatchService {
         body: params.body,
         providerTimestamp: now,
         status: 'queued',
-        ...(params.type === 'template'
+        ...(params.type === 'template' || params.campaignRecipientId
           ? {
               metadata: {
-                template: {
-                  name: params.templateName,
-                  language: params.templateLanguage,
-                  components: params.templateComponents ?? [],
-                  category,
-                },
+                ...(params.type === 'template'
+                  ? {
+                      template: {
+                        name: params.templateName,
+                        language: params.templateLanguage,
+                        components: params.templateComponents ?? [],
+                        category,
+                      },
+                    }
+                  : {}),
+                ...(params.campaignRecipientId
+                  ? {
+                      campaignRecipientId: params.campaignRecipientId,
+                      campaignId: params.campaignId,
+                      pricingCategory: category,
+                    }
+                  : {}),
               } as Prisma.InputJsonValue,
             }
           : {}),
@@ -426,14 +476,12 @@ export class WhatsAppDispatchService {
       };
     }
 
-    const chargeKey = `wa_msg_${msgRecord.id}`;
-
     const deduction = await this.walletService.deductForMessage({
       customerId: params.customerId,
       category,
       quantity: 1,
       campaignId: params.campaignId ?? null,
-      idempotencyKey: chargeKey,
+      idempotencyKey: messageChargeKey(msgRecord.id),
       note: params.note ?? `WhatsApp ${params.type} message to ${normalizedPhone}`,
     });
 
@@ -455,6 +503,8 @@ export class WhatsAppDispatchService {
           deduction.reason === 'INSUFFICIENT_BALANCE' ? 'INSUFFICIENT_BALANCE' : 'SPEND_CAP_EXCEEDED',
       };
     }
+
+    const chargeKey = deduction.chargeKey ?? messageChargeKey(msgRecord.id);
 
     let lastErr: unknown = null;
     for (let attempt = 1; attempt <= this.directMaxAttempts; attempt += 1) {
@@ -521,7 +571,7 @@ export class WhatsAppDispatchService {
           campaignId: params.campaignId ?? null,
           note: `Refund for failed WhatsApp ${params.type} message (${msgRecord.id})`,
         })
-        .catch(() => {});
+        .catch((err) => this.logRefundError(err, params.customerId, msgRecord.id));
     }
 
     const reason = sanitizeProviderErrorReason(

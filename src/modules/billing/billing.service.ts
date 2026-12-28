@@ -1,7 +1,8 @@
 import type { PrismaClient } from '@prisma/client';
 import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
 import { getPrismaClient } from '../../config/database';
-import type { AdjustBillingDto, UpdatePricingDto } from './billing.dto';
+import { HISTORY_FILTER } from '../wallet/ledgerEntry';
+import type { AdjustBillingDto, ResolveFollowUpDto, UpdatePricingDto } from './billing.dto';
 
 export interface BillingActorContext {
   userId: string;
@@ -34,6 +35,7 @@ export class BillingService {
         orderBy: { category: 'asc' },
       }),
       prisma.walletTransaction.findMany({
+        where: HISTORY_FILTER,
         take: 50,
         orderBy: { createdAt: 'desc' },
         include: {
@@ -124,6 +126,7 @@ export class BillingService {
           customerId: dto.customerId,
           actorUserId: actor.userId,
           type: dto.type,
+          entryType: 'Adjustment',
           amount: dto.amount.toFixed(4),
           balanceAfter: nextBalance.toFixed(4),
           status: 'Success',
@@ -151,6 +154,92 @@ export class BillingService {
         amount: Number(createdTx.amount),
         balanceAfter: Number(createdTx.balanceAfter),
       };
+    });
+  }
+
+  async listFollowUps(status: 'Open' | 'Resolved') {
+    const items = await this.getPrisma().paymentFollowUp.findMany({
+      where: { status },
+      orderBy: { createdAt: 'desc' },
+      take: 200,
+      include: { customer: { select: { id: true, companyName: true } } },
+    });
+    return items.map((item) => ({ ...item, amount: Number(item.amount) }));
+  }
+
+  /** Closes an item. It moves no money: crediting is done with a manual adjustment. */
+  async resolveFollowUp(id: string, dto: ResolveFollowUpDto, actor: BillingActorContext) {
+    return this.getPrisma().$transaction(async (tx) => {
+      const item = await tx.paymentFollowUp.findUnique({ where: { id } });
+      if (!item) throw new NotFoundError('Follow-up item not found');
+
+      if (dto.settleOrder) {
+        if (!item.customerId || !item.orderReference) {
+          throw new BadRequestError('This item has no recharge order to settle');
+        }
+        // Same lock as the webhook, so the order cannot be credited while it is being closed.
+        await tx.$queryRaw`SELECT "id" FROM "Customer" WHERE "id" = ${item.customerId}::uuid FOR UPDATE`;
+        const orderReference = item.orderReference;
+        let order = await tx.rechargeOrder.findUnique({ where: { orderReference } });
+        const credited = await tx.walletTransaction.findFirst({
+          where: {
+            customerId: item.customerId,
+            status: 'Success',
+            note: { contains: `[order:${orderReference}]` },
+          },
+        });
+        if (order?.status === 'Paid' || credited) {
+          throw new BadRequestError('This order was already credited; it cannot be settled by hand');
+        }
+        if (!order) {
+          // An order from before RechargeOrder existed.
+          const legacy = await tx.walletTransaction.findUnique({
+            where: { gatewayReference: orderReference },
+          });
+          if (!legacy || legacy.type !== 'Recharge') {
+            throw new BadRequestError('This item has no recharge order to settle');
+          }
+          order = await tx.rechargeOrder.create({
+            data: {
+              customerId: item.customerId,
+              orderReference,
+              amount: legacy.amount,
+              currency: 'INR',
+              paymentMethod: legacy.paymentMethod ?? 'Razorpay',
+            },
+          });
+        }
+        await tx.rechargeOrder.update({
+          where: { orderReference },
+          data: { settledManuallyAt: order.settledManuallyAt ?? new Date() },
+        });
+      }
+
+      const closed = await tx.paymentFollowUp.updateMany({
+        where: { id, status: 'Open' },
+        data: {
+          status: 'Resolved',
+          resolutionNote: dto.note,
+          resolvedByUserId: actor.userId,
+          resolvedAt: new Date(),
+        },
+      });
+      if (closed.count !== 1) throw new BadRequestError('This item is already resolved');
+
+      await tx.auditLog.create({
+        data: {
+          customerId: item.customerId,
+          actorUserId: actor.userId,
+          action: 'PAYMENT_FOLLOWUP_RESOLVE',
+          resourceType: 'PaymentFollowUp',
+          resourceId: id,
+          ipAddress: actor.ipAddress?.slice(0, 64),
+          userAgent: actor.userAgent?.slice(0, 255),
+          beforeState: { status: item.status, reason: item.reason },
+          afterState: { status: 'Resolved', note: dto.note, settleOrder: dto.settleOrder },
+        },
+      });
+      return { id, status: 'Resolved' as const };
     });
   }
 

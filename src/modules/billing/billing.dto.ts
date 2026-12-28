@@ -10,6 +10,20 @@ export const adjustBillingDtoSchema = z
   })
   .strict();
 
+export const listFollowUpsQuerySchema = z.object({
+  status: z.enum(['Open', 'Resolved']).default('Open'),
+});
+
+export const resolveFollowUpDtoSchema = z
+  .object({
+    note: z.string().trim().min(2).max(255),
+    /** The money was handled by hand: stop any later webhook from crediting this order. */
+    settleOrder: z.boolean().default(false),
+  })
+  .strict();
+
+export type ResolveFollowUpDto = z.infer<typeof resolveFollowUpDtoSchema>;
+
 export const updatePricingDtoSchema = z
   .object({
     category: pricingCategoryEnum,

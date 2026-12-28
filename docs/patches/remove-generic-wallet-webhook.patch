@@ -1,0 +1,156 @@
+diff --git a/.env.example b/.env.example
+index 2fc4fe6..70d0de4 100644
+--- a/.env.example
++++ b/.env.example
+@@ -26,7 +26,6 @@ JWT_REFRESH_TTL_DAYS=7
+ 
+ # Encryption & Webhooks (ENCRYPTION_KEY min 32 chars is REQUIRED in production for AES-256-GCM credentials & OAuth state HMAC)
+ # ENCRYPTION_KEY=replace_with_min_32_char_aes_key
+-# WALLET_WEBHOOK_SECRET=replace_with_gateway_webhook_secret
+ 
+ # Central Meta Developer App — Option A (Server-side secrets; NEVER expose META_APP_SECRET to frontend)
+ # Per-Customer WABA ID, Phone Number ID & tokens are stored AES-256-GCM encrypted in DB.
+diff --git a/src/config/swagger.ts b/src/config/swagger.ts
+index 5fc86e9..4c1d4da 100644
+--- a/src/config/swagger.ts
++++ b/src/config/swagger.ts
+@@ -278,7 +278,7 @@ export function buildOpenApiSpec(env: Pick<AppEnv, 'PORT' | 'API_PREFIX'>) {
+       [`${env.API_PREFIX}/wallet/webhook`]: {
+         post: {
+           tags: ['Wallet'],
+-          summary: 'Verified payment gateway webhook',
++          summary: 'Razorpay webhook (x-razorpay-signature)',
+           responses: { '200': { description: 'Webhook processed idempotently' }, '401': { description: 'Invalid signature' } },
+         },
+       },
+diff --git a/src/modules/wallet/wallet.controller.ts b/src/modules/wallet/wallet.controller.ts
+index 172f1ec..436a809 100644
+--- a/src/modules/wallet/wallet.controller.ts
++++ b/src/modules/wallet/wallet.controller.ts
+@@ -7,7 +7,6 @@ import {
+   rechargeIntentDtoSchema,
+   updateWalletAutomationDtoSchema,
+   walletStatementQuerySchema,
+-  walletWebhookDtoSchema,
+ } from './wallet.dto';
+ import type { WalletService } from './wallet.service';
+ 
+@@ -109,19 +108,8 @@ export class WalletController {
+       throw new UnauthorizedError('Webhook body must be JSON');
+     }
+ 
+-    const razorpaySig = req.get('x-razorpay-signature');
+-    const genericSig = req.get('x-webhook-signature');
+-
+-    if (razorpaySig) {
+-      this.walletService.verifyWebhookSignature(rawBody, razorpaySig, 'razorpay');
+-      await this.handleRazorpayEvent(req.body as RazorpayEvent, res);
+-      return;
+-    }
+-
+-    this.walletService.verifyWebhookSignature(rawBody, genericSig, 'generic');
+-    const dto = walletWebhookDtoSchema.parse(req.body);
+-    const result = await this.walletService.processWebhook(dto);
+-    sendSuccess(res, result);
++    this.walletService.verifyWebhookSignature(rawBody, req.get('x-razorpay-signature'));
++    await this.handleRazorpayEvent(req.body as RazorpayEvent, res);
+   };
+ 
+   /** Every signed event is answered with 200 once handled or recorded, so it is not retried. */
+diff --git a/src/modules/wallet/wallet.service.ts b/src/modules/wallet/wallet.service.ts
+index f4adc28..0e6e418 100644
+--- a/src/modules/wallet/wallet.service.ts
++++ b/src/modules/wallet/wallet.service.ts
+@@ -724,22 +724,15 @@ export class WalletService {
+   }
+ 
+   private razorpayWebhookSecret(): string | undefined {
+-    return this.env.RAZORPAY_WEBHOOK_SECRET || this.env.WALLET_WEBHOOK_SECRET;
++    return this.env.RAZORPAY_WEBHOOK_SECRET;
+   }
+ 
+-  verifyWebhookSignature(
+-    rawPayload: string,
+-    signatureHeader: string | undefined,
+-    provider: 'generic' | 'razorpay' = 'generic'
+-  ): void {
+-    const secret =
+-      provider === 'razorpay'
+-        ? this.razorpayWebhookSecret()
+-        : this.env.WALLET_WEBHOOK_SECRET || this.env.RAZORPAY_WEBHOOK_SECRET;
++  verifyWebhookSignature(rawPayload: string, signatureHeader: string | undefined): void {
++    const secret = this.razorpayWebhookSecret();
+ 
+     if (!secret) {
+       if (this.env.NODE_ENV !== 'test') {
+-        throw new ForbiddenError('WALLET_WEBHOOK_SECRET is not configured');
++        throw new ForbiddenError('RAZORPAY_WEBHOOK_SECRET is not configured');
+       }
+       return;
+     }
+diff --git a/tests/integration/wallet-billing.test.ts b/tests/integration/wallet-billing.test.ts
+index 97c0f1a..ef98c81 100644
+--- a/tests/integration/wallet-billing.test.ts
++++ b/tests/integration/wallet-billing.test.ts
+@@ -19,7 +19,7 @@ const testEnv = parseEnv({
+   CORS_ORIGINS: 'http://localhost:3000',
+   JWT_ACCESS_SECRET: 'test-access-secret-with-at-least-32-characters',
+   JWT_REFRESH_SECRET: 'test-refresh-secret-with-at-least-32-characters',
+-  WALLET_WEBHOOK_SECRET: WEBHOOK_SECRET,
++  RAZORPAY_WEBHOOK_SECRET: WEBHOOK_SECRET,
+ });
+ 
+ const UUID_CUST_1 = '11111111-1111-4111-8111-111111111111';
+@@ -238,12 +238,18 @@ describe('Wallet & Billing Modules Integration', () => {
+ 
+   it('verifies HMAC signature and processes /wallet/webhook idempotently', async () => {
+     const webhookBody = {
+-      customerId: UUID_CUST_1,
+-      gatewayReference: 'rcg_unique_ref_001',
+-      amount: 150,
+-      currency: 'INR',
+-      paymentMethod: 'Stripe',
+-      status: 'Success',
++      event: 'payment.captured',
++      payload: {
++        payment: {
++          entity: {
++            id: 'pay_unique_001',
++            order_id: 'rcg_unique_ref_001',
++            amount: 15000,
++            currency: 'INR',
++            status: 'captured',
++          },
++        },
++      },
+     };
+     await mockStore.createOrder({
+       data: {
+@@ -259,23 +265,23 @@ describe('Wallet & Billing Modules Integration', () => {
+ 
+     const badSig = await request(app)
+       .post('/api/v1/wallet/webhook')
+-      .set('x-webhook-signature', 'invalid-signature')
++      .set('x-razorpay-signature', 'invalid-signature')
+       .send(webhookBody);
+     expect(badSig.status).toBe(401);
+ 
+     const first = await request(app)
+       .post('/api/v1/wallet/webhook')
+-      .set('x-webhook-signature', sig)
++      .set('x-razorpay-signature', sig)
+       .send(webhookBody);
+     expect(first.status).toBe(200);
+     expect(first.body.data.idempotent).toBe(false);
+     expect(first.body.data.transaction.balanceAfter).toBe(250);
+     expect(mockStore.customers[0].walletBalance).toBe('250.0000');
+ 
+-    // Replay same gatewayReference -> idempotent, must NOT double-credit!
++    // Replay same payment -> idempotent, must NOT double-credit!
+     const replay = await request(app)
+       .post('/api/v1/wallet/webhook')
+-      .set('x-webhook-signature', sig)
++      .set('x-razorpay-signature', sig)
+       .send(webhookBody);
+     expect(replay.status).toBe(200);
+     expect(replay.body.data.idempotent).toBe(true);

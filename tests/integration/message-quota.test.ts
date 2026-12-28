@@ -114,6 +114,11 @@ function createDb(quota = 5) {
       findFirst: async ({ where }: Row) =>
         messages.find((x) => x.id === where.id && (!where.customerId || x.customerId === where.customerId)) ?? null,
       update: async ({ where, data }: Row) => Object.assign(messages.find((x) => x.id === where.id)!, data),
+      updateMany: async ({ where, data }: Row) => {
+        const hit = messages.filter((m) => matchWhere(m, where));
+        hit.forEach((m) => Object.assign(m, data));
+        return { count: hit.length };
+      },
       groupBy: async ({ where }: Row) => {
         const rows = messages.filter((m) => {
           const conv = conversations.find((c) => c.id === m.conversationId);
