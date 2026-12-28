@@ -21,8 +21,8 @@ const testEnv = parseEnv({
   META_OAUTH_REDIRECT_URI: 'http://localhost:4000/api/v1/lead-sources/meta-ads/oauth/callback',
   GOOGLE_CLIENT_ID: 'google-client-123',
   GOOGLE_CLIENT_SECRET: 'google-secret-123',
+  META_ADS_REDIRECT_URI: 'http://localhost:4000/api/v1/lead-sources/meta-ads/oauth/callback',
   GOOGLE_ADS_REDIRECT_URI: 'http://localhost:4000/api/v1/lead-sources/google-ads/oauth/callback',
-  GOOGLE_ADS_DEVELOPER_TOKEN: 'dev-token-123',
 });
 
 const CUST_A = '11111111-1111-4111-8111-111111111111';
@@ -368,27 +368,29 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
     expect(patchRes.body.data.campaigns[0].dailyBudget).toBe(75);
   });
 
-  it('handles Google Ads OAuth URL, callback, automatic token refresh, and campaign sync', async () => {
+  it('keeps an earlier Google connection working on v26, refreshing without losing the webhook key', async () => {
     const app = buildApp();
     const token = makeToken(ADMIN_A, CUST_A, ACTIVE_ROLES.CUSTOMER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN);
-
-    const urlRes = await request(app)
-      .get('/api/v1/meta-ads/google/oauth/url')
-      .set('Authorization', `Bearer ${token}`);
-
-    expect(urlRes.status).toBe(200);
-    const oauthUrl = new URL(urlRes.body.data.url);
-    expect(oauthUrl.searchParams.get('scope')).toContain('adwords');
-    const state = oauthUrl.searchParams.get('state')!;
-    expect(state).toBeTruthy();
-
-    const cbRes = await request(app)
-      .get(`/api/v1/lead-sources/google-ads/oauth/callback?code=auth-code-123&state=${encodeURIComponent(state)}`)
-      .set('Accept', 'application/json');
-
-    expect(cbRes.status).toBe(200);
-    expect(cbRes.body.data.connections.google.connected).toBe(true);
-    expect(cbRes.body.data.connections.google.customerAccountId).toBe('4819021823');
+    mockDb.state.leadSources.push({
+      id: 'ls-google',
+      customerId: CUST_A,
+      sourceKey: 'google_ads',
+      name: 'Google Ads',
+      connected: true,
+      enabled: true,
+      externalAccountId: '4819021823',
+      tokenExpiresAt: null,
+      credentialsEncrypted: {
+        encrypted: encryptSecret(
+          JSON.stringify({
+            accessToken: 'google-access-token',
+            refreshToken: 'google-refresh-token',
+            webhookKey: 'lead-form-key',
+          }),
+          testEnv
+        ),
+      },
+    });
 
     // Force Google token expiry to verify refresh-token flow during sync
     const googleSource = mockDb.state.leadSources.find((s) => s.sourceKey === 'google_ads')!;
@@ -411,6 +413,14 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
       clicks: 240,
       budgetResourceName: 'customers/4819021823/campaignBudgets/9001',
     });
+    const stored = mockDb.state.leadSources[0].credentialsEncrypted as { encrypted: string };
+    expect(JSON.parse(decryptSecret(stored.encrypted, testEnv))).toMatchObject({
+      accessToken: 'google-refreshed-token',
+      webhookKey: 'lead-form-key',
+    });
+    const googleCalls = fetchCalls.filter((c) => c.url.includes('googleads.googleapis.com'));
+    expect(googleCalls.every((c) => c.url.includes('/v26/'))).toBe(true);
+    expect(googleCalls.every((c) => !c.body?.includes('pageSize'))).toBe(true);
 
     // Update Google Ads campaign status + CampaignBudget amount
     const gadsPatchRes = await request(app)
@@ -425,23 +435,25 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
     expect(budgetCall?.body).toContain('65000000');
   });
 
-  it('supports Meta OAuth state validation and Meta Conversions API (CAPI) with deduplication', async () => {
+  it('sends Meta Conversions API (CAPI) events with deduplication', async () => {
     const app = buildApp();
     const token = makeToken(ADMIN_A, CUST_A, ACTIVE_ROLES.CUSTOMER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN);
+    const connectRes = await request(app)
+      .post('/api/v1/meta-ads/connect-meta')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ accessToken: 'short-user-token-123456' });
+    expect(connectRes.status).toBe(200);
+    expect(connectRes.body.data.connections.meta.method).toBe('token');
 
-    const metaUrlRes = await request(app)
-      .get('/api/v1/meta-ads/meta/oauth/url')
-      .set('Authorization', `Bearer ${token}`);
-    expect(metaUrlRes.status).toBe(200);
-    const metaOAuthUrl = new URL(metaUrlRes.body.data.url);
-    const metaState = metaOAuthUrl.searchParams.get('state')!;
-    expect(metaState).toBeTruthy();
-
-    const metaCbRes = await request(app)
-      .get(`/api/v1/lead-sources/meta-ads/oauth/callback?code=meta-code-123&state=${encodeURIComponent(metaState)}`)
-      .set('Accept', 'application/json');
-    expect(metaCbRes.status).toBe(200);
-    expect(metaCbRes.body.data.connections.meta.connected).toBe(true);
+    // The client can no longer claim a connection or an ad account
+    for (const body of [{ connected: true }, { adAccountId: 'act_someone_else' }]) {
+      const rejected = await request(app)
+        .put('/api/v1/meta-ads')
+        .set('Authorization', `Bearer ${token}`)
+        .send(body);
+      expect(rejected.status).toBe(400);
+    }
+    expect(mockDb.state.metaAdsWorkspaces[0].adAccountId).toBe('act_998877');
 
     // Enable conversionFeedback on workspace before sending CAPI event
     const enableCapiRes = await request(app)

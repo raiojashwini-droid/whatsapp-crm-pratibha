@@ -55,7 +55,15 @@ export const envSchema = z.object({
   GOOGLE_CLIENT_SECRET: z.string().trim().min(6).optional(),
   GOOGLE_REDIRECT_URI: z.string().trim().url().optional(),
   GOOGLE_ADS_REDIRECT_URI: z.string().trim().url().optional(),
-  GOOGLE_ADS_DEVELOPER_TOKEN: z.string().trim().min(6).optional(),
+  // Meta ad account OAuth. Separate from META_OAUTH_REDIRECT_URI, which the Page login uses.
+  META_ADS_REDIRECT_URI: z.string().trim().url().optional(),
+  // Frontend page that receives the ad OAuth result. Defaults to <first CORS origin>/ads-connect.
+  ADS_CONNECT_RETURN_URL: z.string().trim().url().optional(),
+  // Pasting a Meta token by hand. Turn off once Meta approves the app.
+  ADS_TOKEN_PASTE_ENABLED: z
+    .union([z.boolean(), z.enum(['true', 'false'])])
+    .default('true')
+    .transform((value) => value === true || value === 'true'),
   GOOGLE_OAUTH_SUCCESS_REDIRECT_URL: z.string().trim().url().optional(),
   OPENAI_API_KEY: z.string().trim().min(10).optional(),
   OPENAI_MODEL: z.string().trim().min(2).default('gpt-4o-mini'),

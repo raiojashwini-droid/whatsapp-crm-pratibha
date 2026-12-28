@@ -18,6 +18,7 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError, UnauthorizedError } from '../../common/errors/AppError';
+import { AdConnectionService, EXPIRY_WARNING_DAYS, type AdPlatform, type ResolvedAdAccount } from './adConnections';
 import { GoogleAdsClient, GoogleAdsError } from '../../common/services/googleAdsClient';
 import { extractMetaLeadCount, MetaGraphClient, MetaGraphError } from '../../common/services/metaGraphClient';
 import { decryptSecret, encryptSecret } from '../../common/utils/crypto';
@@ -49,26 +50,35 @@ export const upsertLeadSourceDtoSchema = z
 
 export const upsertMetaAdsDtoSchema = z
   .object({
-    connected: z.boolean().optional(),
-    adAccountId: z.string().trim().max(64).nullable().optional(),
+    // connected and adAccountId are set only by connecting or disconnecting an account
     pageName: z.string().trim().max(191).nullable().optional(),
     dailySpendCap: z.coerce.number().min(0).max(100000).nullable().optional(),
     conversionFeedback: z.boolean().optional(),
   })
   .strict();
 
+/** Connecting by pasted token. OAuth codes go through the state-checked exchange instead. */
 export const connectMetaAdsDtoSchema = z
   .object({
-    code: z.string().trim().min(6).max(4096).optional(),
-    accessToken: z.string().trim().min(10).max(4096).optional(),
-    redirectUri: z.string().trim().url().optional(),
+    accessToken: z.string().trim().min(10).max(4096),
     adAccountId: z.string().trim().max(64).optional(),
     pixelId: z.string().trim().min(4).max(64).optional(),
   })
-  .strict()
-  .refine((val) => Boolean(val.code || val.accessToken), {
-    message: 'Either OAuth code or accessToken is required',
-  });
+  .strict();
+
+export const exchangeAdCodeDtoSchema = z
+  .object({
+    code: z.string().trim().min(6).max(4096),
+    state: z.string().trim().min(20).max(512),
+  })
+  .strict();
+
+export const confirmAdAccountDtoSchema = z
+  .object({
+    sessionId: z.string().uuid(),
+    accountId: z.string().trim().min(1).max(64),
+  })
+  .strict();
 
 export const sendMetaConversionEventDtoSchema = z
   .object({
@@ -228,6 +238,7 @@ export class IntegrationsService {
   private readonly googleAdsClient: GoogleAdsClient;
   private readonly adsSyncInFlight = new Set<string>();
   private readonly capiSentEvents = new Set<string>();
+  private readonly adConnections: AdConnectionService;
 
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
@@ -238,6 +249,7 @@ export class IntegrationsService {
   ) {
     this.metaClient = new MetaGraphClient(env, fetchImpl);
     this.googleAdsClient = googleAdsClient ?? new GoogleAdsClient(env, fetchImpl);
+    this.adConnections = new AdConnectionService(getPrisma, env, this.metaClient, this.googleAdsClient);
   }
 
   private requireCustomerId(actor: IntegrationActorContext): string {
@@ -703,67 +715,67 @@ export class IntegrationsService {
   async getMetaAds(actor: IntegrationActorContext) {
     const prisma = this.getPrisma();
     const customerId = this.requireCustomerId(actor);
-    const [ws, leadSources] = await Promise.all([
+    const [ws, meta, google] = await Promise.all([
       prisma.metaAdsWorkspace.findUnique({ where: { customerId } }),
-      prisma.leadSource.findMany({
-        where: { customerId, sourceKey: { in: ['meta_ads', 'google_ads'] } },
-        select: {
-          sourceKey: true,
-          connected: true,
-          externalAccountId: true,
-          tokenExpiresAt: true,
-          lastSyncAt: true,
-          lastTestStatus: true,
-          metadata: true,
-        },
-      }),
+      this.adConnections.resolve(customerId, 'meta'),
+      this.adConnections.resolve(customerId, 'google'),
     ]);
 
-    const metaSource = leadSources.find((s) => s.sourceKey === 'meta_ads');
-    const googleSource = leadSources.find((s) => s.sourceKey === 'google_ads');
     const campaigns = this.normalizeCampaignsSnapshot(ws?.campaignsSnapshot);
     const attribution = await this.computeAdsAttribution(customerId, campaigns);
 
+    const describe = (account: ResolvedAdAccount | null) => ({
+      connected: Boolean(account),
+      method: account?.method ?? null,
+      accountName: account?.accountName ?? null,
+      needsReconnect: account?.needsReconnect ?? false,
+      expiresSoon: Boolean(
+        account?.platform === 'meta' &&
+          !account.needsReconnect &&
+          account.tokenExpiresAt &&
+          account.tokenExpiresAt.getTime() <= Date.now() + EXPIRY_WARNING_DAYS * 86_400_000
+      ),
+      tokenExpiresAt: account?.tokenExpiresAt ?? null,
+      lastSyncAt: account?.lastSyncAt ?? null,
+      status: account?.lastSyncStatus ?? null,
+      currency: account?.currency ?? null,
+      timeZone: account?.timeZone ?? null,
+    });
     const connections = {
-      meta: {
-        connected: Boolean(metaSource?.connected || ws?.connected),
-        adAccountId: metaSource?.externalAccountId ?? ws?.adAccountId ?? null,
-        tokenExpiresAt: metaSource?.tokenExpiresAt ?? null,
-        lastSyncAt: metaSource?.lastSyncAt ?? null,
-        status: metaSource?.lastTestStatus ?? null,
-        ...readAdLocale(metaSource?.metadata),
-      },
-      google: {
-        connected: Boolean(googleSource?.connected),
-        customerAccountId: googleSource?.externalAccountId ?? null,
-        tokenExpiresAt: googleSource?.tokenExpiresAt ?? null,
-        lastSyncAt: googleSource?.lastSyncAt ?? null,
-        status: googleSource?.lastTestStatus ?? null,
-        ...readAdLocale(googleSource?.metadata),
-      },
+      meta: { ...describe(meta), adAccountId: meta?.accountId ?? null },
+      google: { ...describe(google), customerAccountId: google?.accountId ?? null },
     };
 
-    if (!ws) {
-      return {
-        customerId,
-        connected: Boolean(metaSource?.connected || googleSource?.connected),
-        adAccountId: metaSource?.externalAccountId ?? null,
-        pageName: null,
-        dailySpendCap: null,
-        conversionFeedback: false,
-        campaigns,
-        connections,
-        attribution,
-      };
-    }
     return {
-      ...ws,
-      connected: Boolean(ws.connected || metaSource?.connected || googleSource?.connected),
-      dailySpendCap: ws.dailySpendCap !== null ? Number(ws.dailySpendCap) : null,
+      ...(ws ?? { customerId, pageName: null, conversionFeedback: false }),
+      connected: Boolean(meta || google),
+      adAccountId: meta?.accountId ?? null,
+      dailySpendCap: ws && ws.dailySpendCap !== null ? Number(ws.dailySpendCap) : null,
       campaigns,
       connections,
       attribution,
+      tokenPasteEnabled: this.env.ADS_TOKEN_PASTE_ENABLED,
     };
+  }
+
+  // --- Ad account OAuth ---
+
+  private adActor(actor: IntegrationActorContext) {
+    return { userId: actor.userId, customerId: this.requireCustomerId(actor) };
+  }
+
+  async exchangeAdCode(dto: z.infer<typeof exchangeAdCodeDtoSchema>, actor: IntegrationActorContext) {
+    return this.adConnections.exchange(dto, this.adActor(actor));
+  }
+
+  async confirmAdAccount(dto: z.infer<typeof confirmAdAccountDtoSchema>, actor: IntegrationActorContext) {
+    await this.adConnections.confirm(dto, this.adActor(actor));
+    return this.getMetaAds(actor);
+  }
+
+  async disconnectAdAccount(platform: AdPlatform, actor: IntegrationActorContext) {
+    await this.adConnections.disconnect(platform, this.adActor(actor));
+    return this.getMetaAds(actor);
   }
 
   async connectMetaAdsAccount(
@@ -772,18 +784,12 @@ export class IntegrationsService {
   ) {
     const prisma = this.getPrisma();
     const customerId = this.requireCustomerId(actor);
-
-    let accessToken = dto.accessToken ?? '';
-    let expiresInSeconds: number | undefined;
-
-    if (dto.code) {
-      const exchanged = await this.metaClient.exchangeOAuthCode({
-        code: dto.code,
-        redirectUri: dto.redirectUri || this.env.META_OAUTH_REDIRECT_URI,
-      });
-      accessToken = exchanged.access_token;
-      expiresInSeconds = exchanged.expires_in;
+    if (!this.env.ADS_TOKEN_PASTE_ENABLED) {
+      throw new ForbiddenError('Connecting by pasted token is turned off. Use Connect with Facebook.');
     }
+
+    let accessToken = dto.accessToken;
+    let expiresInSeconds: number | undefined;
 
     // Attempt to upgrade to long-lived token when Meta App credentials are configured
     try {
@@ -802,22 +808,7 @@ export class IntegrationsService {
       throw new BadRequestError('No Meta Ad Accounts found for this token');
     }
 
-    if (
-      typeof (prisma as unknown as { metaAdsWorkspace?: { findFirst?: unknown } }).metaAdsWorkspace
-        ?.findFirst === 'function'
-    ) {
-      const conflictingWorkspace = await prisma.metaAdsWorkspace.findFirst({
-        where: {
-          adAccountId: selectedAccount.id,
-          connected: true,
-          customerId: { not: customerId },
-        },
-        select: { customerId: true },
-      });
-      if (conflictingWorkspace) {
-        throw new ConflictError('This Meta Ad Account is already connected to another workspace');
-      }
-    }
+    await this.adConnections.assertAccountFree('meta', selectedAccount.id, customerId);
 
     const existingSource = await prisma.leadSource.findUnique({
       where: { customerId_sourceKey: { customerId, sourceKey: 'meta_ads' } },
@@ -894,25 +885,21 @@ export class IntegrationsService {
       },
     });
 
+    // The pasted token now replaces any earlier OAuth connection or disconnect
+    await prisma.adConnection?.deleteMany({ where: { customerId, platform: 'meta' } });
+    await this.adConnections.audit(
+      prisma,
+      { userId: actor.userId, customerId },
+      'ad_connection.token_pasted',
+      'meta',
+      { accountId: selectedAccount.id }
+    );
+
     return this.getMetaAds(actor);
   }
 
-  private getGoogleAdsConfig() {
-    const clientId = this.env.GOOGLE_CLIENT_ID;
-    const clientSecret = this.env.GOOGLE_CLIENT_SECRET;
-    const redirectUri = this.env.GOOGLE_ADS_REDIRECT_URI || this.env.GOOGLE_REDIRECT_URI;
-    const developerToken = this.env.GOOGLE_ADS_DEVELOPER_TOKEN;
-    return { clientId, clientSecret, redirectUri, developerToken };
-  }
-
   async getGoogleAdsOAuthUrl(actor: IntegrationActorContext) {
-    const customerId = this.requireCustomerId(actor);
-    const { clientId, redirectUri } = this.getGoogleAdsConfig();
-    if (!clientId || !redirectUri) {
-      throw new BadRequestError('Google Ads OAuth client ID and redirect URI are not configured');
-    }
-    const state = this.signGoogleOAuthState({ customerId, userId: actor.userId });
-    return { url: this.googleAdsClient.buildOAuthUrl({ clientId, redirectUri, state }) };
+    return this.adConnections.start('google', this.adActor(actor));
   }
 
   async getFacebookPageOAuthUrl(actor: IntegrationActorContext) {
@@ -934,184 +921,7 @@ export class IntegrationsService {
   }
 
   async getMetaAdsMarketingOAuthUrl(actor: IntegrationActorContext) {
-    const customerId = this.requireCustomerId(actor);
-    const appId = this.env.META_APP_ID;
-    const redirectUri = this.env.META_OAUTH_REDIRECT_URI;
-    if (!appId || !redirectUri) {
-      throw new BadRequestError('META_APP_ID and META_OAUTH_REDIRECT_URI are not configured');
-    }
-    const state = this.signGoogleOAuthState({ customerId, userId: actor.userId });
-    const query = new URLSearchParams({
-      client_id: appId,
-      redirect_uri: redirectUri,
-      state,
-      scope: 'ads_read,business_management',
-      response_type: 'code',
-    });
-    return { url: `https://www.facebook.com/${this.env.META_GRAPH_API_VERSION || DEFAULT_META_GRAPH_API_VERSION}/dialog/oauth?${query.toString()}` };
-  }
-
-  async handleMetaAdsOAuthCallback(code: string, state: string) {
-    const { customerId, userId } = this.verifyGoogleOAuthState(state);
-    return this.connectMetaAdsAccount(
-      { code, redirectUri: this.env.META_OAUTH_REDIRECT_URI },
-      { userId, role: 'CUSTOMER_ADMIN', tenantCustomerId: customerId }
-    );
-  }
-
-  async handleGoogleAdsOAuthCallback(code: string, state: string) {
-    const prisma = this.getPrisma();
-    const { customerId, userId } = this.verifyGoogleOAuthState(state);
-    const { clientId, clientSecret, redirectUri, developerToken } = this.getGoogleAdsConfig();
-    if (!clientId || !clientSecret || !redirectUri) {
-      throw new BadRequestError('Google Ads OAuth credentials are not configured');
-    }
-    const tokens = await this.googleAdsClient.exchangeOAuthCode({
-      code,
-      clientId,
-      clientSecret,
-      redirectUri,
-    });
-    const accessibleCustomers = developerToken
-      ? await this.googleAdsClient.listAccessibleCustomers({
-          accessToken: tokens.access_token,
-          developerToken,
-        })
-      : [];
-    const primaryAccountId = accessibleCustomers[0] ?? null;
-
-    const existing = await prisma.leadSource.findUnique({
-      where: { customerId_sourceKey: { customerId, sourceKey: 'google_ads' } },
-      select: { credentialsEncrypted: true },
-    });
-    const prevCreds = this.decryptSourceCredentials(existing?.credentialsEncrypted);
-    const refreshToken = tokens.refresh_token || prevCreds.refreshToken;
-    const encrypted = encryptSecret(
-      JSON.stringify({
-        accessToken: tokens.access_token,
-        ...(refreshToken ? { refreshToken } : {}),
-      }),
-      this.env
-    );
-    const tokenExpiresAt = tokens.expires_in
-      ? new Date(Date.now() + tokens.expires_in * 1000)
-      : new Date(Date.now() + 3600 * 1000);
-
-    await prisma.leadSource.upsert({
-      where: { customerId_sourceKey: { customerId, sourceKey: 'google_ads' } },
-      update: {
-        name: 'Google Ads',
-        connected: true,
-        enabled: true,
-        externalAccountId: primaryAccountId,
-        tokenExpiresAt,
-        lastTestStatus: 'Connected',
-        credentialsEncrypted: { encrypted } as Prisma.InputJsonValue,
-        metadata: {
-          accessibleCustomers,
-        } as Prisma.InputJsonValue,
-      },
-      create: {
-        customerId,
-        sourceKey: 'google_ads',
-        name: 'Google Ads',
-        connected: true,
-        enabled: true,
-        externalAccountId: primaryAccountId,
-        tokenExpiresAt,
-        lastTestStatus: 'Connected',
-        credentialsEncrypted: { encrypted } as Prisma.InputJsonValue,
-        metadata: {
-          accessibleCustomers,
-        } as Prisma.InputJsonValue,
-      },
-    });
-
-    await prisma.metaAdsWorkspace.upsert({
-      where: { customerId },
-      update: { connected: true },
-      create: { customerId, connected: true },
-    });
-
-    return this.getMetaAds({ userId, role: 'CUSTOMER_ADMIN', tenantCustomerId: customerId });
-  }
-
-  private async resolveValidGoogleAdsToken(
-    customerId: string,
-    source: {
-      credentialsEncrypted: unknown;
-      tokenExpiresAt: Date | null;
-      externalAccountId: string | null;
-    }
-  ): Promise<string> {
-    const creds = this.decryptSourceCredentials(source.credentialsEncrypted);
-    const accessToken = creds.accessToken || '';
-    const refreshToken = creds.refreshToken || '';
-    const isExpired =
-      !source.tokenExpiresAt || source.tokenExpiresAt.getTime() <= Date.now() + 60_000;
-
-    if (!isExpired && accessToken) {
-      return accessToken;
-    }
-    if (!refreshToken) {
-      throw new UnauthorizedError('Google Ads token expired and no refresh token is stored. Please reconnect Google Ads.');
-    }
-
-    const { clientId, clientSecret } = this.getGoogleAdsConfig();
-    if (!clientId || !clientSecret) {
-      throw new BadRequestError('Google Ads OAuth client credentials are not configured');
-    }
-
-    const refreshed = await this.googleAdsClient.refreshAccessToken({
-      refreshToken,
-      clientId,
-      clientSecret,
-    });
-    const nextTokenExpiresAt = refreshed.expires_in
-      ? new Date(Date.now() + refreshed.expires_in * 1000)
-      : new Date(Date.now() + 3600 * 1000);
-    const encrypted = encryptSecret(
-      JSON.stringify({
-        accessToken: refreshed.access_token,
-        refreshToken,
-      }),
-      this.env
-    );
-
-    await this.getPrisma().leadSource.update({
-      where: { customerId_sourceKey: { customerId, sourceKey: 'google_ads' } },
-      data: {
-        credentialsEncrypted: { encrypted } as Prisma.InputJsonValue,
-        tokenExpiresAt: nextTokenExpiresAt,
-        lastTestStatus: 'Connected',
-      },
-    });
-
-    return refreshed.access_token;
-  }
-
-  private resolveMetaAdAccountAndToken(
-    ws: { adAccountId?: string | null } | null,
-    metaSource: {
-      externalAccountId?: string | null;
-      metadata?: unknown;
-      credentialsEncrypted?: unknown;
-    } | null
-  ): { adAccountId: string | null; accessToken: string } {
-    const metaMetadata =
-      metaSource?.metadata && typeof metaSource.metadata === 'object'
-        ? (metaSource.metadata as Record<string, unknown>)
-        : {};
-    const adAccountId =
-      ws?.adAccountId ||
-      (typeof metaMetadata.adAccountId === 'string' && metaMetadata.adAccountId.trim().length > 0
-        ? metaMetadata.adAccountId.trim()
-        : null) ||
-      metaSource?.externalAccountId ||
-      null;
-    const creds = this.decryptSourceCredentials(metaSource?.credentialsEncrypted);
-    const accessToken = String(creds.marketingAccessToken || creds.accessToken || '').trim();
-    return { adAccountId, accessToken };
+    return this.adConnections.start('meta', this.adActor(actor));
   }
 
   private classifyMetaSyncErrorStatus(err: unknown): string {
@@ -1129,21 +939,23 @@ export class IntegrationsService {
     return 'Sync Error';
   }
 
-  /** Stores the ad account's currency and time zone once per account. Never fails a sync. */
+  /** Pasted-token connections learn currency and time zone on first sync. Never fails a sync. */
   private async saveAdLocale(
     customerId: string,
-    source: { sourceKey: string; metadata?: unknown },
+    sourceKey: 'meta_ads' | 'google_ads',
     accountId: string,
     fetchLocale: () => Promise<{ currency?: string; timeZone?: string }>
   ): Promise<void> {
-    const metadata = (source.metadata ?? {}) as Record<string, unknown>;
-    const known = readAdLocale(metadata);
-    if (known.currency && known.timeZone && metadata.localeAccountId === accountId) return;
+    const where = { customerId_sourceKey: { customerId, sourceKey } };
     try {
+      const source = await this.getPrisma().leadSource.findUnique({ where });
+      const metadata = (source?.metadata ?? {}) as Record<string, unknown>;
+      const known = readAdLocale(metadata);
+      if (known.currency && known.timeZone && metadata.localeAccountId === accountId) return;
       const { currency, timeZone } = await fetchLocale();
       if (!currency && !timeZone) return;
       await this.getPrisma().leadSource.update({
-        where: { customerId_sourceKey: { customerId, sourceKey: source.sourceKey } },
+        where,
         data: {
           metadata: { ...metadata, currency, timeZone, localeAccountId: accountId } as Prisma.InputJsonValue,
         },
@@ -1170,34 +982,23 @@ export class IntegrationsService {
 
     this.adsSyncInFlight.add(customerId);
     try {
-      const [ws, leadSources] = await Promise.all([
+      const [ws, meta, google] = await Promise.all([
         prisma.metaAdsWorkspace.findUnique({ where: { customerId } }),
-        prisma.leadSource.findMany({
-          where: { customerId, sourceKey: { in: ['meta_ads', 'google_ads'] } },
-        }),
+        this.adConnections.resolve(customerId, 'meta'),
+        this.adConnections.resolve(customerId, 'google'),
       ]);
 
-      const metaSource = leadSources.find((s) => s.sourceKey === 'meta_ads');
-      const googleSource = leadSources.find((s) => s.sourceKey === 'google_ads');
-
-      if (!metaSource?.connected && !googleSource?.connected) {
+      if (!meta && !google) {
         throw new BadRequestError('Connect a Meta Ads or Google Ads account before syncing campaigns');
       }
 
       const syncedCampaigns: Array<Record<string, unknown>> = [];
       const errors: Array<{ platform: 'meta' | 'google'; message: string }> = [];
 
-      const { adAccountId: metaAdAccountId, accessToken: metaAccessToken } =
-        this.resolveMetaAdAccountAndToken(ws, metaSource ?? null);
-
-      if (metaSource?.connected && metaAdAccountId) {
+      if (meta) {
+        const metaAdAccountId = meta.accountId;
         try {
-          if (metaSource.tokenExpiresAt && metaSource.tokenExpiresAt.getTime() <= Date.now()) {
-            throw new UnauthorizedError('Meta Ads token has expired. Please reconnect Meta Ads.');
-          }
-          if (!metaAccessToken) {
-            throw new UnauthorizedError('Meta Ads access token is missing. Please reconnect Meta Ads.');
-          }
+          const metaAccessToken = await this.adConnections.accessToken(customerId, meta);
 
           const metaCampaigns = await this.metaClient.getAdCampaignsWithInsights({
             adAccountId: metaAdAccountId,
@@ -1234,39 +1035,33 @@ export class IntegrationsService {
             });
           }
 
-          await prisma.leadSource.update({
-            where: { customerId_sourceKey: { customerId, sourceKey: 'meta_ads' } },
-            data: { lastSyncAt: new Date(), lastTestStatus: 'Synced' },
-          });
-          await this.saveAdLocale(customerId, metaSource, metaAdAccountId, async () => {
-            const accounts = await this.metaClient.getAdAccounts({ accessToken: metaAccessToken });
-            const account = accounts.find(
-              (a) => a.id === metaAdAccountId || a.account_id === metaAdAccountId
-            );
-            return { currency: account?.currency, timeZone: account?.timezone_name };
-          });
+          await this.adConnections.recordSync(customerId, meta, 'Synced', true);
+          if (meta.method === 'token') {
+            await this.saveAdLocale(customerId, 'meta_ads', metaAdAccountId, async () => {
+              const accounts = await this.metaClient.getAdAccounts({ accessToken: metaAccessToken });
+              const account = accounts.find(
+                (a) => a.id === metaAdAccountId || a.account_id === metaAdAccountId
+              );
+              return { currency: account?.currency, timeZone: account?.timezone_name };
+            });
+          }
         } catch (err) {
           const message = err instanceof Error ? err.message : 'Meta Ads sync failed';
           errors.push({ platform: 'meta', message });
-          await prisma.leadSource.update({
-            where: { customerId_sourceKey: { customerId, sourceKey: 'meta_ads' } },
-            data: { lastTestStatus: this.classifyMetaSyncErrorStatus(err) },
-          });
+          const status = this.classifyMetaSyncErrorStatus(err);
+          if (status === 'Token Expired') await this.adConnections.markNeedsReconnect(customerId, meta);
+          await this.adConnections.recordSync(customerId, meta, status, false);
         }
       }
 
-      if (googleSource?.connected && googleSource.externalAccountId) {
+      if (google) {
         try {
-          const { developerToken } = this.getGoogleAdsConfig();
-          if (!developerToken) {
-            throw new BadRequestError('GOOGLE_ADS_DEVELOPER_TOKEN is not configured');
-          }
-          const accessToken = await this.resolveValidGoogleAdsToken(customerId, googleSource);
-          const googleCampaigns = await this.googleAdsClient.searchCampaignMetrics({
-            googleCustomerId: googleSource.externalAccountId,
-            accessToken,
-            developerToken,
-          });
+          const call = {
+            googleCustomerId: google.accountId,
+            loginCustomerId: google.loginCustomerId,
+            accessToken: await this.adConnections.accessToken(customerId, google),
+          };
+          const googleCampaigns = await this.googleAdsClient.searchCampaignMetrics(call);
           for (const c of googleCampaigns) {
             syncedCampaigns.push({
               id: c.id,
@@ -1286,24 +1081,22 @@ export class IntegrationsService {
             });
           }
 
-          await prisma.leadSource.update({
-            where: { customerId_sourceKey: { customerId, sourceKey: 'google_ads' } },
-            data: { lastSyncAt: new Date(), lastTestStatus: 'Synced' },
-          });
-          const googleCustomerId = googleSource.externalAccountId;
-          await this.saveAdLocale(customerId, googleSource, googleCustomerId, () =>
-            this.googleAdsClient.getAccountLocale({ googleCustomerId, accessToken, developerToken })
-          );
+          await this.adConnections.recordSync(customerId, google, 'Synced', true);
+          if (google.method === 'token') {
+            await this.saveAdLocale(customerId, 'google_ads', google.accountId, () =>
+              this.googleAdsClient.getAccountLocale(call)
+            );
+          }
         } catch (err) {
           const message =
             err instanceof GoogleAdsError || err instanceof Error
               ? err.message
               : 'Google Ads sync failed';
           errors.push({ platform: 'google', message });
-          await prisma.leadSource.update({
-            where: { customerId_sourceKey: { customerId, sourceKey: 'google_ads' } },
-            data: { lastTestStatus: 'Sync Error' },
-          });
+          if (err instanceof GoogleAdsError && err.statusCode === 401) {
+            await this.adConnections.markNeedsReconnect(customerId, google);
+          }
+          await this.adConnections.recordSync(customerId, google, 'Sync Error', false);
         }
       }
 
@@ -1352,36 +1145,24 @@ export class IntegrationsService {
     const startDate = query.startDate ? new Date(`${query.startDate}T00:00:00.000Z`) : undefined;
     const endDate = query.endDate ? new Date(`${query.endDate}T23:59:59.999Z`) : undefined;
 
-    const [ws, metaSource] = await Promise.all([
+    const [ws, meta] = await Promise.all([
       prisma.metaAdsWorkspace.findUnique({ where: { customerId } }),
-      prisma.leadSource.findUnique({
-        where: { customerId_sourceKey: { customerId, sourceKey: 'meta_ads' } },
-        select: {
-          connected: true,
-          externalAccountId: true,
-          tokenExpiresAt: true,
-          lastSyncAt: true,
-          lastTestStatus: true,
-          metadata: true,
-          credentialsEncrypted: true,
-        },
-      }),
+      this.adConnections.resolve(customerId, 'meta'),
     ]);
 
     let campaigns = this.normalizeCampaignsSnapshot(ws?.campaignsSnapshot);
     let metaInsightsSource: 'Meta Marketing API' | 'Synced Snapshot' = 'Synced Snapshot';
     let metaSyncWarning: string | null = null;
 
-    if (query.refresh === 'true' && metaSource?.connected) {
-      const { adAccountId, accessToken } = this.resolveMetaAdAccountAndToken(ws, metaSource);
-      if (adAccountId && accessToken) {
-        if (metaSource.tokenExpiresAt && metaSource.tokenExpiresAt.getTime() <= Date.now()) {
+    if (query.refresh === 'true' && meta) {
+      if (meta.accessToken) {
+        if (meta.needsReconnect) {
           metaSyncWarning = 'Meta Ads token has expired. Showing last synced snapshot.';
         } else {
           try {
             const insightRows = await this.metaClient.getAdCampaignInsights({
-              adAccountId,
-              accessToken,
+              adAccountId: meta.accountId,
+              accessToken: meta.accessToken,
               ...(query.startDate && query.endDate
                 ? { since: query.startDate, until: query.endDate }
                 : { datePreset: 'last_30d' }),
@@ -1495,10 +1276,10 @@ export class IntegrationsService {
 
     return {
       customerId,
-      connected: Boolean(metaSource?.connected || ws?.connected),
-      adAccountId: ws?.adAccountId ?? metaSource?.externalAccountId ?? null,
-      lastSyncAt: metaSource?.lastSyncAt ?? null,
-      status: metaSource?.lastTestStatus ?? null,
+      connected: Boolean(meta),
+      adAccountId: meta?.accountId ?? null,
+      lastSyncAt: meta?.lastSyncAt ?? null,
+      status: meta?.lastSyncStatus ?? null,
       ...(metaSyncWarning ? { metaSyncWarning } : {}),
       dateRange: {
         startDate: query.startDate ?? null,
@@ -1560,45 +1341,29 @@ export class IntegrationsService {
       dto.platform ??
       (targetCampaign?.platform === 'google' ? 'google' : 'meta');
 
+    const account = await this.adConnections.resolve(customerId, platform);
+    if (!account) {
+      throw new BadRequestError(`${platform === 'meta' ? 'Meta' : 'Google'} Ads account is not connected`);
+    }
+    const accessToken = await this.adConnections.accessToken(customerId, account);
     if (platform === 'meta') {
-      const metaSource = await prisma.leadSource.findUnique({
-        where: { customerId_sourceKey: { customerId, sourceKey: 'meta_ads' } },
-      });
-      if (!metaSource?.connected) {
-        throw new BadRequestError('Meta Ads account is not connected');
-      }
-      if (metaSource.tokenExpiresAt && metaSource.tokenExpiresAt.getTime() <= Date.now()) {
-        throw new UnauthorizedError('Meta Ads token has expired. Please reconnect Meta Ads.');
-      }
-      const creds = this.decryptSourceCredentials(metaSource.credentialsEncrypted);
-      if (!creds.accessToken) {
-        throw new UnauthorizedError('Meta Ads access token is missing');
-      }
       await this.metaClient.updateAdCampaign({
         campaignId,
-        accessToken: creds.accessToken,
+        accessToken,
         ...(dto.status ? { status: dto.status } : {}),
         ...(dto.dailyBudget !== undefined ? { dailyBudgetCents: Math.round(dto.dailyBudget * 100) } : {}),
       });
     } else {
-      const googleSource = await prisma.leadSource.findUnique({
-        where: { customerId_sourceKey: { customerId, sourceKey: 'google_ads' } },
-      });
-      if (!googleSource?.connected || !googleSource.externalAccountId) {
-        throw new BadRequestError('Google Ads account is not connected');
-      }
-      const { developerToken } = this.getGoogleAdsConfig();
-      if (!developerToken) {
-        throw new BadRequestError('GOOGLE_ADS_DEVELOPER_TOKEN is not configured');
-      }
-      const accessToken = await this.resolveValidGoogleAdsToken(customerId, googleSource);
+      const call = {
+        googleCustomerId: account.accountId,
+        loginCustomerId: account.loginCustomerId,
+        accessToken,
+      };
       if (dto.status) {
         await this.googleAdsClient.updateCampaignStatus({
-          googleCustomerId: googleSource.externalAccountId,
+          ...call,
           campaignId,
           status: dto.status === 'ACTIVE' ? 'ENABLED' : 'PAUSED',
-          accessToken,
-          developerToken,
         });
       }
       if (dto.dailyBudget !== undefined) {
@@ -1612,11 +1377,9 @@ export class IntegrationsService {
           );
         }
         await this.googleAdsClient.updateCampaignBudget({
-          googleCustomerId: googleSource.externalAccountId,
+          ...call,
           budgetResourceName,
           dailyBudgetAmount: dto.dailyBudget,
-          accessToken,
-          developerToken,
         });
       }
     }
@@ -1676,8 +1439,9 @@ export class IntegrationsService {
       }
     }
 
-    const [ws, metaSource, leadRow] = await Promise.all([
+    const [ws, meta, metaSource, leadRow] = await Promise.all([
       prisma.metaAdsWorkspace.findUnique({ where: { customerId } }),
+      this.adConnections.resolve(customerId, 'meta'),
       prisma.leadSource.findUnique({
         where: { customerId_sourceKey: { customerId, sourceKey: 'meta_ads' } },
       }),
@@ -1696,16 +1460,22 @@ export class IntegrationsService {
     if (ws && !ws.conversionFeedback) {
       throw new BadRequestError('Meta Conversion Feedback is disabled for this workspace');
     }
-    if (!metaSource?.connected) {
-      throw new BadRequestError('Meta Ads account is not connected');
-    }
-    if (metaSource.tokenExpiresAt && metaSource.tokenExpiresAt.getTime() <= Date.now()) {
-      throw new UnauthorizedError('Meta Ads token has expired. Please reconnect Meta Ads.');
-    }
-    const creds = this.decryptSourceCredentials(metaSource.credentialsEncrypted);
-    const capiToken = creds.marketingAccessToken || creds.accessToken;
-    if (!capiToken) {
-      throw new UnauthorizedError('Meta Ads access token is missing');
+    // Conversions need only a token and a pixel, so a lead source with a token but no ad account still works
+    let capiToken: string;
+    if (meta) {
+      capiToken = await this.adConnections.accessToken(customerId, meta);
+    } else {
+      if (!metaSource?.connected) {
+        throw new BadRequestError('Meta Ads account is not connected');
+      }
+      if (metaSource.tokenExpiresAt && metaSource.tokenExpiresAt.getTime() <= Date.now()) {
+        throw new UnauthorizedError('Meta Ads token has expired. Please reconnect Meta Ads.');
+      }
+      const creds = this.decryptSourceCredentials(metaSource.credentialsEncrypted);
+      capiToken = creds.marketingAccessToken || creds.accessToken || '';
+      if (!capiToken) {
+        throw new UnauthorizedError('Meta Ads access token is missing');
+      }
     }
 
     const leadAttr =
@@ -1738,7 +1508,7 @@ export class IntegrationsService {
       );
     }
 
-    const metadata = (metaSource.metadata ?? {}) as Record<string, unknown>;
+    const metadata = (metaSource?.metadata ?? {}) as Record<string, unknown>;
     const pixelId = dto.pixelId || (typeof metadata.pixelId === 'string' ? metadata.pixelId : '');
     if (!pixelId) {
       throw new BadRequestError('Meta Pixel / Dataset ID is required for Conversions API feedback');
@@ -1748,7 +1518,7 @@ export class IntegrationsService {
       dto.value !== undefined
         ? {
             value: dto.value,
-            currency: (dto.currency || readAdLocale(metadata).currency || 'USD').toUpperCase(),
+            currency: (dto.currency || meta?.currency || readAdLocale(metadata).currency || 'USD').toUpperCase(),
           }
         : undefined;
 
@@ -1816,8 +1586,6 @@ export class IntegrationsService {
     const updated = await prisma.metaAdsWorkspace.upsert({
       where: { customerId },
       update: {
-        ...(dto.connected !== undefined ? { connected: dto.connected } : {}),
-        ...(dto.adAccountId !== undefined ? { adAccountId: dto.adAccountId } : {}),
         ...(dto.pageName !== undefined ? { pageName: dto.pageName } : {}),
         ...(dto.dailySpendCap !== undefined
           ? { dailySpendCap: dto.dailySpendCap !== null ? dto.dailySpendCap.toFixed(4) : null }
@@ -1828,8 +1596,7 @@ export class IntegrationsService {
       },
       create: {
         customerId,
-        connected: dto.connected ?? false,
-        adAccountId: dto.adAccountId ?? null,
+        connected: false,
         pageName: dto.pageName ?? null,
         dailySpendCap:
           dto.dailySpendCap !== undefined && dto.dailySpendCap !== null

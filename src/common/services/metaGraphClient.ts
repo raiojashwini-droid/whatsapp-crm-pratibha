@@ -1005,14 +1005,10 @@ export class MetaGraphClient {
   }): Promise<
     Array<{ id: string; account_id: string; name?: string; currency?: string; timezone_name?: string; account_status?: number }>
   > {
-    const res = await this.requestJson<{
-      data?: Array<{ id: string; account_id: string; name?: string; currency?: string; timezone_name?: string; account_status?: number }>;
-    }>(
+    return this.requestPaginated(
       this.buildUrl('/me/adaccounts?fields=id,account_id,name,currency,timezone_name,account_status&limit=50'),
-      params.accessToken,
-      { method: 'GET' }
+      params.accessToken
     );
-    return Array.isArray(res.data) ? res.data : [];
   }
 
   private async requestPaginated<T>(

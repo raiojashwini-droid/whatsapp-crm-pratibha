@@ -345,6 +345,8 @@ model Customer {
   contactGroups           ContactGroup[]
   contactGroupMembers     ContactGroupMember[]
   contactDateFields     ContactDateField[]
+  adConnections     AdConnection[]
+  adConnectSessions AdConnectSession[]
 
   @@index([status, deletedAt])
   @@index([subscriptionExpiresAt])
@@ -416,6 +418,8 @@ model User {
   notifications         Notification[]
   auditLogs             AuditLog[]
   importExportJobs      ImportExportJob[]
+  adConnections     AdConnection[]
+  adConnectSessions AdConnectSession[]
 
   @@index([customerId, status, deletedAt])
   @@index([roleId])
@@ -1229,6 +1233,65 @@ model MetaAdsWorkspace {
   updatedAt          DateTime @updatedAt
 
   customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+}
+
+enum AdPlatform {
+  meta
+  google
+}
+
+enum AdConnectionStatus {
+  Connected
+  NeedsReconnect
+  Disconnected
+}
+
+/// Ad account connected through OAuth. One per workspace and platform.
+///
+/// DO NOT DROP: the database also has a partial unique index that Prisma cannot express here
+/// (migration 0027): "AdConnection_account_key" ON (platform, externalAccountId)
+/// WHERE status <> 'Disconnected'. It keeps one ad account in one workspace. Remove any
+/// DROP INDEX for it from generated migrations.
+model AdConnection {
+  id                String             @id @default(uuid()) @db.Uuid
+  customerId        String             @db.Uuid
+  platform          AdPlatform
+  status            AdConnectionStatus @default(Connected)
+  externalAccountId String?            @db.VarChar(64)
+  loginCustomerId   String?            @db.VarChar(64)
+  accountName       String?            @db.VarChar(191)
+  currency          String?            @db.VarChar(16)
+  timeZone          String?            @db.VarChar(64)
+  tokensEncrypted   String?
+  tokenExpiresAt    DateTime?
+  connectedByUserId String?            @db.Uuid
+  lastSyncAt        DateTime?
+  lastSyncStatus    String?            @db.VarChar(32)
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+
+  customer        Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  connectedByUser User?    @relation(fields: [connectedByUserId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@unique([customerId, platform])
+}
+
+/// Single-use OAuth state and the pending tokens until an account is chosen.
+model AdConnectSession {
+  id              String     @id @default(uuid()) @db.Uuid
+  stateHash       String     @unique @db.VarChar(64)
+  customerId      String     @db.Uuid
+  userId          String     @db.Uuid
+  platform        AdPlatform
+  tokensEncrypted String?
+  expiresAt       DateTime
+  consumedAt      DateTime?
+  createdAt       DateTime   @default(now())
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([customerId, platform])
 }
 
 model ExternalIntegration {

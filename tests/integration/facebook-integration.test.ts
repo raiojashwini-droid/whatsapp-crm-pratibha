@@ -23,7 +23,8 @@ const testEnv = parseEnv({
   ENCRYPTION_KEY: 'test-encryption-key-with-at-least-32-chars',
   META_APP_ID: '1234567890',
   META_APP_SECRET: 'meta-app-secret-for-tests-123456',
-  META_OAUTH_REDIRECT_URI: 'https://crm.example.com/api/v1/lead-sources/meta-ads/oauth/callback',
+  META_OAUTH_REDIRECT_URI: 'https://crm.example.com/admin/integrations',
+  META_ADS_REDIRECT_URI: 'https://crm.example.com/api/v1/lead-sources/meta-ads/oauth/callback',
   META_WEBHOOK_VERIFY_TOKEN: 'verify-token-123',
 });
 
@@ -120,6 +121,7 @@ function createFacebookMockPrisma() {
         return row;
       },
     },
+    adConnectSession: { deleteMany: async () => ({ count: 0 }), create: async () => ({}) },
     metaAdsWorkspace: {
       findUnique: async ({ where }: any) =>
         metaWorkspaces.find((w) => w.customerId === where.customerId) ?? null,
@@ -341,7 +343,7 @@ describe('Facebook Page OAuth, Meta Ads OAuth, Lead Ads Webhook, CTWA Attributio
       .set('Authorization', `Bearer ${adminToken}`);
     expect(adsUrlRes.status).toBe(200);
     expect(adsUrlRes.body.data.url).toContain('ads_read');
-    expect(adsUrlRes.body.data.url).not.toContain('ads_management');
+    expect(adsUrlRes.body.data.url).toContain('ads_management');
 
     // 3. Invalid/expired token rejected by discoverMetaPages
     tokenValid = false;
@@ -373,7 +375,7 @@ describe('Facebook Page OAuth, Meta Ads OAuth, Lead Ads Webhook, CTWA Attributio
     const connectAdsRes = await request(app)
       .post('/api/v1/meta-ads/connect-meta')
       .set('Authorization', `Bearer ${adminToken}`)
-      .send({ code: 'ads-oauth-code', pixelId: 'pixel-777' });
+      .send({ accessToken: 'ads-user-token-123', pixelId: 'pixel-777' });
     expect(connectAdsRes.status).toBe(200);
     expect(db.leadSources[0].metadata.pageId).toBe('page-101');
     expect(db.leadSources[0].metadata.adAccountId).toBe('act_999');
