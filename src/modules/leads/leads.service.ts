@@ -1,3 +1,10 @@
+import {
+  applyNewLeadSettings,
+  cancelFollowUpSteps,
+  isLeadAutomationEnabled,
+  readFollowUpSteps,
+  type FollowUpStep,
+} from '../leads/leadAutomation';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { DASHBOARD_TIERS, type ActiveRole, type DashboardTier } from '../../common/constants/roles';
 import {
@@ -7,6 +14,7 @@ import {
   NotFoundError,
 } from '../../common/errors/AppError';
 import { buildCsv } from '../../common/utils/csv';
+import { GOOGLE_DATA_SOURCES } from '../../common/constants/googleData';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { getPrismaClient } from '../../config/database';
 import { realtimeEmitter } from '../../realtime/socket';
@@ -53,6 +61,66 @@ export class LeadsService {
       conditions.push({ assignedTo: null, customerId: actor.tenantCustomerId });
     }
     return conditions;
+  }
+
+  /** LD-4 workspace setting (default OFF). */
+  async getAutomationSettings(customerId: string | undefined, actor: LeadActorContext) {
+    const id = this.resolveScopedCustomerId(customerId, actor);
+    if (!id) throw new BadRequestError('Select a workspace first');
+    const customer = await this.getPrisma().customer.findFirst({
+      where: { id, deletedAt: null },
+      select: { brandingConfig: true },
+    });
+    return {
+      enabled: await isLeadAutomationEnabled(this.getPrisma(), id),
+      followUpSteps: readFollowUpSteps(customer?.brandingConfig),
+    };
+  }
+
+  async updateAutomationSettings(
+    customerId: string | undefined,
+    enabled: boolean,
+    actor: LeadActorContext,
+    followUpSteps?: FollowUpStep[]
+  ) {
+    const id = this.resolveScopedCustomerId(customerId, actor);
+    if (!id) throw new BadRequestError('Select a workspace first');
+    const prisma = this.getPrisma();
+    const customer = await prisma.customer.findFirst({
+      where: { id, deletedAt: null },
+      select: { brandingConfig: true },
+    });
+    if (!customer) throw new NotFoundError('Workspace not found');
+    const config = (customer.brandingConfig ?? {}) as Record<string, unknown>;
+    // A step sends outside the 24 hour window, so it needs an active rule with a template.
+    for (const step of followUpSteps ?? []) {
+      const rule = await prisma.automation.findFirst({
+        where: {
+          id: step.automationId,
+          customerId: id,
+          deletedAt: null,
+          status: 'Active',
+          templateId: { not: null },
+        },
+        select: { id: true },
+      });
+      if (!rule) {
+        throw new BadRequestError('Each follow-up step needs an active automation with a template');
+      }
+    }
+    await prisma.customer.update({
+      where: { id },
+      // merged: other workspace settings live in the same column
+      data: {
+        brandingConfig: {
+          ...config,
+          leadAutomation: enabled,
+          ...(followUpSteps ? { leadFollowUpSteps: followUpSteps } : {}),
+        } as unknown as Prisma.InputJsonValue,
+      },
+    });
+    if (!enabled) await cancelFollowUpSteps(prisma, id);
+    return { enabled, followUpSteps: followUpSteps ?? readFollowUpSteps(config) };
   }
 
   private resolveScopedCustomerId(
@@ -173,6 +241,8 @@ export class LeadsService {
     );
 
     if (result.leadCreated) {
+      // the follow-up is fired just below
+      await applyNewLeadSettings(prisma, result.lead, { followUp: false });
       if (result.lead.customerId) {
         realtimeEmitter.emitToTenant(result.lead.customerId, 'lead:created', result.lead);
         if (this.automationsService) {
@@ -240,6 +310,10 @@ export class LeadsService {
         },
         strategy
       );
+
+      if (res.leadCreated) {
+        await applyNewLeadSettings(prisma, res.lead, { automations: this.automationsService });
+      }
 
       if (res.action === 'created') imported += 1;
       else if (res.action === 'updated') {
@@ -513,7 +587,9 @@ export class LeadsService {
     const prisma = this.getPrisma();
     const where = this.buildScopedWhere(query, actor);
     const leads = await prisma.lead.findMany({
-      where,
+      // LF-3: names and phones that came from Google are never exported.
+      // NOT sits beside the caller's filters, including a `source` filter, without replacing them.
+      where: { ...where, NOT: { source: { in: GOOGLE_DATA_SOURCES } } },
       orderBy: { createdAt: 'desc' },
       take: 5000,
     });

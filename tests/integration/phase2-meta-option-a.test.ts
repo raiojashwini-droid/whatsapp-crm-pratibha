@@ -326,14 +326,15 @@ describe('Phase 2 Meta Option A: WhatsApp Embedded Signup & FB/IG Lead Ads', () 
       .send({ accessToken: 'EAAG_user_token_12345' });
 
     expect(pagesRes.status).toBe(200);
-    expect(pagesRes.body.data.userAccessToken).toBe('EAAG_long_lived_user_token');
+    // no Meta user or page token reaches the browser
+    expect(JSON.stringify(pagesRes.body)).not.toMatch(/EAAG/);
     expect(pagesRes.body.data.pages).toHaveLength(1);
     expect(pagesRes.body.data.pages[0].instagramBusinessAccount.username).toBe('apex_ig');
 
     const connectRes = await request(app)
       .post('/api/v1/lead-sources/meta_ads/connect-page')
       .set('Authorization', `Bearer ${admin1Token}`)
-      .send({ userAccessToken: 'EAAG_user_token_12345', pageId: 'page-999' });
+      .send({ userAccessToken: pagesRes.body.data.userAccessToken, pageId: 'page-999' });
 
     expect(connectRes.status).toBe(200);
     expect(connectRes.body.data.externalAccountId).toBe('page-999');

@@ -21,6 +21,15 @@ export const syncTemplatesDtoSchema = z
   })
   .optional();
 
+export const headerSampleDtoSchema = z
+  .object({
+    customerId: z.string().uuid().optional(),
+    fileName: z.string().trim().min(1).max(191),
+    mimeType: z.enum(['image/jpeg', 'image/png', 'video/mp4', 'application/pdf']),
+    dataBase64: z.string().min(4).max(22_400_000),
+  })
+  .strict();
+
 export const createTemplateDtoSchema = z
   .object({
     customerId: z.string().uuid().optional(),

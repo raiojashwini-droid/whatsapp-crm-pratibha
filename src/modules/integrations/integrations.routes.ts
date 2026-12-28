@@ -124,7 +124,7 @@ export function createLeadSourcesRouter(options: CreateIntegrationsRouterOptions
     sendSuccess(res, await service.listLeadSources(getActor(req)));
   }));
   router.get('/google-sheets/oauth/url', asyncHandler(async (req, res) => {
-    sendSuccess(res, service.getGoogleSheetsOAuthUrl(getActor(req)));
+    sendSuccess(res, service.getGoogleSheetsOAuthUrl(getActor(req), req.query.writeBack === '1'));
   }));
   router.get('/google-sheets/spreadsheets', asyncHandler(async (req, res) => {
     sendSuccess(res, await service.listGoogleSpreadsheets(getActor(req)));
@@ -284,6 +284,17 @@ export function createExternalIntegrationsRouter(
     const query = listExternalMembershipsQuerySchema.parse(req.query);
     const result = await service.listExternalMemberships(query, getActor(req));
     sendSuccess(res, result.items, 200, result.meta);
+  }));
+  router.get('/failed-events', asyncHandler(async (req, res) => {
+    const actor = getActor(req);
+    if (!actor.tenantCustomerId) throw new UnauthorizedError('Workspace context required');
+    sendSuccess(res, await ingestService.listFailedEvents(actor.tenantCustomerId));
+  }));
+  router.post('/failed-events/:id/replay', asyncHandler(async (req, res) => {
+    const actor = getActor(req);
+    if (!actor.tenantCustomerId) throw new UnauthorizedError('Workspace context required');
+    const { id } = uuidParamsSchema.parse(req.params);
+    sendSuccess(res, await ingestService.replayFailedEvent(actor.tenantCustomerId, id));
   }));
   router.get('/api-keys', asyncHandler(async (req, res) => {
     const actor = getActor(req);

@@ -49,6 +49,7 @@ export function createConversationsRouter(
   );
   router.get('/:id/messages', asyncHandler(controller.listMessages));
   router.post('/:id/messages', outboundMessageLimiter, asyncHandler(controller.sendMessage));
+  router.post('/:id/template', outboundMessageLimiter, asyncHandler(controller.sendTemplate));
   registerHandoverRoutes(router, options.handoverService ?? new HandoverService(getPrismaClient));
 
   return router;

@@ -339,7 +339,10 @@ export class TelegramDispatchService {
     return true;
   }
 
-  async processTelegramCampaign(campaignId: string): Promise<void> {
+  async processTelegramCampaign(
+    campaignId: string,
+    deferForQuietHours?: () => Promise<boolean>
+  ): Promise<void> {
     const prisma = this.getPrisma();
     const campaign = await prisma.campaign.findFirst({
       where: { id: campaignId, deletedAt: null },
@@ -491,6 +494,13 @@ export class TelegramDispatchService {
         select: { status: true },
       });
       if (!latest || latest.status !== 'Running') {
+        await prisma.campaignRecipient
+          .update({ where: { id: recipient.id }, data: { errorReason: null } })
+          .catch(() => {});
+        break;
+      }
+
+      if (deferForQuietHours && (await deferForQuietHours())) {
         await prisma.campaignRecipient
           .update({ where: { id: recipient.id }, data: { errorReason: null } })
           .catch(() => {});

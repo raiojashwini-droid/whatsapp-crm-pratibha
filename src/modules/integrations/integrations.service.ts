@@ -1,4 +1,19 @@
+import { applyNewLeadSettings } from '../leads/leadAutomation';
 import crypto from 'node:crypto';
+import {
+  SHEETS_WRITE_SCOPE,
+  SHEET_ROW_STATUS,
+  SHEET_STATE_KEY,
+  SHEET_STATUS_HEADER,
+  hashValue,
+  isOptInText,
+  parseOptInTimestamp,
+  readSheetState,
+  withoutSheetState,
+  type SheetRowCode,
+  type SheetSyncState,
+} from './sheetSync';
+import { licenseBlockReason } from '../ingest/apiKeyAccess';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
@@ -193,6 +208,14 @@ export interface IntegrationActorContext {
   tenantCustomerId: string | null;
 }
 
+function readAdLocale(metadata: unknown): { currency: string | null; timeZone: string | null } {
+  const m = (metadata ?? {}) as Record<string, unknown>;
+  return {
+    currency: typeof m.currency === 'string' && m.currency ? m.currency : null,
+    timeZone: typeof m.timeZone === 'string' && m.timeZone ? m.timeZone : null,
+  };
+}
+
 export class IntegrationsService {
   private readonly metaClient: MetaGraphClient;
   private readonly googleAdsClient: GoogleAdsClient;
@@ -331,7 +354,7 @@ export class IntegrationsService {
       ...license,
       assigned: true,
       isUsable:
-        license.status === 'Active' &&
+        !licenseBlockReason(license) &&
         license.customer?.status === 'Active',
     };
   }
@@ -470,6 +493,7 @@ export class IntegrationsService {
 
     return rows.map(({ credentialsEncrypted, ...rest }) => ({
       ...rest,
+      metadata: withoutSheetState(rest.metadata),
       hasCredentials: Boolean(credentialsEncrypted),
     }));
   }
@@ -485,7 +509,19 @@ export class IntegrationsService {
       ? ({ encrypted: encryptSecret(JSON.stringify(dto.credentials), this.env) } as Prisma.InputJsonValue)
       : undefined;
 
-    return prisma.leadSource.upsert({
+    // The browser replaces metadata as a whole; keep the server's own sheet sync state.
+    if (sourceKey === 'google_sheets' && dto.metadata) {
+      const current = await prisma.leadSource.findUnique({
+        where: { customerId_sourceKey: { customerId, sourceKey } },
+      });
+      const state = readSheetState(current?.metadata);
+      dto = {
+        ...dto,
+        metadata: { ...withoutSheetState(dto.metadata), ...(state ? { [SHEET_STATE_KEY]: state } : {}) },
+      };
+    }
+
+    const saved = await prisma.leadSource.upsert({
       where: { customerId_sourceKey: { customerId, sourceKey } },
       update: {
         ...(dto.name !== undefined ? { name: dto.name } : {}),
@@ -530,6 +566,7 @@ export class IntegrationsService {
         updatedAt: true,
       },
     });
+    return { ...saved, metadata: withoutSheetState(saved.metadata) };
   }
 
   // --- Meta Ads & Google Ads ---
@@ -687,6 +724,7 @@ export class IntegrationsService {
         tokenExpiresAt: metaSource?.tokenExpiresAt ?? null,
         lastSyncAt: metaSource?.lastSyncAt ?? null,
         status: metaSource?.lastTestStatus ?? null,
+        ...readAdLocale(metaSource?.metadata),
       },
       google: {
         connected: Boolean(googleSource?.connected),
@@ -694,6 +732,7 @@ export class IntegrationsService {
         tokenExpiresAt: googleSource?.tokenExpiresAt ?? null,
         lastSyncAt: googleSource?.lastSyncAt ?? null,
         status: googleSource?.lastTestStatus ?? null,
+        ...readAdLocale(googleSource?.metadata),
       },
     };
 
@@ -801,6 +840,8 @@ export class IntegrationsService {
       adAccountId: selectedAccount.id,
       accountName: selectedAccount.name,
       currency: selectedAccount.currency,
+      timeZone: selectedAccount.timezone_name,
+      localeAccountId: selectedAccount.id,
       accountStatus: selectedAccount.account_status,
       ...(dto.pixelId ? { pixelId: dto.pixelId } : {}),
     };
@@ -1081,6 +1122,30 @@ export class IntegrationsService {
     return 'Sync Error';
   }
 
+  /** Stores the ad account's currency and time zone once per account. Never fails a sync. */
+  private async saveAdLocale(
+    customerId: string,
+    source: { sourceKey: string; metadata?: unknown },
+    accountId: string,
+    fetchLocale: () => Promise<{ currency?: string; timeZone?: string }>
+  ): Promise<void> {
+    const metadata = (source.metadata ?? {}) as Record<string, unknown>;
+    const known = readAdLocale(metadata);
+    if (known.currency && known.timeZone && metadata.localeAccountId === accountId) return;
+    try {
+      const { currency, timeZone } = await fetchLocale();
+      if (!currency && !timeZone) return;
+      await this.getPrisma().leadSource.update({
+        where: { customerId_sourceKey: { customerId, sourceKey: source.sourceKey } },
+        data: {
+          metadata: { ...metadata, currency, timeZone, localeAccountId: accountId } as Prisma.InputJsonValue,
+        },
+      });
+    } catch {
+      // the next sync tries again
+    }
+  }
+
   async syncAdsCampaigns(
     actor: IntegrationActorContext,
     options?: z.infer<typeof syncMetaAdsDtoSchema>
@@ -1166,6 +1231,13 @@ export class IntegrationsService {
             where: { customerId_sourceKey: { customerId, sourceKey: 'meta_ads' } },
             data: { lastSyncAt: new Date(), lastTestStatus: 'Synced' },
           });
+          await this.saveAdLocale(customerId, metaSource, metaAdAccountId, async () => {
+            const accounts = await this.metaClient.getAdAccounts({ accessToken: metaAccessToken });
+            const account = accounts.find(
+              (a) => a.id === metaAdAccountId || a.account_id === metaAdAccountId
+            );
+            return { currency: account?.currency, timeZone: account?.timezone_name };
+          });
         } catch (err) {
           const message = err instanceof Error ? err.message : 'Meta Ads sync failed';
           errors.push({ platform: 'meta', message });
@@ -1211,6 +1283,10 @@ export class IntegrationsService {
             where: { customerId_sourceKey: { customerId, sourceKey: 'google_ads' } },
             data: { lastSyncAt: new Date(), lastTestStatus: 'Synced' },
           });
+          const googleCustomerId = googleSource.externalAccountId;
+          await this.saveAdLocale(customerId, googleSource, googleCustomerId, () =>
+            this.googleAdsClient.getAccountLocale({ googleCustomerId, accessToken, developerToken })
+          );
         } catch (err) {
           const message =
             err instanceof GoogleAdsError || err instanceof Error
@@ -1663,7 +1739,10 @@ export class IntegrationsService {
 
     const customData =
       dto.value !== undefined
-        ? { value: dto.value, currency: (dto.currency || 'USD').toUpperCase() }
+        ? {
+            value: dto.value,
+            currency: (dto.currency || readAdLocale(metadata).currency || 'USD').toUpperCase(),
+          }
         : undefined;
 
     let result: { events_received?: number; fbtrace_id?: string } | null = null;
@@ -2047,7 +2126,7 @@ export class IntegrationsService {
     return this.env.ENCRYPTION_KEY || this.env.JWT_ACCESS_SECRET || 'dev-google-oauth-state-secret';
   }
 
-  private signGoogleOAuthState(payload: { customerId: string; userId: string }): string {
+  private signGoogleOAuthState(payload: { customerId: string; userId: string; writeBack?: boolean }): string {
     const body = Buffer.from(
       JSON.stringify({ ...payload, exp: Date.now() + 15 * 60 * 1000 }),
       'utf8'
@@ -2059,7 +2138,7 @@ export class IntegrationsService {
     return `${body}.${sig}`;
   }
 
-  private verifyGoogleOAuthState(state: string): { customerId: string; userId: string } {
+  private verifyGoogleOAuthState(state: string): { customerId: string; userId: string; writeBack: boolean } {
     const parts = String(state || '').split('.');
     if (parts.length !== 2) {
       throw new BadRequestError('Invalid Google OAuth state parameter');
@@ -2081,11 +2160,12 @@ export class IntegrationsService {
       customerId?: string;
       userId?: string;
       exp?: number;
+      writeBack?: boolean;
     };
     if (!parsed.customerId || !parsed.exp || parsed.exp < Date.now()) {
       throw new BadRequestError('Google OAuth state expired or invalid');
     }
-    return { customerId: parsed.customerId, userId: parsed.userId || '' };
+    return { customerId: parsed.customerId, userId: parsed.userId || '', writeBack: parsed.writeBack === true };
   }
 
   private requireGoogleOAuthConfig() {
@@ -2102,10 +2182,11 @@ export class IntegrationsService {
     return { clientId, clientSecret, redirectUri };
   }
 
-  getGoogleSheetsOAuthUrl(actor: IntegrationActorContext) {
+  /** `writeBack` asks for edit access to sheets; without it the connection stays read-only. */
+  getGoogleSheetsOAuthUrl(actor: IntegrationActorContext, writeBack = false) {
     const customerId = this.requireCustomerId(actor);
     const { clientId, redirectUri } = this.requireGoogleOAuthConfig();
-    const state = this.signGoogleOAuthState({ customerId, userId: actor.userId });
+    const state = this.signGoogleOAuthState({ customerId, userId: actor.userId, ...(writeBack ? { writeBack } : {}) });
     const params = new URLSearchParams({
       client_id: clientId,
       redirect_uri: redirectUri,
@@ -2113,7 +2194,7 @@ export class IntegrationsService {
       access_type: 'offline',
       prompt: 'consent',
       scope: [
-        'https://www.googleapis.com/auth/spreadsheets.readonly',
+        writeBack ? SHEETS_WRITE_SCOPE : 'https://www.googleapis.com/auth/spreadsheets.readonly',
         'https://www.googleapis.com/auth/drive.readonly',
         'https://www.googleapis.com/auth/userinfo.email',
       ].join(' '),
@@ -2124,7 +2205,7 @@ export class IntegrationsService {
 
   async handleGoogleSheetsOAuthCallback(code: string, state: string) {
     const prisma = this.getPrisma();
-    const { customerId } = this.verifyGoogleOAuthState(state);
+    const { customerId, writeBack } = this.verifyGoogleOAuthState(state);
     const { clientId, clientSecret, redirectUri } = this.requireGoogleOAuthConfig();
 
     const tokenRes = await this.fetchImpl('https://oauth2.googleapis.com/token', {
@@ -2144,6 +2225,7 @@ export class IntegrationsService {
       access_token?: string;
       refresh_token?: string;
       expires_in?: number;
+      scope?: string;
       error_description?: string;
     };
     if (!tokenRes.ok || !tokenData.access_token) {
@@ -2185,10 +2267,16 @@ export class IntegrationsService {
       ...(tokenData.refresh_token ? { refreshToken: tokenData.refresh_token } : {}),
       ...(expiresAt ? { expiresAt: expiresAt.toISOString() } : {}),
       ...(googleEmail ? { googleEmail } : {}),
+      scope: tokenData.scope ?? '',
     };
     const encryptedCreds = {
       encrypted: encryptSecret(JSON.stringify(mergedCreds), this.env),
     } as Prisma.InputJsonValue;
+    const writeGranted = String(tokenData.scope || '').split(' ').includes(SHEETS_WRITE_SCOPE);
+    const scopeMeta = {
+      writeScopeGranted: writeGranted,
+      ...(writeBack ? { writeBackEnabled: writeGranted } : {}),
+    };
 
     await prisma.leadSource.upsert({
       where: { customerId_sourceKey: { customerId, sourceKey: 'google_sheets' } },
@@ -2201,6 +2289,7 @@ export class IntegrationsService {
           ...prevMeta,
           authMode: 'oauth',
           googleEmail,
+          ...scopeMeta,
         } as Prisma.InputJsonValue,
         lastTestStatus: 'Success',
       },
@@ -2215,6 +2304,7 @@ export class IntegrationsService {
         metadata: {
           authMode: 'oauth',
           googleEmail,
+          ...scopeMeta,
         } as Prisma.InputJsonValue,
         lastTestStatus: 'Success',
       },
@@ -2381,9 +2471,21 @@ export class IntegrationsService {
     };
   }
 
+  private readonly runningSheetSyncs = new Map<string, Promise<{ syncedRows: number; importedLeads: number }>>();
+
+  /** A scheduled tick and "Sync now" for one workspace share the run instead of overlapping. */
   async syncGoogleSheets(actor: IntegrationActorContext) {
-    const prisma = this.getPrisma();
     const customerId = this.requireCustomerId(actor);
+    let running = this.runningSheetSyncs.get(customerId);
+    if (!running) {
+      running = this.runGoogleSheetsSync(customerId).finally(() => this.runningSheetSyncs.delete(customerId));
+      this.runningSheetSyncs.set(customerId, running);
+    }
+    return running;
+  }
+
+  private async runGoogleSheetsSync(customerId: string) {
+    const prisma = this.getPrisma();
     const source = await prisma.leadSource.findUnique({
       where: { customerId_sourceKey: { customerId, sourceKey: 'google_sheets' } },
     });
@@ -2458,16 +2560,6 @@ export class IntegrationsService {
       startRow += CHUNK_SIZE;
     }
 
-    if (headerRow.length === 0 || dataRows.length === 0) {
-      await prisma.leadSource
-        .update({
-          where: { id: source.id },
-          data: { lastSyncAt: new Date(), lastTestStatus: 'Success' },
-        })
-        .catch(() => {});
-      return { syncedRows: 0, importedLeads: 0 };
-    }
-
     const headers = headerRow.map((h) => String(h).trim().toLowerCase());
     const findMappedCol = (targetField: string, fallbackCandidates: string[]) => {
       const explicitCol = Object.entries(mapping).find(
@@ -2477,56 +2569,106 @@ export class IntegrationsService {
         const idx = headers.indexOf(explicitCol.trim().toLowerCase());
         if (idx >= 0) return idx;
       }
-      return headers.findIndex((h) => fallbackCandidates.some((c) => h.includes(c)));
+      const isOptInField = targetField.startsWith('optIn');
+      // "WhatsApp Opt-In Text" must not be taken for the phone column.
+      return headers.findIndex(
+        (h) => (isOptInField || !/opt.?in|consent/.test(h)) && fallbackCandidates.some((c) => h.includes(c))
+      );
     };
 
     const nameIdx = findMappedCol('name', ['name', 'full_name', 'customer']);
     const phoneIdx = findMappedCol('phone', ['phone', 'mobile', 'whatsapp']);
     const emailIdx = findMappedCol('email', ['email', 'mail']);
     const countryIdx = findMappedCol('country', ['country', 'region']);
+    const optTextIdx = findMappedCol('optInText', ['opt-in text', 'opt in text', 'optin text', 'consent text']);
+    const optAtIdx = findMappedCol('optInTimestamp', [
+      'opt-in time', 'opt in time', 'optin time', 'opt-in date', 'consent time', 'consent date',
+    ]);
+    const statusIdx = headers.indexOf(SHEET_STATUS_HEADER);
+    const cell = (row: string[], idx: number) => (idx >= 0 ? String(row[idx] ?? '').trim() : '');
+
+    const stateKey = `${spreadsheetId}/${sheetName}`;
+    const previous = readSheetState(source.metadata);
+    // First sync of this tab: its rows existed before we connected, so nobody is messaged.
+    const baseline = previous?.key !== stateKey;
+    const knownRows = baseline ? {} : previous!.rows;
+    const pending = new Set(baseline ? [] : previous!.pending);
+    const rowCodes: Record<string, SheetRowCode> = {};
+    /** data row index -> result, used for write-back */
+    const results = new Map<number, SheetRowCode>();
 
     let importedLeads = 0;
-    for (const row of dataRows) {
-      const rawPhone = phoneIdx >= 0 ? String(row[phoneIdx] || '').trim() : '';
-      const phone = normalizePhoneE164(rawPhone);
-      if (!phone) continue;
+    let completed = false;
+    try {
+      for (const [index, row] of dataRows.entries()) {
+        if (phoneIdx < 0) break;
+        // Our own status column is left out, so write-back does not look like a changed row.
+        const cells = row.map((value, i) => (i === statusIdx ? '' : String(value ?? '').trim()));
+        while (cells.length && !cells[cells.length - 1]) cells.pop();
+        if (cells.length === 0) continue;
 
-      const name =
-        (nameIdx >= 0 ? String(row[nameIdx] || '').trim() : '') || 'Google Sheets Lead';
-      const email =
-        emailIdx >= 0 && String(row[emailIdx] || '').trim()
-          ? String(row[emailIdx]).trim()
-          : null;
-      const country =
-        countryIdx >= 0 && String(row[countryIdx] || '').trim()
-          ? String(row[countryIdx]).trim()
-          : null;
+        const optInText = cell(row, optTextIdx);
+        const optInAt = isOptInText(optInText) ? parseOptInTimestamp(cell(row, optAtIdx)) : null;
+        const phone = normalizePhoneE164(cell(row, phoneIdx));
+        const name = cell(row, nameIdx) || 'Google Sheets Lead';
+        const email = cell(row, emailIdx) || null;
+        const country = cell(row, countryIdx) || null;
 
-      const upsertRes = await upsertSharedLeadSafe(
-        prisma,
-        {
-          customerId,
-          leadSourceId: source.id,
-          name,
-          phone,
-          email,
-          country,
-          source: 'Google Sheets',
-          stage: 'New',
-          consentStatus: 'Opted_In',
-          attribution: { platform: 'Google Sheets' },
-        },
-        'merge_preserve'
-      );
-
-      if (upsertRes.leadCreated) {
-        importedLeads += 1;
-        if (upsertRes.lead.customerId) {
-          realtimeEmitter.emitToTenant(upsertRes.lead.customerId, 'lead:created', upsertRes.lead);
-        } else {
-          realtimeEmitter.emitToSuperAdmins('lead:created', upsertRes.lead);
+        const rowHash = hashValue([cells, phone, name, email, country, optInText, optInAt?.toISOString() ?? null]);
+        const known = knownRows[rowHash];
+        if (known) {
+          rowCodes[rowHash] = known;
+          results.set(index, known);
+          continue;
         }
-        if (this.automationsService) {
+        if (!phone) {
+          rowCodes[rowHash] = 'x';
+          results.set(index, 'x');
+          continue;
+        }
+
+        const upsertRes = await upsertSharedLeadSafe(
+          prisma,
+          {
+            customerId,
+            leadSourceId: source.id,
+            name,
+            phone,
+            email,
+            country,
+            source: 'Google Sheets',
+            stage: 'New',
+            // LD-1: opted in only when the row carries both the consent text and when it was given.
+            ...(optInAt ? { consentStatus: 'Opted_In' as const, consentDate: optInAt } : {}),
+            attribution: {
+              platform: 'Google Sheets',
+              ...(optInAt
+                ? { rawMeta: { optInText: optInText.slice(0, 255), optInAt: optInAt.toISOString() } }
+                : {}),
+            },
+          },
+          'merge_preserve'
+        );
+
+        const phoneHash = hashValue(phone);
+        // A row added after connecting whose opt-in arrived later is welcomed once, now.
+        const welcome =
+          Boolean(optInAt) &&
+          upsertRes.lead.consentStatus === 'Opted_In' &&
+          ((upsertRes.leadCreated && !baseline) || pending.has(phoneHash));
+        if (optInAt) pending.delete(phoneHash);
+        else if (upsertRes.leadCreated && !baseline) pending.add(phoneHash);
+
+        if (upsertRes.leadCreated) {
+          importedLeads += 1;
+          await applyNewLeadSettings(prisma, upsertRes.lead, { followUp: false, sequence: false });
+          if (upsertRes.lead.customerId) {
+            realtimeEmitter.emitToTenant(upsertRes.lead.customerId, 'lead:created', upsertRes.lead);
+          } else {
+            realtimeEmitter.emitToSuperAdmins('lead:created', upsertRes.lead);
+          }
+        }
+        if (welcome && this.automationsService) {
           await this.automationsService
             .fireEventTrigger({
               customerId,
@@ -2538,8 +2680,24 @@ export class IntegrationsService {
             })
             .catch(() => {});
         }
+        const code: SheetRowCode = upsertRes.lead.consentStatus === 'Opted_In' ? 'i' : 'n';
+        rowCodes[rowHash] = code;
+        results.set(index, code);
+      }
+      completed = true;
+    } finally {
+      // A failed first sync saves nothing, so the retry is still a baseline. Later runs keep
+      // what was processed, so those rows are not handled twice.
+      if (phoneIdx >= 0 && (completed || !baseline)) {
+        await this.saveSheetState(customerId, {
+          key: stateKey,
+          rows: completed ? rowCodes : { ...knownRows, ...rowCodes },
+          pending: [...pending],
+        });
       }
     }
+
+    await this.writeBackSheetStatus({ customerId, spreadsheetId, sheetName, auth, statusIdx, dataRows, results });
 
     await prisma.leadSource.update({
       where: { id: source.id },
@@ -2556,6 +2714,90 @@ export class IntegrationsService {
     };
   }
 
+  /** Merges into the current metadata, so a setting changed during the sync is not lost. */
+  private async patchSheetMetadata(customerId: string, patch: Record<string, unknown>) {
+    const prisma = this.getPrisma();
+    const current = await prisma.leadSource.findUnique({
+      where: { customerId_sourceKey: { customerId, sourceKey: 'google_sheets' } },
+    });
+    if (!current) return;
+    const metadata = (current.metadata && typeof current.metadata === 'object' ? current.metadata : {}) as Record<
+      string,
+      unknown
+    >;
+    await prisma.leadSource.update({
+      where: { id: current.id },
+      data: { metadata: { ...metadata, ...patch } as Prisma.InputJsonValue },
+    });
+  }
+
+  private async saveSheetState(customerId: string, state: SheetSyncState) {
+    await this.patchSheetMetadata(customerId, { [SHEET_STATE_KEY]: state });
+  }
+
+  /**
+   * LD-1 write-back, off unless the user turned it on. Only fills the "CRM Status" column the
+   * user created, and only cells that are empty or hold one of our values. Never fails the sync.
+   */
+  private async writeBackSheetStatus(params: {
+    customerId: string;
+    spreadsheetId: string;
+    sheetName: string;
+    auth: { headers: Record<string, string>; apiKey?: string };
+    statusIdx: number;
+    dataRows: string[][];
+    results: Map<number, SheetRowCode>;
+  }): Promise<void> {
+    const { customerId, spreadsheetId, sheetName, auth, statusIdx, dataRows, results } = params;
+    try {
+      const current = await this.getPrisma().leadSource.findUnique({
+        where: { customerId_sourceKey: { customerId, sourceKey: 'google_sheets' } },
+      });
+      const meta = (current?.metadata ?? {}) as { writeBackEnabled?: boolean; writeBackError?: string | null };
+      if (meta.writeBackEnabled !== true) return;
+
+      let error: string | null = null;
+      const scopes = String(this.decryptSourceCredentials(current?.credentialsEncrypted).scope || '').split(' ');
+      if (!auth.headers.Authorization || !scopes.includes(SHEETS_WRITE_SCOPE)) {
+        error = 'Write-back needs Google edit permission: turn it off and on again to reconnect.';
+      } else if (statusIdx < 0) {
+        error = 'Add a column named "CRM Status" to the sheet to receive write-back.';
+      } else {
+        const ours = new Set<string>(Object.values(SHEET_ROW_STATUS));
+        const column = String.fromCharCode(65 + statusIdx);
+        const tab = `'${sheetName.replace(/'/g, "''")}'`;
+        const data: Array<{ range: string; values: string[][] }> = [];
+        for (const [index, code] of results) {
+          const existing = String(dataRows[index]?.[statusIdx] ?? '').trim();
+          const desired = SHEET_ROW_STATUS[code];
+          if (existing !== desired && (existing === '' || ours.has(existing))) {
+            // Data row 0 is sheet row 2, below the header.
+            data.push({ range: `${tab}!${column}${index + 2}`, values: [[desired]] });
+          }
+        }
+        for (let i = 0; i < data.length && !error; i += 500) {
+          const res = await this.fetchImpl(
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
+            {
+              method: 'POST',
+              headers: { ...auth.headers, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ valueInputOption: 'RAW', data: data.slice(i, i + 500) }),
+              signal: AbortSignal.timeout(15000),
+            }
+          );
+          if (!res.ok) error = `Google Sheets write-back failed (${res.status}).`;
+        }
+      }
+      if ((meta.writeBackError ?? null) !== error) {
+        await this.patchSheetMetadata(customerId, { writeBackError: error });
+      }
+    } catch {
+      await this.patchSheetMetadata(customerId, { writeBackError: 'Google Sheets write-back failed.' }).catch(
+        () => {}
+      );
+    }
+  }
+
   async runScheduledGoogleSheetsSync(): Promise<{ tenantsProcessed: number; totalImported: number }> {
     const prisma = this.getPrisma();
     const sources = await prisma.leadSource.findMany({
@@ -2567,12 +2809,9 @@ export class IntegrationsService {
     const now = Date.now();
 
     for (const src of sources) {
-      const meta =
-        src.metadata && typeof src.metadata === 'object'
-          ? (src.metadata as { syncIntervalMinutes?: number })
-          : {};
-      const intervalMs = Math.max(5, Number(meta.syncIntervalMinutes) || 15) * 60 * 1000;
-      if (src.lastSyncAt && now - new Date(src.lastSyncAt).getTime() < intervalMs) {
+      // LD-1: a change must arrive within 2 minutes, so every tick (1 minute) syncs; the older
+      // stored interval setting is left in place but not used.
+      if (src.lastSyncAt && now - new Date(src.lastSyncAt).getTime() < 30_000) {
         continue;
       }
       try {
@@ -2847,11 +3086,34 @@ export class IntegrationsService {
     return { ok: true, sourceKey, status: 'Success', message: 'Configuration stored.' };
   }
 
+  /** Page selection must finish within this time after the Meta login. */
+  private sealMetaUserToken(token: string, customerId: string): string {
+    const expiresAt = Date.now() + 30 * 60 * 1000;
+    return encryptSecret(JSON.stringify({ use: 'meta-page-connect', token, customerId, expiresAt }), this.env);
+  }
+
+  private openMetaUserToken(sealed: string, customerId: string): string {
+    try {
+      const data = JSON.parse(decryptSecret(sealed, this.env)) as Record<string, unknown>;
+      if (
+        data.use === 'meta-page-connect' &&
+        data.customerId === customerId &&
+        typeof data.token === 'string' &&
+        Number(data.expiresAt) > Date.now()
+      ) {
+        return data.token;
+      }
+    } catch {
+      // not a handle issued by this server
+    }
+    throw new BadRequestError('Meta sign-in expired. Please connect Facebook again.');
+  }
+
   async discoverMetaPages(
     dto: z.infer<typeof metaOAuthPagesDtoSchema>,
     actor: IntegrationActorContext
   ) {
-    this.requireCustomerId(actor);
+    const customerId = this.requireCustomerId(actor);
     let userAccessToken = dto.accessToken || '';
     let expiresInSeconds: number | undefined;
     if (dto.code) {
@@ -2906,7 +3168,9 @@ export class IntegrationsService {
       : new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString();
 
     return {
-      userAccessToken,
+      // Not the Meta token: a sealed handle that only connectMetaPage can open. The field
+      // keeps its name so the existing page-connect screen works unchanged.
+      userAccessToken: this.sealMetaUserToken(userAccessToken, customerId),
       tokenExpiresAt,
       grantedPermissions,
       missingPermissions,
@@ -2925,7 +3189,8 @@ export class IntegrationsService {
   ) {
     const prisma = this.getPrisma();
     const customerId = this.requireCustomerId(actor);
-    const pages = await this.metaClient.listUserPages({ accessToken: dto.userAccessToken });
+    const userAccessToken = this.openMetaUserToken(dto.userAccessToken, customerId);
+    const pages = await this.metaClient.listUserPages({ accessToken: userAccessToken });
     const selectedPage = pages.find((p) => p.id === dto.pageId);
     if (!selectedPage) {
       throw new NotFoundError('Selected Facebook Page was not found for this Meta account');
@@ -2949,7 +3214,7 @@ export class IntegrationsService {
       }
     }
 
-    const pageAccessToken = selectedPage.access_token || dto.userAccessToken;
+    const pageAccessToken = selectedPage.access_token || userAccessToken;
     const subRes = await this.metaClient
       .subscribePageLeadgen({
         pageId: selectedPage.id,

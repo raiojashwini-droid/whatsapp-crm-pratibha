@@ -128,12 +128,13 @@ function createMockPrisma() {
       findFirst: async ({
         where,
       }: {
-        where: { customerId?: string; phone?: string; deletedAt?: null };
+        where: { customerId?: string; phone?: string; externalId?: string; deletedAt?: null };
       }) =>
         contacts.find(
           (c) =>
             c.customerId === where.customerId &&
-            c.phone === where.phone &&
+            (where.phone === undefined || c.phone === where.phone) &&
+            (where.externalId === undefined || (c as { externalId?: string }).externalId === where.externalId) &&
             c.deletedAt === null
         ) ?? null,
       create: async ({ data }: { data: Record<string, unknown> }) => {
@@ -828,5 +829,106 @@ describe('POST /api/v1/external/contacts', () => {
       });
     expect(itemOverrideRes.status).toBe(200);
     expect(itemOverrideRes.body.data).toMatchObject({ created: 0, failed: 1 });
+  });
+
+  const push = (key: string, contacts: Array<Record<string, unknown>>) =>
+    request(app).post('/api/v1/external/contacts').set('X-API-Key', key).send({ contacts });
+
+  it('matches by externalId when the phone changes, without creating a duplicate', async () => {
+    await push(RAW_KEY_T1, [{ name: 'Neha', phone: '+919800000001', externalId: 'EXT-1' }]);
+    const before = mock.contacts.length;
+
+    const res = await push(RAW_KEY_T1, [{ name: 'Neha K', phone: '+919800000002', externalId: 'EXT-1' }]);
+
+    expect(res.body.data).toMatchObject({ created: 0, updated: 1, failed: 0 });
+    expect(mock.contacts).toHaveLength(before);
+    expect(mock.contacts.find((c) => (c as { externalId?: string }).externalId === 'EXT-1')).toMatchObject({
+      name: 'Neha K',
+      phone: '+919800000002',
+    });
+  });
+
+  it('falls back to phone for contacts that have no externalId yet', async () => {
+    const before = mock.contacts.length;
+    await push(RAW_KEY_T1, [{ name: 'Old', phone: '+919800000003' }]);
+
+    const res = await push(RAW_KEY_T1, [{ name: 'Old', phone: '+919800000003', externalId: 'EXT-2' }]);
+
+    expect(res.body.data).toMatchObject({ created: 0, updated: 1 });
+    expect(mock.contacts).toHaveLength(before + 1);
+    expect(mock.contacts.at(-1)).toMatchObject({ externalId: 'EXT-2' });
+  });
+
+  it("rejects a new number that belongs to another contact and leaves both unchanged", async () => {
+    await push(RAW_KEY_T1, [
+      { name: 'A', phone: '+919800000004', externalId: 'EXT-A' },
+      { name: 'B', phone: '+919800000005', externalId: 'EXT-B' },
+    ]);
+
+    const res = await push(RAW_KEY_T1, [{ name: 'A2', phone: '+919800000005', externalId: 'EXT-A' }]);
+
+    expect(res.body.data).toMatchObject({ created: 0, updated: 0, failed: 1 });
+    expect(mock.contacts.filter((c) => ['A', 'B'].includes(String(c.name)))).toHaveLength(2);
+  });
+
+  describe('consent when the phone number changes', () => {
+    const contact = (externalId: string) =>
+      mock.contacts.find((c) => (c as { externalId?: string }).externalId === externalId) as unknown as {
+        consentStatus: string;
+        phone: string;
+      };
+
+    const seed = async (consentStatus: string) => {
+      await push(RAW_KEY_T1, [{ name: 'Ira', phone: '+919800000010', externalId: 'EXT-C' }]);
+      contact('EXT-C').consentStatus = consentStatus;
+    };
+
+    const changeNumber = (extra: Record<string, unknown> = {}) =>
+      push(RAW_KEY_T1, [{ name: 'Ira', phone: '+919800000011', externalId: 'EXT-C', ...extra }]);
+
+    it('drops opt-in when the request has no consent', async () => {
+      await seed('Opted_In');
+      await changeNumber();
+      expect(contact('EXT-C')).toMatchObject({ phone: '+919800000011', consentStatus: 'Consent_Pending' });
+    });
+
+    it('applies consent sent with the new number', async () => {
+      await seed('Opted_In');
+      await changeNumber({ consentStatus: 'Opted_In' });
+      expect(contact('EXT-C').consentStatus).toBe('Opted_In');
+    });
+
+    it('keeps an opt-out, even if the request claims opt-in', async () => {
+      await seed('Opted_Out');
+      await changeNumber({ consentStatus: 'Opted_In' });
+      expect(contact('EXT-C').consentStatus).toBe('Opted_Out');
+    });
+
+    it('keeps opt-in when only the formatting of the same number differs', async () => {
+      await seed('Opted_In');
+      contact('EXT-C').phone = '919800000010';
+      await push(RAW_KEY_T1, [{ name: 'Ira', phone: '+91 98000-00010', externalId: 'EXT-C' }]);
+      expect(contact('EXT-C').consentStatus).toBe('Opted_In');
+    });
+
+    it('carries a STOP received on the old number', async () => {
+      await seed('Opted_In');
+      (mock.prisma as unknown as { conversation: unknown }).conversation = {
+        findFirst: async () => ({ id: 'conv-stop' }),
+      };
+      await changeNumber();
+      expect(contact('EXT-C').consentStatus).toBe('Opted_Out');
+    });
+  });
+
+  it('keeps externalId and phone matching inside one workspace', async () => {
+    await push(RAW_KEY_T1, [{ name: 'T1 person', phone: '+919800000006', externalId: 'SHARED' }]);
+
+    const res = await push(RAW_KEY_T2, [{ name: 'T2 person', phone: '+919800000006', externalId: 'SHARED' }]);
+
+    expect(res.body.data).toMatchObject({ created: 1, updated: 0 });
+    const shared = mock.contacts.filter((c) => (c as { externalId?: string }).externalId === 'SHARED');
+    expect(shared.map((c) => c.name).sort()).toEqual(['T1 person', 'T2 person']);
+    expect(new Set(shared.map((c) => c.customerId)).size).toBe(2);
   });
 });

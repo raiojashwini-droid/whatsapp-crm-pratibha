@@ -1,3 +1,5 @@
+import { buildTemplateSendComponents, getBodyPlaceholderKeys } from '../templates/templateSend';
+import { WhatsAppDispatchService, readStoredTemplate } from '../whatsapp/whatsappDispatch.service';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { ACTIVE_ROLES, DASHBOARD_TIERS, type ActiveRole, type DashboardTier } from '../../common/constants/roles';
 import { BadRequestError, NotFoundError, QuotaExceededError } from '../../common/errors/AppError';
@@ -25,6 +27,17 @@ export interface ConversationActorContext {
   role: ActiveRole;
   dashboardTier: DashboardTier;
   tenantCustomerId: string | null;
+}
+
+const REPLY_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/** WhatsApp only allows free text within 24 hours of the customer's last message. */
+function assertReplyWindowOpen(conv: { channel: string; lastInboundAt?: Date | null }): void {
+  if (conv.channel !== 'WhatsApp') return;
+  if (conv.lastInboundAt && Date.now() - conv.lastInboundAt.getTime() < REPLY_WINDOW_MS) return;
+  throw new BadRequestError(
+    'The 24-hour reply window is closed. Send an approved template instead.'
+  );
 }
 
 export class ConversationsService {
@@ -562,11 +575,12 @@ export class ConversationsService {
 
   async listMessages(
     conversationId: string,
-    query: z.infer<typeof paginationQuerySchema>,
+    query: z.infer<typeof paginationQuerySchema> & { order?: 'asc' | 'desc' },
     actor: ConversationActorContext
   ) {
     const prisma = this.getPrisma();
     const conv = await this.findScopedConversation(conversationId, actor);
+    const order = query.order ?? 'asc';
     const where: Prisma.MessageWhereInput = {
       customerId: conv.customerId,
       conversationId: conv.id,
@@ -578,7 +592,7 @@ export class ConversationsService {
         where,
         skip,
         take: query.limit,
-        orderBy: [{ providerTimestamp: 'asc' }, { createdAt: 'asc' }],
+        orderBy: [{ providerTimestamp: order }, { createdAt: order }],
         include: {
           senderUser: { select: { id: true, name: true, email: true } },
         },
@@ -606,6 +620,7 @@ export class ConversationsService {
 
     const now = new Date();
     const isNote = dto.isInternalNote || dto.messageType === 'note';
+    if (!isNote) assertReplyWindowOpen(conv);
 
     const createdMsg = await prisma.$transaction(async (tx) => {
       const msg = await tx.message.create({
@@ -667,6 +682,56 @@ export class ConversationsService {
     return createdMsg;
   }
 
+  /** Sends an approved template from the inbox; the only way to message after the 24h window. */
+  async sendTemplate(
+    conversationId: string,
+    dto: { templateId: string; values: Record<string, string> },
+    actor: ConversationActorContext
+  ) {
+    const prisma = this.getPrisma();
+    const conv = await this.findScopedConversation(conversationId, actor);
+    if (conv.channel !== 'WhatsApp') throw new BadRequestError('Templates are a WhatsApp feature');
+    if (conv.optedOut) throw new BadRequestError('Cannot send outbound message to an opted-out contact');
+    if (isWhatsAppUserId(conv.externalContactId)) {
+      throw new BadRequestError('This chat has no phone number, so a template cannot be sent from here');
+    }
+    const template = await prisma.whatsAppTemplate.findFirst({
+      where: { id: dto.templateId, customerId: conv.customerId, deletedAt: null, status: 'Approved' },
+    });
+    if (!template) throw new NotFoundError('Approved template not found');
+
+    const keys = getBodyPlaceholderKeys(template.body);
+    const bodyParameters = keys.map((key) => dto.values[key]?.trim() ?? '');
+    if (bodyParameters.some((value) => !value)) {
+      throw new BadRequestError('Fill in every template variable');
+    }
+    const built = buildTemplateSendComponents({
+      template,
+      bodyParameters,
+      resolveExtra: (key) => dto.values[key],
+    });
+    if (!built.ok) throw new BadRequestError(built.errorReason);
+
+    const dispatch = new WhatsAppDispatchService(this.getPrisma, this.env, this.metaClient);
+    const result = await dispatch.sendDirectMessage({
+      customerId: conv.customerId,
+      phone: conv.externalContactId,
+      type: 'template',
+      body: keys.reduce(
+        (text, key, i) => text.split(`{{${key}}}`).join(bodyParameters[i] ?? ''),
+        template.body
+      ),
+      templateName: template.name,
+      templateLanguage: template.language,
+      templateComponents: built.components,
+      pricingCategory: template.category,
+      note: `Inbox template ${template.name}`,
+    });
+    if (!result.ok) throw new BadRequestError(result.errorReason || 'Template could not be sent');
+    await prisma.conversation.update({ where: { id: conv.id }, data: { aiPaused: true, unreadCount: 0 } });
+    return result;
+  }
+
   async retryMessage(messageId: string, actor: ConversationActorContext) {
     const prisma = this.getPrisma();
     const msg = await prisma.message.findFirst({
@@ -689,9 +754,17 @@ export class ConversationsService {
     // Retry on the real channel of the message (Telegram must not go through WhatsApp or its quota).
     const retryConv = await prisma.conversation.findFirst({
       where: { id: msg.conversationId, customerId: msg.customerId },
-      select: { channel: true },
+      select: { channel: true, lastInboundAt: true },
     });
     const retryChannel = retryConv?.channel ?? 'WhatsApp';
+    // A template is resent as the same template, which is allowed outside the 24h window.
+    const isWaTemplate = retryChannel === 'WhatsApp' && msg.messageType === 'template';
+    if (isWaTemplate && !readStoredTemplate(msg.metadata)) {
+      throw new BadRequestError(
+        'This template message cannot be retried because its template details were not saved. Send the template again.'
+      );
+    }
+    if (retryConv && !isWaTemplate) assertReplyWindowOpen({ ...retryConv, channel: retryChannel });
 
     if (retryChannel === 'WhatsApp') {
       // A retry re-uses the message id, so an existing reservation is never charged twice.

@@ -257,7 +257,24 @@ describe('Instagram comment automation', () => {
     expect(await svc.handleComment(comment({ commentId: 'c2', commenterUsername: 'other', commentCreatedAt: sixDays }))).toBe('replied');
   });
 
-  it('applies the per-commenter 24h guardrail to a different comment from the same person', async () => {
+  it('keeps the cooldown for 7 days unless the person sends a DM', async () => {
+    const first = comment({ commenterId: 'user-1' });
+    expect(await svc.handleComment(first)).toBe('replied');
+    const days = (db.logs[0].guardrailExpiresAt.getTime() - Date.now()) / 86_400_000;
+    expect(Math.round(days)).toBe(7);
+    expect(await svc.handleComment({ ...first, commentId: 'c2' })).toBe('skipped:cooldown');
+
+    await svc.handleDirectMessage({
+      igAccountId: first.igAccountId,
+      senderId: 'user-1',
+      messageId: 'm1',
+      text: 'thanks',
+      timestamp: new Date(Date.now() + 1000),
+    });
+    expect(await svc.handleComment({ ...first, commentId: 'c3' })).toBe('replied');
+  });
+
+  it('applies the per-commenter guardrail to a different comment from the same person', async () => {
     expect(await svc.handleComment(comment())).toBe('replied');
     expect(await svc.handleComment(comment({ commentId: 'c2' }))).toBe('skipped:cooldown');
     expect(await svc.handleComment(comment({ commentId: 'c3', commenterUsername: 'someone_else' }))).toBe('replied');

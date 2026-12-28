@@ -34,6 +34,17 @@ export function createLeadsRouter(options: CreateLeadsRouterOptions = {}): Route
     asyncHandler(controller.bulkImport)
   );
 
+  router.get(
+    '/automation-settings',
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    asyncHandler(controller.getAutomationSettings)
+  );
+  router.put(
+    '/automation-settings',
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    asyncHandler(controller.updateAutomationSettings)
+  );
+
   router.get('/', asyncHandler(controller.list));
   router.post('/', asyncHandler(controller.create));
   router.patch('/:id', asyncHandler(controller.update));

@@ -1,6 +1,23 @@
 import { z } from 'zod';
 import { paginationQuerySchema } from '../../common/utils/pagination';
 
+export const quietHoursQuerySchema = z.object({ customerId: z.string().uuid().optional() });
+
+export const updateQuietHoursDtoSchema = z
+  .object({
+    customerId: z.string().uuid().optional(),
+    enabled: z.boolean(),
+    startHour: z.number().int().min(0).max(23),
+    endHour: z.number().int().min(0).max(23),
+  })
+  .strict()
+  .refine((value) => value.startHour !== value.endHour, {
+    message: 'Start and end hour must be different',
+    path: ['endHour'],
+  });
+
+export type UpdateQuietHoursDto = z.infer<typeof updateQuietHoursDtoSchema>;
+
 export const campaignStatusEnum = z.enum([
   'Draft',
   'Scheduled',

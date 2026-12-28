@@ -23,6 +23,8 @@ export interface AutomationRunJobData {
   scheduledJobId?: string;
   variables?: Record<string, string>;
   workflowResumeNodeId?: string;
+  /** When the workflow started; a later reply stops a lead follow-up. */
+  sequenceStartedAt?: string;
   replyText?: string;
   buttonPayload?: string;
   isTest?: boolean;
@@ -366,7 +368,7 @@ export async function initQueuesAndWorkers(env: AppEnv, logger: Logger): Promise
 
   await sheetsSyncQueue.upsertJobScheduler(
     'scheduled-sheets-sync',
-    { every: 5 * 60 * 1000 },
+    { every: 60 * 1000 },
     { name: 'scheduled-sheets-sync', data: {} }
   );
 

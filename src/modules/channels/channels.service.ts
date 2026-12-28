@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { createTelegramLinkToken, TELEGRAM_LINK_TTL_MS } from '../../common/utils/telegramLinkToken';
 import type { PrismaClient } from '@prisma/client';
 import {
   BadRequestError,
@@ -1154,6 +1155,39 @@ export class ChannelsService {
     });
   }
 
+  /** Personal opt-in link that attaches the Telegram chat to this contact. */
+  async createTelegramContactLink(customerId: string, contactId: string) {
+    const prisma = this.getPrisma();
+    const [contact, account] = await Promise.all([
+      prisma.contact.findFirst({
+        where: { id: contactId, customerId, deletedAt: null },
+        select: { id: true, telegramChatId: true },
+      }),
+      prisma.channelAccount.findFirst({
+        where: { customerId, channelType: 'Telegram', status: 'connected' },
+        select: { phoneOrUsername: true },
+      }),
+    ]);
+    if (!contact) throw new NotFoundError('Contact not found');
+    const bot = account?.phoneOrUsername?.replace(/^@/, '');
+    if (!bot) throw new BadRequestError('Connect a Telegram bot first');
+    const secret = this.env.ENCRYPTION_KEY || this.env.JWT_ACCESS_SECRET;
+    if (!secret) throw new BadRequestError('Link signing secret is not configured');
+
+    const expiresAt = new Date(Date.now() + TELEGRAM_LINK_TTL_MS);
+    const token = createTelegramLinkToken(secret, {
+      customerId,
+      contactId: contact.id,
+      expiresAt,
+      linkedChatId: contact.telegramChatId ?? null,
+    });
+    return {
+      link: `https://t.me/${bot}?start=${token}`,
+      expiresAt,
+      alreadyLinked: Boolean(contact.telegramChatId),
+    };
+  }
+
   async listTelegramSubscribers(customerId: string) {
     const prisma = this.getPrisma();
 
@@ -1185,6 +1219,14 @@ export class ChannelsService {
         take: 1000,
       }),
     ]);
+
+    const linked = await prisma.contact.findMany({
+      where: { customerId, telegramChatId: { not: null }, deletedAt: null },
+      select: { name: true, telegramChatId: true },
+    });
+    const linkedNames = new Map(
+      linked.flatMap((c) => (c.telegramChatId ? [[c.telegramChatId, c.name] as const] : []))
+    );
 
     const contactByChatId = new Map<
       string,
@@ -1232,7 +1274,7 @@ export class ChannelsService {
       const ct = contactByChatId.get(chatId);
       subscribersByChatId.set(chatId, {
         chatId,
-        name: ct?.name || conv.lead?.name || `Telegram User (${chatId})`,
+        name: ct?.name || linkedNames.get(chatId) || conv.lead?.name || `Telegram User (${chatId})`,
         conversationId: conv.id,
         contactId: ct?.id ?? null,
         consentStatus: ct?.consentStatus ?? 'Opted_In',

@@ -1,4 +1,6 @@
+import { MAX_FOLLOW_UP_STEPS } from './leadAutomation';
 import type { Request, Response } from 'express';
+import { z } from 'zod';
 import { UnauthorizedError } from '../../common/errors/AppError';
 import { sendSuccess } from '../../common/responses/apiResponse';
 import {
@@ -12,6 +14,8 @@ import {
   updateLeadDtoSchema,
 } from './leads.dto';
 import type { LeadActorContext, LeadsService } from './leads.service';
+
+const automationSettingsQuerySchema = z.object({ customerId: z.string().uuid().optional() });
 
 function getLeadActor(req: Request): LeadActorContext {
   if (!req.user) {
@@ -29,6 +33,38 @@ function getLeadActor(req: Request): LeadActorContext {
 
 export class LeadsController {
   constructor(private readonly leadsService: LeadsService) {}
+
+  getAutomationSettings = async (req: Request, res: Response): Promise<void> => {
+    const actor = getLeadActor(req);
+    const { customerId } = automationSettingsQuerySchema.parse(req.query);
+    sendSuccess(res, await this.leadsService.getAutomationSettings(customerId, actor));
+  };
+
+  updateAutomationSettings = async (req: Request, res: Response): Promise<void> => {
+    const actor = getLeadActor(req);
+    const { customerId } = automationSettingsQuerySchema.parse(req.query);
+    const { enabled, followUpSteps } = z
+      .object({
+        enabled: z.boolean(),
+        followUpSteps: z
+          .array(
+            z
+              .object({
+                automationId: z.string().uuid(),
+                afterHours: z.coerce.number().int().min(1).max(720),
+              })
+              .strict()
+          )
+          .max(MAX_FOLLOW_UP_STEPS)
+          .optional(),
+      })
+      .strict()
+      .parse(req.body);
+    sendSuccess(
+      res,
+      await this.leadsService.updateAutomationSettings(customerId, enabled, actor, followUpSteps)
+    );
+  };
 
   list = async (req: Request, res: Response): Promise<void> => {
     const actor = getLeadActor(req);

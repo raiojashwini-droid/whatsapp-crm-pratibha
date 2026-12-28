@@ -7,6 +7,7 @@ import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { buildSignatureHeaders } from '../../common/utils/requestSignature';
 import { getPrismaClient } from '../../config/database';
+import { DEFAULT_QUIET_HOURS, DEFAULT_QUIET_TIMEZONE } from '../../common/utils/quietDefaults';
 import { enqueueAutomationJob, type AutomationRunJobData } from '../../queues';
 import { normalizePhoneE164 } from '../ingest/ingest.service';
 import type { WhatsAppDispatchService } from '../whatsapp/whatsappDispatch.service';
@@ -248,6 +249,33 @@ function normalizePhoneVariants(phone: string): string[] {
   return Array.from(variants);
 }
 
+export { DEFAULT_QUIET_HOURS, DEFAULT_QUIET_TIMEZONE };
+/** A deferred job claimed longer ago than this is treated as abandoned (worker crash). */
+const STALE_PROCESSING_JOB_MS = 10 * 60 * 1000;
+
+/** Rule setting wins, then the workspace setting, then the 9 PM - 9 AM default. */
+export function resolveQuietHours(
+  ruleQuietHours: unknown,
+  brandingConfig: unknown
+): { quietHours: unknown; workspaceTimezone: string | null } {
+  const config = (brandingConfig && typeof brandingConfig === 'object' ? brandingConfig : {}) as {
+    timezone?: string;
+    quietHours?: unknown;
+  };
+  const isSet = (value: unknown): boolean =>
+    Boolean(value) &&
+    typeof value === 'object' &&
+    typeof (value as { enabled?: unknown }).enabled === 'boolean';
+  return {
+    quietHours: isSet(ruleQuietHours)
+      ? ruleQuietHours
+      : isSet(config.quietHours)
+      ? config.quietHours
+      : DEFAULT_QUIET_HOURS,
+    workspaceTimezone: isValidTimeZone(config.timezone) ? config.timezone.trim() : null,
+  };
+}
+
 export function isWithinQuietHours(
   quietHours: unknown,
   now: Date = new Date(),
@@ -318,6 +346,66 @@ function renderTemplateText(body: string, variables: Record<string, string>): st
     rendered = rendered.replace(new RegExp(`\\{\\{${k}\\}\\}`, 'gi'), v);
   }
   return rendered;
+}
+
+const APPOINTMENT_REMINDER_EVENTS = new Set(['appointment.reminder', 'appointment.day_reminder']);
+/** A pulled-forward reminder goes this long before quiet hours, so the 60s poller has time. */
+const PRE_QUIET_MARGIN_MS = 10 * 60 * 1000;
+const REMINDER_LOOKAHEAD_MS = 48 * 60 * 60 * 1000;
+
+/** Start of the quiet window that contains `at`. */
+export function computeQuietHoursStartUtc(
+  quietHours: unknown,
+  at: Date,
+  timeZone: string
+): Date {
+  const qh = (quietHours ?? {}) as { startHour?: number; endHour?: number; timezone?: string };
+  const start = typeof qh.startHour === 'number' ? qh.startHour : 21;
+  const end = typeof qh.endHour === 'number' ? qh.endHour : 9;
+  const tz = isValidTimeZone(qh.timezone) ? qh.timezone.trim() : timeZone;
+  const windowEnd = getLocalPartsInTimeZone(
+    computeNextQuietHoursEndUtc(quietHours, at, timeZone),
+    tz
+  );
+  const day = new Date(
+    Date.UTC(windowEnd.year, windowEnd.month - 1, windowEnd.day - (start > end ? 1 : 0))
+  );
+  return zonedLocalToUtc({
+    year: day.getUTCFullYear(),
+    month: day.getUTCMonth() + 1,
+    day: day.getUTCDate(),
+    hour: start,
+    minute: 0,
+    second: 0,
+    timeZone: tz,
+  });
+}
+
+/**
+ * Decides when an appointment reminder may go out so that it never lands after the appointment:
+ * on time, pulled forward to just before quiet hours, or not at all.
+ */
+export function planReminder(params: {
+  sendAt: Date;
+  now: Date;
+  appointmentAt: Date;
+  quietHours: unknown;
+  timeZone: string;
+}): { sendAt: Date } | { skipReason: string } {
+  const { sendAt, now, appointmentAt, quietHours, timeZone } = params;
+  const effective = sendAt > now ? sendAt : now;
+  if (effective >= appointmentAt) {
+    return { skipReason: 'Skipped: appointment time has already passed' };
+  }
+  if (!isWithinQuietHours(quietHours, effective, timeZone)) return { sendAt };
+  const windowEnd = computeNextQuietHoursEndUtc(quietHours, effective, timeZone);
+  if (windowEnd.getTime() + PRE_QUIET_MARGIN_MS < appointmentAt.getTime()) return { sendAt };
+
+  const windowStart = computeQuietHoursStartUtc(quietHours, effective, timeZone);
+  if (now >= windowStart) {
+    return { skipReason: 'Skipped: quiet hours would delay this reminder past the appointment' };
+  }
+  return { sendAt: new Date(Math.max(windowStart.getTime() - PRE_QUIET_MARGIN_MS, now.getTime())) };
 }
 
 export class AutomationsService {
@@ -600,6 +688,7 @@ export class AutomationsService {
     replyText?: string;
     buttonPayload?: string;
     variables?: Record<string, string>;
+    sequenceStartedAt?: string;
     startNodeId?: string;
     isTest: boolean;
   }) {
@@ -680,6 +769,7 @@ export class AutomationsService {
               recipientPhone: normalizedPhone,
               recipientName: params.recipientName,
               workflowResumeNodeId: nextEdge.target,
+              sequenceStartedAt: params.sequenceStartedAt ?? new Date().toISOString(),
               replyText: params.replyText,
               buttonPayload: params.buttonPayload,
               variables: params.variables,
@@ -1295,15 +1385,41 @@ export class AutomationsService {
     }
 
     const now = params.now ?? new Date();
-    const tenantTz = await this.resolveTenantTimeZone(prisma, params.customerId);
-    const effectiveTz = this.resolveRuleTimeZone(automation, tenantTz);
+    const { quietHours, timeZone: effectiveTz } = await this.resolveQuietWindow(
+      prisma,
+      params.customerId,
+      automation
+    );
+
+    if (params.appointmentId && APPOINTMENT_REMINDER_EVENTS.has(params.eventType ?? '')) {
+      const appointmentAt = (
+        await this.resolveAppointmentTimes(prisma, params.customerId, [params.appointmentId])
+      ).get(params.appointmentId);
+      const plan = appointmentAt
+        ? planReminder({ sendAt: now, now, appointmentAt, quietHours, timeZone: effectiveTz })
+        : null;
+      if (plan && 'skipReason' in plan) {
+        await prisma.automationExecution.create({
+          data: {
+            customerId: params.customerId,
+            automationId: automation.id,
+            recipientName: params.recipientName,
+            recipientPhone: params.recipientPhone,
+            status: 'Skipped',
+            reason: plan.skipReason,
+            duplicateKey: null,
+          },
+        });
+        return { status: 'Skipped', reason: plan.skipReason };
+      }
+    }
 
     if (
       params.eventType &&
       !URGENT_TRANSACTIONAL_EVENTS.has(params.eventType) &&
-      isWithinQuietHours(automation.quietHours, now, effectiveTz)
+      isWithinQuietHours(quietHours, now, effectiveTz)
     ) {
-      const deferredFor = computeNextQuietHoursEndUtc(automation.quietHours, now, effectiveTz);
+      const deferredFor = computeNextQuietHoursEndUtc(quietHours, now, effectiveTz);
 
       if (
         params.deferIfQuietHours !== false &&
@@ -1319,32 +1435,35 @@ export class AutomationsService {
               eventType: params.eventType,
               status: 'Pending',
               scheduledFor: deferredFor,
+              appointmentId: params.appointmentId ?? null,
+              invoiceId: params.invoiceId ?? null,
             },
             select: { id: true },
           })
           .catch(() => null);
 
         if (!existingPending) {
-          await prisma.scheduledAutomationJob
-            .create({
-              data: {
-                customerId: params.customerId,
-                automationId: automation.id,
-                appointmentId: params.appointmentId ?? null,
-                invoiceId: params.invoiceId ?? null,
-                contactId: params.contactId ?? null,
-                eventType: params.eventType,
-                recipientName: params.recipientName,
-                recipientPhone: params.recipientPhone,
-                scheduledFor: deferredFor,
-                status: 'Pending',
-                payload: {
-                  ...(params.variables ?? {}),
-                  timezone: effectiveTz,
-                },
+          // Not swallowed: a failed insert here would silently lose the message.
+          await prisma.scheduledAutomationJob.create({
+            data: {
+              customerId: params.customerId,
+              automationId: automation.id,
+              appointmentId: params.appointmentId ?? null,
+              invoiceId: params.invoiceId ?? null,
+              contactId: params.contactId ?? null,
+              eventType: params.eventType,
+              recipientName: params.recipientName,
+              recipientPhone: params.recipientPhone,
+              scheduledFor: deferredFor,
+              status: 'Pending',
+              payload: {
+                ...(params.variables ?? {}),
+                timezone: effectiveTz,
+                // Reused on replay so the same event can never send twice.
+                ...(params.duplicateKey ? { __duplicateKey: params.duplicateKey } : {}),
               },
-            })
-            .catch(() => {});
+            },
+          });
         }
       }
 
@@ -1517,6 +1636,19 @@ export class AutomationsService {
     };
   }
 
+  private async hasRepliedSince(customerId: string, phone: string, since: string): Promise<boolean> {
+    const digits = phone.replace(/\D/g, '');
+    const conversation = await this.getPrisma().conversation?.findFirst?.({
+      where: {
+        customerId,
+        externalContactId: { in: [digits, `+${digits}`] },
+        lastInboundAt: { gt: new Date(since) },
+      },
+      select: { id: true },
+    });
+    return Boolean(conversation);
+  }
+
   async cancelPendingFollowUpsForLead(params: {
     customerId: string;
     phone: string;
@@ -1615,7 +1747,7 @@ export class AutomationsService {
       return { scheduledCount: 0 };
     }
 
-    const effectiveTz = await this.resolveTenantTimeZone(
+    const effectiveTz = await this.resolveAppointmentTimeZone(
       prisma,
       appointment.customerId,
       appointment.timezone
@@ -1812,10 +1944,35 @@ export class AutomationsService {
         typeof automation.conditions === 'object' &&
         'workflowGraph' in automation.conditions
       ) {
+        if (!data.isTest) {
+          const { quietHours, timeZone } = await this.resolveQuietWindow(
+            prisma,
+            data.customerId,
+            automation
+          );
+          const now = new Date();
+          if (isWithinQuietHours(quietHours, now, timeZone)) {
+            const resumeAt = computeNextQuietHoursEndUtc(quietHours, now, timeZone);
+            await enqueueAutomationJob(data, {
+              delayMs: Math.max(1000, resumeAt.getTime() - now.getTime()),
+            });
+            return;
+          }
+        }
         const graph = workflowGraphSchema.parse(
           (automation.conditions as { workflowGraph: unknown }).workflowGraph
         );
+        // Only lead follow-ups stop on reply; reply-driven and appointment flows carry on.
+        const trigger = graph.nodes.find((n) => n.type === 'trigger');
+        if (
+          data.sequenceStartedAt &&
+          FOLLOW_UP_EVENT_TYPES.has(String(trigger?.config?.eventType ?? '')) &&
+          (await this.hasRepliedSince(data.customerId, data.recipientPhone, data.sequenceStartedAt))
+        ) {
+          return;
+        }
         await this.executeWorkflowGraph({
+          sequenceStartedAt: data.sequenceStartedAt,
           automation,
           graph,
           recipientName: data.recipientName,
@@ -1855,7 +2012,182 @@ export class AutomationsService {
     }
   }
 
+  private dueJobsRunning = false;
+
   async processDueScheduledJobs(now: Date = new Date()): Promise<{
+    processedJobs: number;
+    birthdaysTriggered: number;
+  }> {
+    // The poller ticks every minute; a slow run must not overlap the next one.
+    if (this.dueJobsRunning) return { processedJobs: 0, birthdaysTriggered: 0 };
+    this.dueJobsRunning = true;
+    try {
+      return await this.runDueScheduledJobs(now);
+    } finally {
+      this.dueJobsRunning = false;
+    }
+  }
+
+  private async resolveQuietWindow(
+    prisma: PrismaClient,
+    customerId: string,
+    rule: { quietHours?: unknown; schedule?: unknown; conditions?: unknown }
+  ): Promise<{ quietHours: unknown; timeZone: string }> {
+    const customerModel = (prisma as unknown as {
+      customer?: { findFirst?: (args: unknown) => Promise<{ brandingConfig?: unknown } | null> };
+    }).customer;
+    const cust =
+      typeof customerModel?.findFirst === 'function'
+        ? await customerModel
+            .findFirst({ where: { id: customerId }, select: { brandingConfig: true } })
+            .catch(() => null)
+        : null;
+    const { quietHours, workspaceTimezone } = resolveQuietHours(
+      rule.quietHours,
+      cust?.brandingConfig
+    );
+    const ruleTz = this.resolveRuleTimeZone(rule, workspaceTimezone ?? '');
+    const quietTz = (quietHours as { timezone?: string }).timezone;
+    return {
+      quietHours,
+      timeZone: isValidTimeZone(ruleTz)
+        ? ruleTz
+        : isValidTimeZone(quietTz)
+        ? quietTz.trim()
+        : DEFAULT_QUIET_TIMEZONE,
+    };
+  }
+
+  private async resolveAppointmentTimes(
+    prisma: PrismaClient,
+    customerId: string,
+    appointmentIds: string[]
+  ): Promise<Map<string, Date>> {
+    const times = new Map<string, Date>();
+    const model = (prisma as unknown as { appointment?: PrismaClient['appointment'] }).appointment;
+    if (typeof model?.findMany !== 'function' || appointmentIds.length === 0) return times;
+    const rows = await model.findMany({
+      where: { customerId, id: { in: appointmentIds } },
+      select: { id: true, scheduledDate: true, scheduledTime: true, timezone: true },
+    });
+    for (const row of rows) {
+      const zone = await this.resolveAppointmentTimeZone(prisma, customerId, row.timezone);
+      const at = parseAppointmentDateTime(row.scheduledDate, row.scheduledTime, zone);
+      if (at) times.set(row.id, at);
+    }
+    return times;
+  }
+
+  private async resolveAppointmentTimeZone(
+    prisma: PrismaClient,
+    customerId: string,
+    preferred?: string | null
+  ): Promise<string> {
+    if (isValidTimeZone(preferred)) return preferred.trim();
+    const customerModel = (prisma as unknown as {
+      customer?: { findFirst?: (args: unknown) => Promise<{ brandingConfig?: unknown } | null> };
+    }).customer;
+    const cust =
+      typeof customerModel?.findFirst === 'function'
+        ? await customerModel
+            .findFirst({ where: { id: customerId }, select: { brandingConfig: true } })
+            .catch(() => null)
+        : null;
+    const configured = (cust?.brandingConfig as { timezone?: string } | null | undefined)?.timezone;
+    return isValidTimeZone(configured) ? configured.trim() : DEFAULT_QUIET_TIMEZONE;
+  }
+
+  /**
+   * Runs before quiet hours begin: pending reminders that would otherwise be held past their
+   * appointment are moved ahead of the window.
+   */
+  private async pullForwardAppointmentReminders(prisma: PrismaClient, now: Date): Promise<void> {
+    const jobs = await prisma.scheduledAutomationJob.findMany({
+      where: {
+        status: 'Pending',
+        eventType: { in: [...APPOINTMENT_REMINDER_EVENTS] },
+        scheduledFor: { gt: now, lte: new Date(now.getTime() + REMINDER_LOOKAHEAD_MS) },
+      },
+      orderBy: { scheduledFor: 'asc' },
+    });
+
+    for (const job of jobs) {
+      if (!job.appointmentId) continue;
+      const appointmentAt = (
+        await this.resolveAppointmentTimes(prisma, job.customerId, [job.appointmentId])
+      ).get(job.appointmentId);
+      if (!appointmentAt) continue;
+
+      const active = await prisma.automation.findMany({
+        where: { customerId: job.customerId, status: 'Active', deletedAt: null },
+      });
+      const rules = active.filter((rule) =>
+        job.automationId
+          ? rule.id === job.automationId
+          : this.matchesEvent(rule, job.eventType as AutomationEventType)
+      );
+
+      const plans: Array<{ ruleId: string; sendAt: Date; moved: boolean }> = [];
+      for (const rule of rules) {
+        const { quietHours, timeZone } = await this.resolveQuietWindow(prisma, job.customerId, rule);
+        const plan = planReminder({
+          sendAt: job.scheduledFor,
+          now,
+          appointmentAt,
+          quietHours,
+          timeZone,
+        });
+        // A reminder that can only be skipped keeps its time and is logged when it comes due.
+        const sendAt = 'sendAt' in plan ? plan.sendAt : job.scheduledFor;
+        plans.push({ ruleId: rule.id, sendAt, moved: sendAt < job.scheduledFor });
+      }
+      if (!plans.some((plan) => plan.moved)) continue;
+
+      const claimed = await prisma.scheduledAutomationJob.updateMany({
+        where: { id: job.id, status: 'Pending' },
+        data: { status: 'Processing' },
+      });
+      if (claimed.count === 0) continue;
+
+      if (job.automationId) {
+        await prisma.scheduledAutomationJob.update({
+          where: { id: job.id },
+          data: { status: 'Pending', scheduledFor: plans[0]!.sendAt },
+        });
+        continue;
+      }
+
+      // Rules can have different quiet hours, so each one gets its own job.
+      const payload = (job.payload ?? {}) as Record<string, string>;
+      for (const plan of plans) {
+        await prisma.scheduledAutomationJob.create({
+          data: {
+            customerId: job.customerId,
+            automationId: plan.ruleId,
+            appointmentId: job.appointmentId,
+            contactId: job.contactId,
+            eventType: job.eventType,
+            recipientName: job.recipientName,
+            recipientPhone: job.recipientPhone,
+            scheduledFor: plan.sendAt,
+            status: 'Pending',
+            payload: {
+              ...payload,
+              __duplicateKey: `${plan.ruleId}:${job.eventType}:${job.appointmentId}:${job.scheduledFor
+                .toISOString()
+                .slice(0, 13)}`,
+            },
+          },
+        });
+      }
+      await prisma.scheduledAutomationJob.update({
+        where: { id: job.id },
+        data: { status: 'Skipped', cancelReason: 'Moved ahead of quiet hours', executedAt: new Date() },
+      });
+    }
+  }
+
+  private async runDueScheduledJobs(now: Date): Promise<{
     processedJobs: number;
     birthdaysTriggered: number;
   }> {
@@ -1867,6 +2199,23 @@ export class AutomationsService {
       typeof (prisma as unknown as { scheduledAutomationJob?: unknown }).scheduledAutomationJob ===
       'object'
     ) {
+      // Release jobs abandoned mid-run so they are not stuck in Processing forever.
+      if (
+        typeof (prisma.scheduledAutomationJob as unknown as { updateMany?: unknown })
+          .updateMany === 'function'
+      ) {
+        await prisma.scheduledAutomationJob.updateMany({
+          where: {
+            status: 'Processing',
+            updatedAt: { lt: new Date(Date.now() - STALE_PROCESSING_JOB_MS) },
+          },
+          data: { status: 'Pending' },
+        });
+      }
+
+      // A failure here must not stop the jobs that are already due.
+      await this.pullForwardAppointmentReminders(prisma, now).catch(() => {});
+
       const dueJobs = await prisma.scheduledAutomationJob.findMany({
         where: {
           status: 'Pending',
@@ -1893,50 +2242,70 @@ export class AutomationsService {
             ? (job.payload as Record<string, string>)
             : {};
 
-        const summary = await this.fireEventTrigger({
-          customerId: job.customerId,
-          eventType: job.eventType,
-          recipientName: job.recipientName,
-          recipientPhone: job.recipientPhone,
-          appointmentId: job.appointmentId ?? undefined,
-          invoiceId: job.invoiceId ?? undefined,
-          contactId: job.contactId ?? undefined,
-          now,
-          deferIfQuietHours: false,
-          duplicateKey: `${job.eventType}:${job.appointmentId || job.invoiceId || job.id}:${job.scheduledFor
-            .toISOString()
-            .slice(0, 13)}`,
-          variables: {
+        try {
+          const variables = {
+            ...Object.fromEntries(
+              Object.entries(payloadObj).filter(
+                ([key, value]) => !key.startsWith('__') && typeof value === 'string'
+              )
+            ),
             name: job.recipientName,
-            date: payloadObj.scheduledDate || '',
-            time: payloadObj.scheduledTime || '',
+            date: payloadObj.scheduledDate || payloadObj.date || '',
+            time: payloadObj.scheduledTime || payloadObj.time || '',
             appointmentType: payloadObj.appointmentType || '',
-          },
-        });
+          };
+          const base = {
+            customerId: job.customerId,
+            eventType: job.eventType,
+            recipientName: job.recipientName,
+            recipientPhone: job.recipientPhone,
+            appointmentId: job.appointmentId ?? undefined,
+            invoiceId: job.invoiceId ?? undefined,
+            contactId: job.contactId ?? undefined,
+            now,
+            variables,
+          };
+          const fallbackKey = `${job.eventType}:${job.appointmentId || job.invoiceId || job.id}:${job.scheduledFor
+            .toISOString()
+            .slice(0, 13)}`;
 
-        if (summary.deferredFor && summary.executed === 0) {
+          let status: string;
+          let skipReason: string | undefined;
+          let deferredFor: Date | undefined;
+          if (job.automationId) {
+            // A job deferred for one rule replays that rule only.
+            const result = await this.executeAutomationForRecipient({
+              ...base,
+              automationId: job.automationId,
+              duplicateKey: payloadObj.__duplicateKey || `${job.automationId}:${fallbackKey}`,
+              deferIfQuietHours: false,
+            });
+            deferredFor = result.deferredFor;
+            status = result.status === 'Success' ? 'Executed' : result.status;
+            if (result.status === 'Skipped' && !deferredFor) skipReason = result.reason;
+          } else {
+            // Event-level job: any rule still in quiet hours gets its own deferred job.
+            const summary = await this.fireEventTrigger({ ...base, duplicateKey: fallbackKey });
+            status = summary.executed > 0 ? 'Executed' : summary.failed > 0 ? 'Failed' : 'Skipped';
+          }
+
           await prisma.scheduledAutomationJob.update({
             where: { id: job.id },
-            data: {
-              status: 'Pending',
-              scheduledFor: summary.deferredFor,
-            },
+            data: deferredFor
+              ? { status: 'Pending', scheduledFor: deferredFor }
+              : {
+                  status,
+                  executedAt: new Date(),
+                  ...(skipReason ? { cancelReason: skipReason.slice(0, 255) } : {}),
+                },
           });
-        } else {
-          await prisma.scheduledAutomationJob.update({
-            where: { id: job.id },
-            data: {
-              status:
-                summary.executed > 0
-                  ? 'Executed'
-                  : summary.failed > 0
-                  ? 'Failed'
-                  : 'Skipped',
-              executedAt: new Date(),
-            },
-          });
+          processedJobs += 1;
+        } catch {
+          // Leave the job due so the next tick retries it.
+          await prisma.scheduledAutomationJob
+            .update({ where: { id: job.id }, data: { status: 'Pending' } })
+            .catch(() => {});
         }
-        processedJobs += 1;
       }
     }
 

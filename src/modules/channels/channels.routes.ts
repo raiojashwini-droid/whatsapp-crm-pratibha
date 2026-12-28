@@ -118,6 +118,11 @@ export function createChannelsRouter(options: CreateChannelsRouterOptions = {}):
     asyncHandler(controller.disconnectTelegram)
   );
   router.get('/telegram/subscribers', asyncHandler(controller.listTelegramSubscribers));
+  router.get(
+    '/telegram/contact-link',
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    asyncHandler(controller.createTelegramContactLink)
+  );
 
   return router;
 }

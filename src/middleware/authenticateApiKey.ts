@@ -4,6 +4,7 @@ import { ForbiddenError, SubscriptionExpiredError, UnauthorizedError } from '../
 import { getPrismaClient } from '../config/database';
 import { isSubscriptionExpired } from '../modules/subscriptions/subscription.utils';
 import { getEnv, type AppEnv } from '../config/env';
+import { keyHasScope, licenseBlockReason } from '../modules/ingest/apiKeyAccess';
 import { enforceInboundSignature, hashApiKey } from '../modules/ingest/ingest.service';
 
 export interface ApiKeyContext {
@@ -55,6 +56,7 @@ export function createAuthenticateApiKey(
           revokedAt: true,
           signingSecretEncrypted: true,
           signatureRequired: true,
+          scopes: true,
         },
       });
 
@@ -70,7 +72,7 @@ export function createAuthenticateApiKey(
         }),
         prisma.integrationLicense.findUnique({
           where: { customerId: keyRecord.customerId },
-          select: { id: true, status: true },
+          select: { id: true, status: true, expiresAt: true },
         }),
       ]);
 
@@ -84,8 +86,14 @@ export function createAuthenticateApiKey(
         return;
       }
 
-      if (!license || license.status !== 'Active') {
-        next(new ForbiddenError('External integration license is inactive or revoked'));
+      const blocked = licenseBlockReason(license);
+      if (blocked) {
+        next(new ForbiddenError(blocked));
+        return;
+      }
+
+      if (!keyHasScope(keyRecord.scopes, 'contacts:write')) {
+        next(new ForbiddenError('This API key does not have the contacts:write scope'));
         return;
       }
 

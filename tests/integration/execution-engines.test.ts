@@ -883,6 +883,8 @@ describe('Execution Engines Integration (WhatsApp, Wallet, OpenAI, Automations, 
       .send({
         name: 'ClinicDesk Prod Key',
         integrationId: '81000000-0000-4000-8000-000000000001',
+        // this flow sends unsigned events, which a new key has to opt into
+        signatureRequired: false,
       });
 
     expect(keyRes.status).toBe(201);

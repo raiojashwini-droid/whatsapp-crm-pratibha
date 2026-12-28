@@ -11,8 +11,8 @@ import { normalizeBusinessPhoneDigits, renderReplyWithWhatsAppLink } from './wha
 export const PRIVATE_REPLY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 /** Standard Instagram messaging window: 24h after the user's last message. */
 export const DM_WINDOW_MS = 24 * 60 * 60 * 1000;
-/** Existing per-commenter cooldown so one person cannot trigger a reply storm. */
-export const COMMENTER_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+/** One private reply per commenter in 7 days; a DM from them ends the wait early. */
+export const COMMENTER_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
 const PROCESSING_STALE_MS = 10 * 60 * 1000;
 export const MAX_EVENT_ATTEMPTS = 5;
 
@@ -196,6 +196,7 @@ export class InstagramService {
     eventType: 'comment' | 'dm';
     ruleId: string;
     actor: string;
+    commenterId?: string;
     postId?: string | null;
     keyword: string;
   }): Promise<{ id: string; publicReplyId: string | null; attempts: number } | null> {
@@ -206,6 +207,7 @@ export class InstagramService {
           customerId: params.customerId,
           ruleId: params.ruleId,
           commenter: clip(params.actor),
+          commenterId: params.commenterId ? clip(params.commenterId) : null,
           postId: params.postId ?? null,
           keyword: clip(params.keyword),
           status: 'Processing',
@@ -290,6 +292,7 @@ export class InstagramService {
       eventType: 'comment',
       ruleId: rule.id,
       actor: commenter,
+      commenterId: evt.commenterId,
       postId: evt.mediaId,
       keyword: rule.keyword,
     });
@@ -315,7 +318,7 @@ export class InstagramService {
       select: { id: true },
     });
     if (cooldown) {
-      await this.finish(claim.id, 'Skipped (24h Guardrail)');
+      await this.finish(claim.id, 'Skipped (7-day Guardrail)');
       return 'skipped:cooldown';
     }
 
@@ -361,7 +364,6 @@ export class InstagramService {
 
   async handleDirectMessage(evt: InstagramMessageEvent): Promise<InstagramOutcome> {
     const prisma = this.getPrisma();
-    if (evt.unsupported || !evt.text || !evt.text.trim()) return 'ignored'; // stickers, media-only, etc.
     if (evt.senderId === evt.igAccountId) return 'ignored';
 
     const ws = await this.resolveWorkspaceByInstagramAccount(evt.igAccountId);
@@ -369,6 +371,19 @@ export class InstagramService {
       this.logger.warn({ igAccountId: evt.igAccountId }, 'No active Meta Page/IG account matched messaging webhook');
       return 'ignored';
     }
+
+    // Any message from the person, stickers included, means they responded: lift their cooldown.
+    // Cooldowns that started after this message was sent (late webhook) are left alone.
+    await prisma.instagramCommentLog.updateMany({
+      where: {
+        customerId: ws.customerId,
+        commenterId: evt.senderId,
+        guardrailExpiresAt: { gt: new Date() },
+        createdAt: { lte: evt.timestamp ?? new Date() },
+      },
+      data: { guardrailExpiresAt: new Date() },
+    });
+    if (evt.unsupported || !evt.text || !evt.text.trim()) return 'ignored'; // stickers, media-only, etc.
 
     const rules = await prisma.instagramCommentRule.findMany({
       where: { customerId: ws.customerId, enabled: true },

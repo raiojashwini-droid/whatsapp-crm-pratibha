@@ -5,16 +5,41 @@ import type {
   AiProvider,
 } from './aiProvider.interface';
 
+export const DEFAULT_FALLBACK_MODEL = 'gpt-6-luna';
+
+// USD per 1M tokens [input, output]. Other models keep the gpt-4o-mini estimate.
+const MODEL_RATES: Record<string, [number, number]> = { 'gpt-6-luna': [0.1, 0.5] };
+const DEFAULT_RATES: [number, number] = [0.15, 0.6];
+
+/** The main model is unreachable (timeout, network, overload, removed), as opposed to a bad request or key. */
+class ModelUnavailableError extends BadRequestError {}
+
 export class OpenAiProvider implements AiProvider {
   readonly id = 'chatgpt' as const;
 
   constructor(
     private readonly defaultModel: string = 'gpt-4o-mini',
-    private readonly fetchImpl: typeof fetch = fetch
+    private readonly fetchImpl: typeof fetch = fetch,
+    private readonly fallbackModel: string = DEFAULT_FALLBACK_MODEL
   ) {}
 
   async generateCompletion(request: AiCompletionRequest): Promise<AiCompletionResponse> {
     const model = request.model || this.defaultModel;
+    try {
+      return await this.complete(request, model);
+    } catch (err) {
+      // fetch() itself throws on timeout or network failure; those are not AppErrors.
+      const unavailable = err instanceof ModelUnavailableError || !(err instanceof BadRequestError);
+      if (!unavailable || model === this.fallbackModel) throw err;
+      try {
+        return await this.complete(request, this.fallbackModel);
+      } catch {
+        throw err; // same failure as without a fallback
+      }
+    }
+  }
+
+  private async complete(request: AiCompletionRequest, model: string): Promise<AiCompletionResponse> {
     const maxCompletionTokens = request.maxTokens ?? 400;
 
     const sendChatRequest = async (opts: {
@@ -24,6 +49,8 @@ export class OpenAiProvider implements AiProvider {
       const bodyPayload: Record<string, unknown> = {
         model,
         messages: request.messages,
+        // GPT-6 models reason by default, which can use up the whole reply budget.
+        ...(model.startsWith('gpt-6') ? { reasoning_effort: 'none' } : {}),
         ...(opts.useLegacyMaxTokens
           ? { max_tokens: maxCompletionTokens }
           : { max_completion_tokens: maxCompletionTokens }),
@@ -45,7 +72,7 @@ export class OpenAiProvider implements AiProvider {
       const data = (await res.json().catch(() => ({}))) as {
         choices?: Array<{ message?: { content?: string } }>;
         usage?: { prompt_tokens?: number; completion_tokens?: number };
-        error?: { message?: string; param?: string };
+        error?: { message?: string; param?: string; code?: string };
       };
       return { res, data };
     };
@@ -67,7 +94,13 @@ export class OpenAiProvider implements AiProvider {
     }
 
     if (!response.ok) {
-      throw new BadRequestError(
+      const unavailable =
+        response.status === 429 ||
+        response.status === 404 ||
+        response.status >= 500 ||
+        payload?.error?.code === 'model_not_found';
+      const ErrorType = unavailable ? ModelUnavailableError : BadRequestError;
+      throw new ErrorType(
         payload?.error?.message || `OpenAI API request failed (${response.status})`
       );
     }
@@ -79,9 +112,9 @@ export class OpenAiProvider implements AiProvider {
 
     const promptTokens = payload.usage?.prompt_tokens ?? 0;
     const completionTokens = payload.usage?.completion_tokens ?? 0;
-    // Conservative gpt-4o-mini rate estimate: $0.15/1M input + $0.60/1M output
+    const [inputRate, outputRate] = MODEL_RATES[model] ?? DEFAULT_RATES;
     const estimatedCostUsd = Number(
-      ((promptTokens * 0.00000015) + (completionTokens * 0.0000006)).toFixed(4)
+      ((promptTokens * inputRate + completionTokens * outputRate) / 1_000_000).toFixed(4)
     );
 
     return {

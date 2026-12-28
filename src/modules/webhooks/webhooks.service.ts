@@ -1,3 +1,8 @@
+import { applyNewLeadSettings, type NewLead } from '../leads/leadAutomation';
+import {
+  parseTelegramLinkToken,
+  verifyTelegramLinkToken,
+} from '../../common/utils/telegramLinkToken';
 import crypto from 'node:crypto';
 import type { Prisma, PrismaClient, TemplateCategory, TemplateStatus } from '@prisma/client';
 import { z } from 'zod';
@@ -360,7 +365,80 @@ function extractWhatsAppMessageContent(msg: MetaWhatsAppRawMessage): {
   };
 }
 
+interface LinkedContact {
+  id: string;
+  channel: string;
+  leadId: string | null;
+  telegramChatId: string | null;
+}
+
+const LINKED_CONTACT_SELECT = { id: true, channel: true, leadId: true, telegramChatId: true } as const;
+
 export class WebhooksService {
+  private async findLinkedContact(customerId: string, chatId: string): Promise<LinkedContact | null> {
+    const contact = await this.getPrisma().contact.findFirst({
+      where: { customerId, telegramChatId: chatId, deletedAt: null },
+      select: LINKED_CONTACT_SELECT,
+    });
+    return contact?.telegramChatId === chatId ? contact : null;
+  }
+
+  private async resolveTelegramLinkContact(
+    customerId: string,
+    token: string,
+    chatId: string
+  ): Promise<LinkedContact | null> {
+    const parsed = parseTelegramLinkToken(token);
+    const secret = this.env.ENCRYPTION_KEY || this.env.JWT_ACCESS_SECRET;
+    if (!parsed || !secret) return null;
+    const contact = await this.getPrisma().contact.findFirst({
+      where: { id: parsed.contactId, customerId, deletedAt: null },
+      select: LINKED_CONTACT_SELECT,
+    });
+    if (!contact) return null;
+    const linkedNow = contact.telegramChatId ?? null;
+    const valid =
+      verifyTelegramLinkToken(secret, token, { customerId, linkedChatId: linkedNow }) ||
+      // the same person tapping their first-time link again
+      (linkedNow === chatId &&
+        verifyTelegramLinkToken(secret, token, { customerId, linkedChatId: null }));
+    return valid ? contact : null;
+  }
+
+  private async linkTelegramChat(
+    customerId: string,
+    contact: LinkedContact,
+    chatId: string,
+    now: Date
+  ): Promise<void> {
+    const prisma = this.getPrisma();
+    // One chat belongs to one contact.
+    await prisma.contact.updateMany({
+      where: { customerId, telegramChatId: chatId, id: { not: contact.id } },
+      data: { telegramChatId: null },
+    });
+    await prisma.contact.update({ where: { id: contact.id }, data: { telegramChatId: chatId } });
+
+    // Retire the placeholder made if this chat wrote in before using the link. One that was
+    // added to a group is kept, so group broadcasts do not change silently.
+    const placeholder = await prisma.contact.findFirst({
+      where: {
+        customerId,
+        channel: 'Telegram',
+        source: 'Telegram',
+        phone: { in: [`tg:${chatId}`.slice(0, 32), chatId] },
+        id: { not: contact.id },
+        deletedAt: null,
+        groupMemberships: { none: {} },
+      },
+      select: { id: true },
+    });
+    if (placeholder && placeholder.id !== contact.id) {
+      await prisma.contact.update({ where: { id: placeholder.id }, data: { deletedAt: now } });
+    }
+  }
+
+
   private onInboundMessage?: (payload: InboundMessageHookPayload) => Promise<void>;
   private onInboundTelegramMessage?: (payload: InboundTelegramMessageHookPayload) => Promise<void>;
   private onInboundReply?: (payload: { customerId: string; phone: string }) => Promise<void>;
@@ -1252,6 +1330,8 @@ export class WebhooksService {
               }
             }
 
+            // LD-4: handled after the reply hook below, so this message does not cancel it
+            let newAdLead: NewLead | null = null;
             if (fromPhone && msg.referral && (msg.referral.ctwa_clid || msg.referral.source_id || msg.referral.source_url)) {
               const digits = fromPhone.replace(/\D/g, '');
               const normalizedPhone = digits ? `+${digits}` : fromPhone;
@@ -1283,6 +1363,7 @@ export class WebhooksService {
                   },
                   'merge_preserve'
                 ).catch(() => null);
+                if (upsertedLead?.leadCreated) newAdLead = upsertedLead.lead;
 
                 if (
                   upsertedLead?.lead?.id &&
@@ -1353,6 +1434,9 @@ export class WebhooksService {
                 customerId: channelAccount.customerId,
                 phone: fromPhone,
               }).catch(() => {});
+            }
+            if (newAdLead) {
+              await applyNewLeadSettings(prisma, newAdLead, { source: 'Click-to-WhatsApp' });
             }
 
             if (
@@ -2046,7 +2130,16 @@ export class WebhooksService {
           const startMatch = text.match(/^\/start(?:@[A-Za-z0-9_]+)?(?:\s+(\S+))?/i);
           const startParam = startMatch?.[1]?.trim() ?? '';
           let isInvalidOptInPayload = false;
-          if (/^optin_/i.test(startParam)) {
+          // Personal link for an existing contact: accepted only for this workspace and unused.
+          let linkContact: LinkedContact | null = null;
+          if (startParam.startsWith('c_')) {
+            linkContact = await this.resolveTelegramLinkContact(
+              channelAccount.customerId,
+              startParam,
+              chatId
+            );
+            if (!linkContact) isInvalidOptInPayload = true;
+          } else if (/^optin_/i.test(startParam)) {
             const payloadCustomerId = startParam.slice('optin_'.length);
             const isValidUuid = z.string().uuid().safeParse(payloadCustomerId).success;
             if (!isValidUuid || payloadCustomerId !== channelAccount.customerId) {
@@ -2071,6 +2164,7 @@ export class WebhooksService {
                 },
               },
               update: {
+                ...(linkContact?.leadId ? { leadId: linkContact.leadId } : {}),
                 channelAccountId: channelAccount.id,
                 optedOut: false,
                 lastInboundAt: now,
@@ -2079,6 +2173,7 @@ export class WebhooksService {
                 deletedAt: null, // a new message brings a deleted chat back to the inbox
               },
               create: {
+                ...(linkContact?.leadId ? { leadId: linkContact.leadId } : {}),
                 customerId: channelAccount.customerId,
                 channelAccountId: channelAccount.id,
                 channel: 'Telegram',
@@ -2090,17 +2185,34 @@ export class WebhooksService {
               },
             });
 
-            const existingContact = await prisma.contact.findFirst({
-              where: {
-                customerId: channelAccount.customerId,
-                channel: 'Telegram',
-                phone: { in: [tgPhone, chatId] },
-                deletedAt: null,
-              },
-              select: { id: true },
-            });
+            if (linkContact) {
+              await this.linkTelegramChat(channelAccount.customerId, linkContact, chatId, now);
+            }
 
-            if (existingContact) {
+            const linked =
+              linkContact ?? (await this.findLinkedContact(channelAccount.customerId, chatId));
+            const existingContact = linked
+              ? null
+              : await prisma.contact.findFirst({
+                  where: {
+                    customerId: channelAccount.customerId,
+                    channel: 'Telegram',
+                    phone: { in: [tgPhone, chatId] },
+                    deletedAt: null,
+                  },
+                  select: { id: true },
+                });
+
+            if (linked) {
+              // The CRM contact keeps its name and WhatsApp consent.
+              await prisma.contact.update({
+                where: { id: linked.id },
+                data: {
+                  lastContactedAt: now,
+                  ...(linked.channel === 'Telegram' ? { consentStatus: 'Opted_In' as const } : {}),
+                },
+              });
+            } else if (existingContact) {
               await prisma.contact.update({
                 where: { id: existingContact.id },
                 data: {
@@ -2163,17 +2275,25 @@ export class WebhooksService {
             },
           });
 
-          const existingContact = await prisma.contact.findFirst({
-            where: {
-              customerId: channelAccount.customerId,
-              channel: 'Telegram',
-              phone: { in: [tgPhone, chatId] },
-              deletedAt: null,
-            },
-            select: { id: true },
-          });
+          const linked = await this.findLinkedContact(channelAccount.customerId, chatId);
+          const existingContact = linked
+            ? null
+            : await prisma.contact.findFirst({
+                where: {
+                  customerId: channelAccount.customerId,
+                  channel: 'Telegram',
+                  phone: { in: [tgPhone, chatId] },
+                  deletedAt: null,
+                },
+                select: { id: true },
+              });
 
-          if (existingContact) {
+          if (linked) {
+            await prisma.contact.update({
+              where: { id: linked.id },
+              data: { lastContactedAt: now },
+            });
+          } else if (existingContact) {
             await prisma.contact.update({
               where: { id: existingContact.id },
               data: {

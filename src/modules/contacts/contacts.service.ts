@@ -2,6 +2,7 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 import { ACTIVE_ROLES, DASHBOARD_TIERS, type ActiveRole, type DashboardTier } from '../../common/constants/roles';
 import { BadRequestError, ConflictError, NotFoundError } from '../../common/errors/AppError';
 import { buildCsv } from '../../common/utils/csv';
+import { GOOGLE_DATA_SOURCES } from '../../common/constants/googleData';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { getPrismaClient } from '../../config/database';
 import { normalizePhoneE164 } from '../ingest/ingest.service';
@@ -329,7 +330,15 @@ export class ContactsService {
     const prisma = this.getPrisma();
     const where = this.buildScopedWhere(query, actor);
     const contacts = await prisma.contact.findMany({
-      where,
+      // LF-3: skip Google-sourced contacts. A contact with no source follows its linked lead;
+      // one with its own source is our data and exports as before.
+      where: {
+        AND: [
+          where,
+          { OR: [{ source: null }, { source: { notIn: GOOGLE_DATA_SOURCES } }] },
+          { NOT: { AND: [{ source: null }, { lead: { is: { source: { in: GOOGLE_DATA_SOURCES } } } }] } },
+        ],
+      },
       orderBy: { createdAt: 'desc' },
       take: 5000,
     });

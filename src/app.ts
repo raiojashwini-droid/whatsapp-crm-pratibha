@@ -97,6 +97,11 @@ export function createApp(options: CreateAppOptions = {}): Express {
     })
   );
   app.use(cookieParser());
+  // File uploads arrive as base64 JSON (16 MB files); everything else keeps the 2 MB limit.
+  app.use(
+    [`${env.API_PREFIX}/conversations/media`, `${env.API_PREFIX}/templates/media-sample`],
+    express.json({ limit: '23mb' })
+  );
   app.use(
     express.json({
       limit: '2mb',

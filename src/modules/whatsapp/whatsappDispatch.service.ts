@@ -1,4 +1,4 @@
-import type { PricingCategory, PrismaClient } from '@prisma/client';
+import type { Prisma, PricingCategory, PrismaClient } from '@prisma/client';
 import {
   MetaGraphClient,
   MetaGraphError,
@@ -49,6 +49,19 @@ export interface DispatchQueuedOptions {
 }
 
 const RETRYABLE_META_ERROR_CODES = new Set([1, 2, 4, 17, 613, 130429, 131048, 131056]);
+
+/** What a template message was sent with, so a retry can send the same template again. */
+export function readStoredTemplate(metadata: unknown): {
+  name: string;
+  language?: string;
+  components?: SendDirectWhatsAppParams['templateComponents'];
+  category?: PricingCategory;
+} | null {
+  const stored = (metadata as { template?: { name?: unknown } } | null | undefined)?.template;
+  return stored && typeof stored.name === 'string' && stored.name
+    ? (stored as ReturnType<typeof readStoredTemplate>)
+    : null;
+}
 
 export function isRetryableMetaError(err: unknown): boolean {
   if (err instanceof MetaGraphError) {
@@ -197,8 +210,9 @@ export class WhatsAppDispatchService {
       return;
     }
 
+    const template = msg.messageType === 'template' ? readStoredTemplate(msg.metadata) : null;
     const pricingCategory: PricingCategory =
-      msg.messageType === 'template' ? 'Utility' : 'Service';
+      template?.category ?? (msg.messageType === 'template' ? 'Utility' : 'Service');
     const chargeKey = `wa_msg_${msg.id}`;
 
     const deduction = await this.walletService.deductForMessage({
@@ -220,8 +234,9 @@ export class WhatsAppDispatchService {
     }
 
     try {
-      const msgType =
-        msg.messageType === 'image' || msg.messageType === 'document'
+      const msgType = template
+        ? 'template'
+        : msg.messageType === 'image' || msg.messageType === 'document'
           ? msg.messageType
           : 'text';
 
@@ -233,6 +248,13 @@ export class WhatsAppDispatchService {
         type: msgType,
         body: msg.body,
         mediaUrl: msg.mediaUrl,
+        ...(template
+          ? {
+              templateName: template.name,
+              templateLanguage: template.language,
+              templateComponents: template.components,
+            }
+          : {}),
       });
 
       const updated = await prisma.message.update({
@@ -336,6 +358,9 @@ export class WhatsAppDispatchService {
       },
     });
 
+    const category: PricingCategory =
+      params.pricingCategory ?? (params.type === 'template' ? 'Marketing' : 'Service');
+
     const msgRecord = await prisma.message.create({
       data: {
         customerId: params.customerId,
@@ -346,6 +371,18 @@ export class WhatsAppDispatchService {
         body: params.body,
         providerTimestamp: now,
         status: 'queued',
+        ...(params.type === 'template'
+          ? {
+              metadata: {
+                template: {
+                  name: params.templateName,
+                  language: params.templateLanguage,
+                  components: params.templateComponents ?? [],
+                  category,
+                },
+              } as Prisma.InputJsonValue,
+            }
+          : {}),
       },
     });
 
@@ -389,8 +426,6 @@ export class WhatsAppDispatchService {
       };
     }
 
-    const category: PricingCategory =
-      params.pricingCategory ?? (params.type === 'template' ? 'Marketing' : 'Service');
     const chargeKey = `wa_msg_${msgRecord.id}`;
 
     const deduction = await this.walletService.deductForMessage({

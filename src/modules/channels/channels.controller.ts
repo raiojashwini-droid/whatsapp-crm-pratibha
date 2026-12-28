@@ -1,4 +1,5 @@
 import type { Request, Response } from 'express';
+import { z } from 'zod';
 import { ForbiddenError, UnauthorizedError } from '../../common/errors/AppError';
 import { sendSuccess } from '../../common/responses/apiResponse';
 import {
@@ -136,6 +137,12 @@ export class ChannelsController {
       userAgent: req.get('user-agent') ?? undefined,
     });
     sendSuccess(res, channel);
+  };
+
+  createTelegramContactLink = async (req: Request, res: Response): Promise<void> => {
+    const customerId = requireTenant(req);
+    const contactId = z.string().uuid().parse(req.query.contactId);
+    sendSuccess(res, await this.channelsService.createTelegramContactLink(customerId, contactId));
   };
 
   listTelegramSubscribers = async (req: Request, res: Response): Promise<void> => {

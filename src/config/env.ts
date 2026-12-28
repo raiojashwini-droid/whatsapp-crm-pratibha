@@ -53,6 +53,7 @@ export const envSchema = z.object({
   GOOGLE_OAUTH_SUCCESS_REDIRECT_URL: z.string().trim().url().optional(),
   OPENAI_API_KEY: z.string().trim().min(10).optional(),
   OPENAI_MODEL: z.string().trim().min(2).default('gpt-4o-mini'),
+  OPENAI_FALLBACK_MODEL: z.string().trim().min(2).default('gpt-6-luna'),
   RAZORPAY_KEY_ID: z.string().trim().min(6).optional(),
   RAZORPAY_KEY_SECRET: z.string().trim().min(8).optional(),
   RAZORPAY_WEBHOOK_SECRET: z.string().trim().min(8).optional(),

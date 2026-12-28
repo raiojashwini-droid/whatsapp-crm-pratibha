@@ -496,6 +496,7 @@ model Contact {
   leadId            String?       @db.Uuid
   assignedTo        String?       @db.Uuid
   externalId        String?       @db.VarChar(128)
+  telegramChatId    String?       @db.VarChar(64)
   companyName       String?       @db.VarChar(191)
   name              String        @db.VarChar(191)
   phone             String        @db.VarChar(32)
@@ -528,6 +529,7 @@ model Contact {
   @@index([customerId, phone])
   @@index([customerId, email])
   @@index([customerId, externalId])
+  @@index([customerId, telegramChatId])
   @@index([customerId, deletedAt])
 }
 
@@ -1247,6 +1249,7 @@ model InstagramCommentLog {
   customerId         String    @db.Uuid
   ruleId             String?   @db.Uuid
   commenter          String    @db.VarChar(128)
+  commenterId        String?   @db.VarChar(128)
   postId             String?   @db.VarChar(128)
   keyword            String    @db.VarChar(128)
   status             String    @db.VarChar(128)
@@ -1369,6 +1372,8 @@ model WorkspaceApiKey {
   signingSecretEncrypted String?  @db.Text
   /// INT-2: when true, unsigned requests for this key are rejected with 401.
   signatureRequired      Boolean  @default(false)
+  /// INT-2: allowed scopes (string array). Null = full access.
+  scopes                 Json?
 
   customer    Customer             @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
   integration ExternalIntegration? @relation(fields: [integrationId], references: [id], onDelete: SetNull, onUpdate: Cascade)

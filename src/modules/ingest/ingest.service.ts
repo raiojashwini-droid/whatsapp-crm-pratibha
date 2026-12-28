@@ -1,4 +1,6 @@
+import { applyNewLeadSettings } from '../leads/leadAutomation';
 import crypto from 'node:crypto';
+import { API_KEY_SCOPES, keyHasScope, licenseBlockReason, EVENT_SIGNING_MARKER, requiresEventSignature } from './apiKeyAccess';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import {
@@ -22,7 +24,9 @@ import { upsertSharedLeadSafe, type LeadAttributionPayload } from '../leads/shar
 
 export const inboundEventTypeEnum = z.enum([
   'customer.upsert',
+  'customer.updated',
   'lead.created',
+  'lead.updated',
   'appointment.booked',
   'appointment.rescheduled',
   'appointment.cancelled',
@@ -47,6 +51,8 @@ export const createWorkspaceApiKeyDtoSchema = z
     enableSigning: z.boolean().optional(),
     /** INT-2: reject unsigned requests for this key (implies enableSigning). */
     signatureRequired: z.boolean().optional(),
+    /** INT-2: omit for full access. */
+    scopes: z.array(z.enum(API_KEY_SCOPES)).min(1).optional(),
   })
   .strict();
 
@@ -80,6 +86,8 @@ export const googleAdsLeadWebhookDtoSchema = z
   })
   .passthrough();
 
+const PUBLIC_FORM_OPT_IN_TEXT = 'I agree to receive WhatsApp messages about my enquiry.';
+
 export const publicLeadDtoSchema = z
   .object({
     name: z.string().trim().min(1).max(191),
@@ -90,6 +98,8 @@ export const publicLeadDtoSchema = z
     message: z.string().trim().max(2000).nullable().optional(),
     source: z.string().trim().min(1).max(64).default('Website'),
     websiteHoneypot: z.string().trim().max(128).optional(),
+    whatsappOptIn: z.boolean().optional(),
+    optInText: z.string().trim().max(255).optional(),
   })
   .strict();
 
@@ -230,15 +240,87 @@ export class IngestService {
 
     const license = await prisma.integrationLicense.findUnique({
       where: { customerId },
-      select: { id: true, status: true },
+      select: { id: true, status: true, expiresAt: true },
     });
-    if (!license || license.status !== 'Active') {
+    if (!license || licenseBlockReason(license)) {
       throw new ForbiddenError(
         'An active external integration license is required to manage or use API keys'
       );
     }
 
     return { customer, license };
+  }
+
+  /** Stores a failed event with its payload so it can be replayed. */
+  private async keepFailedEvent(params: {
+    customerId: string;
+    integrationId: string | null;
+    dto: InboundEventDto;
+    payloadHash: string;
+    err: unknown;
+  }): Promise<void> {
+    const { customerId, dto } = params;
+    const data = {
+      integrationId: params.integrationId,
+      eventType: dto.eventType,
+      status: 'Failed',
+      payloadHash: params.payloadHash,
+      responseSummary: {
+        error: params.err instanceof Error ? params.err.message.slice(0, 500) : 'Inbound event failed',
+        payload: dto,
+      } as unknown as Prisma.InputJsonValue,
+    };
+    try {
+      await this.getPrisma().inboundEventReceipt.upsert({
+        where: { customerId_externalEventId: { customerId, externalEventId: dto.externalEventId } },
+        create: { customerId, externalEventId: dto.externalEventId, ...data },
+        update: data,
+      });
+    } catch {
+      // the original error is what the caller must see
+    }
+  }
+
+  async listFailedEvents(customerId: string) {
+    const rows = await this.getPrisma().inboundEventReceipt.findMany({
+      where: { customerId, status: 'Failed' },
+      orderBy: { createdAt: 'desc' },
+      take: 50,
+    });
+    return rows.map((row) => ({
+      id: row.id,
+      externalEventId: row.externalEventId,
+      eventType: row.eventType,
+      error: (row.responseSummary as { error?: string } | null)?.error ?? null,
+      createdAt: row.createdAt,
+    }));
+  }
+
+  async replayFailedEvent(customerId: string, receiptId: string) {
+    await this.ensureActiveWorkspaceAndLicense(customerId);
+    const row = await this.getPrisma().inboundEventReceipt.findFirst({
+      where: { id: receiptId, customerId, status: 'Failed' },
+    });
+    const payload = (row?.responseSummary as { payload?: unknown } | null)?.payload;
+    if (!row || !payload) throw new NotFoundError('Failed event not found');
+    return this.processInboundEvent({
+      customerId,
+      integrationId: row.integrationId,
+      dto: inboundEventDtoSchema.parse(payload),
+    });
+  }
+
+  /** Scope and license check for a key that already authenticated. */
+  async assertKeyMayPushEvents(key: { customerId: string; scopes?: unknown }): Promise<void> {
+    if (!keyHasScope(key.scopes, 'events:write')) {
+      throw new ForbiddenError('This API key does not have the events:write scope');
+    }
+    const license = await this.getPrisma().integrationLicense?.findUnique({
+      where: { customerId: key.customerId },
+      select: { status: true, expiresAt: true },
+    });
+    const blocked = licenseBlockReason(license);
+    if (blocked) throw new ForbiddenError(blocked);
   }
 
   async createApiKey(
@@ -251,8 +333,12 @@ export class IngestService {
     const rawSecret = `wcrm_live_${crypto.randomBytes(24).toString('hex')}`;
     const keyPrefix = rawSecret.slice(0, 18);
     const keyHash = hashApiKey(rawSecret);
-    const wantsSigning = dto.enableSigning === true || dto.signatureRequired === true;
+    const scopes: string[] = [...(dto.scopes ?? API_KEY_SCOPES)];
+    // Unless the caller chooses, a new key must sign its event webhooks (only those).
+    const signEvents = dto.signatureRequired === undefined && scopes.includes('events:write');
+    const wantsSigning = signEvents || dto.enableSigning === true || dto.signatureRequired === true;
     const signingSecret = wantsSigning ? generateSigningSecret() : null;
+    const storedScopes = signEvents ? [...scopes, EVENT_SIGNING_MARKER] : dto.scopes;
 
     const record = await prisma.workspaceApiKey.create({
       data: {
@@ -261,6 +347,7 @@ export class IngestService {
         name: dto.name,
         keyPrefix,
         keyHash,
+        ...(storedScopes ? { scopes: storedScopes } : {}),
         ...(signingSecret
           ? {
               signingSecretEncrypted: encryptSecret(signingSecret, this.env),
@@ -269,6 +356,7 @@ export class IngestService {
           : {}),
       },
       select: {
+        scopes: true,
         id: true,
         customerId: true,
         integrationId: true,
@@ -296,12 +384,18 @@ export class IngestService {
   /** Strips the ciphertext; exposes only whether signing is enabled/required. */
   private publicKeyView<T extends SigningAwareKey>(
     key: T
-  ): Omit<T, 'signingSecretEncrypted'> & { signingEnabled: boolean; signatureRequired: boolean } {
+  ): Omit<T, 'signingSecretEncrypted'> & {
+    signingEnabled: boolean;
+    signatureRequired: boolean;
+    eventsSignatureRequired: boolean;
+  } {
     const { signingSecretEncrypted, ...rest } = key;
     return {
       ...rest,
       signingEnabled: Boolean(signingSecretEncrypted),
       signatureRequired: key.signatureRequired === true,
+      eventsSignatureRequired:
+        key.signatureRequired === true || requiresEventSignature((key as { scopes?: unknown }).scopes),
     };
   }
 
@@ -313,7 +407,13 @@ export class IngestService {
     const prisma = this.getPrisma();
     const existing = await prisma.workspaceApiKey.findFirst({
       where: { id: keyId, customerId },
-      select: { id: true, revokedAt: true, signingSecretEncrypted: true, signatureRequired: true },
+      select: {
+        id: true,
+        revokedAt: true,
+        signingSecretEncrypted: true,
+        signatureRequired: true,
+        scopes: true,
+      },
     });
     if (!existing) throw new NotFoundError('API key not found');
     if (existing.revokedAt) throw new BadRequestError('Cannot change signing for a revoked API key');
@@ -333,6 +433,12 @@ export class IngestService {
       data: {
         ...(signingSecret ? { signingSecretEncrypted: encryptSecret(signingSecret, this.env) } : {}),
         signatureRequired: nextRequired,
+        // Explicitly allowing unsigned requests also lifts the event-webhook requirement.
+        ...(dto.signatureRequired === false && requiresEventSignature(existing.scopes)
+          ? {
+              scopes: (existing.scopes as string[]).filter((s) => s !== EVENT_SIGNING_MARKER),
+            }
+          : {}),
       },
       select: {
         id: true,
@@ -340,6 +446,7 @@ export class IngestService {
         keyPrefix: true,
         signingSecretEncrypted: true,
         signatureRequired: true,
+        scopes: true,
       },
     });
     return { ...this.publicKeyView(updated), ...(signingSecret ? { signingSecret } : {}) };
@@ -360,6 +467,7 @@ export class IngestService {
         createdAt: true,
         signingSecretEncrypted: true,
         signatureRequired: true,
+        scopes: true,
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -410,6 +518,7 @@ export class IngestService {
         revokedAt: true,
         signingSecretEncrypted: true,
         signatureRequired: true,
+        scopes: true,
       },
     });
     if (!existing) throw new NotFoundError('API key not found');
@@ -436,6 +545,7 @@ export class IngestService {
           name: existing.name,
           keyPrefix,
           keyHash,
+          ...(Array.isArray(existing.scopes) ? { scopes: existing.scopes as string[] } : {}),
           ...(signingSecret
             ? {
                 signingSecretEncrypted: encryptSecret(signingSecret, this.env),
@@ -445,6 +555,7 @@ export class IngestService {
         },
         select: {
           id: true,
+          scopes: true,
           customerId: true,
           integrationId: true,
           name: true,
@@ -516,6 +627,7 @@ export class IngestService {
     defaultConsent?: 'Opted_In' | 'Consent_Pending';
     /** Explicit consent timestamp supplied by the lead source (null when missing so no timestamp is fabricated). */
     consentDate?: Date | null;
+    assignOwner?: boolean;
   }) {
     const prisma = this.getPrisma();
     const normalizedPhone = normalizePhoneE164(params.phone);
@@ -551,7 +663,7 @@ export class IngestService {
       contact = await prisma.contact.create({
         data: {
           customerId: params.customerId,
-          name: params.name,
+          name: params.name || 'Customer',
           phone: normalizedPhone,
           email: params.email ?? null,
           companyName: params.companyName ?? null,
@@ -571,7 +683,7 @@ export class IngestService {
         customerId: params.customerId,
         leadSourceId: params.leadSourceId ?? null,
         companyName: params.companyName ?? null,
-        name: params.name,
+        name: params.name || contact.name,
         phone: normalizedPhone,
         email: params.email ?? null,
         country: params.country ?? null,
@@ -594,6 +706,13 @@ export class IngestService {
     }
 
     if (leadCreated) {
+      // Meta Lead Ads keep their own owner rule (Instagram auto-assign toggle).
+      await applyNewLeadSettings(prisma, lead, {
+        assign: params.assignOwner !== false,
+        followUp: !params.triggerLeadAutomation,
+        source: params.source,
+        automations: this.automationsService,
+      });
       if (lead.customerId) {
         realtimeEmitter.emitToTenant(lead.customerId, 'lead:created', lead);
       } else {
@@ -631,7 +750,7 @@ export class IngestService {
     const { customerId, dto } = params;
     const effectiveIntegrationId = dto.integrationId ?? params.integrationId ?? null;
 
-    // 1. Duplicate event prevention
+    // 1. Duplicate event prevention (a failed event may be sent or replayed again)
     const existingReceipt = await prisma.inboundEventReceipt.findUnique({
       where: {
         customerId_externalEventId: {
@@ -641,7 +760,14 @@ export class IngestService {
       },
     });
 
-    if (existingReceipt) {
+    const failedReceiptId = existingReceipt?.status === 'Failed' ? existingReceipt.id : null;
+    const claimed = failedReceiptId
+      ? await prisma.inboundEventReceipt.updateMany({
+          where: { id: failedReceiptId, customerId, status: 'Failed' },
+          data: { status: 'Processing' },
+        })
+      : null;
+    if (existingReceipt && claimed?.count !== 1) {
       return {
         duplicate: true,
         externalEventId: dto.externalEventId,
@@ -666,8 +792,9 @@ export class IngestService {
       typeof mapped.source === 'string' && mapped.source.trim() ? mapped.source.trim() : null;
     const sourceLabel = explicitSource || integration?.softwareName || 'External Software API';
 
+    const isUpdate = dto.eventType === 'customer.updated' || dto.eventType === 'lead.updated';
     const name = String(
-      mapped.name ?? mapped.customerName ?? mapped.clientName ?? 'Customer'
+      mapped.name ?? mapped.customerName ?? mapped.clientName ?? (isUpdate ? '' : 'Customer')
     ).trim();
     const rawPhone = String(mapped.phone ?? mapped.whatsapp ?? mapped.mobile ?? '').trim();
     const email = typeof mapped.email === 'string' && mapped.email.trim() ? mapped.email.trim() : null;
@@ -721,6 +848,7 @@ export class IngestService {
         country,
         source: sourceLabel,
         leadSourceId: params.leadSourceId ?? null,
+        assignOwner: params.consentSource !== 'meta_lead_ads',
         dateOfBirth: parsedDob,
         label: typeof mapped.label === 'string' ? mapped.label : null,
         consentStatus: explicitConsent,
@@ -971,17 +1099,18 @@ export class IngestService {
         };
       }
 
-      const receipt = await prisma.inboundEventReceipt.create({
-        data: {
-          customerId,
-          integrationId: integration?.id ?? null,
-          externalEventId: dto.externalEventId,
-          eventType: dto.eventType,
-          status: 'Success',
-          payloadHash,
-          responseSummary: eventSummary as Prisma.InputJsonValue,
-        },
-      });
+      const receiptData = {
+        customerId,
+        integrationId: integration?.id ?? null,
+        externalEventId: dto.externalEventId,
+        eventType: dto.eventType,
+        status: 'Success',
+        payloadHash,
+        responseSummary: eventSummary as Prisma.InputJsonValue,
+      };
+      const receipt = failedReceiptId
+        ? await prisma.inboundEventReceipt.update({ where: { id: failedReceiptId }, data: receiptData })
+        : await prisma.inboundEventReceipt.create({ data: receiptData });
 
       if (integration) {
         await prisma.externalIntegration.update({
@@ -1036,6 +1165,7 @@ export class IngestService {
           })
           .catch(() => {});
       }
+      await this.keepFailedEvent({ customerId, integrationId: integration?.id ?? null, dto, payloadHash, err });
       throw err;
     }
   }
@@ -1234,16 +1364,27 @@ export class IngestService {
         country: dto.country ?? null,
         source: dto.source || 'Website',
         stage: 'New',
-        consentStatus: 'Opted_In',
+        // Opted in only when the visitor ticked the consent box; the lead is kept either way.
+        consentStatus: dto.whatsappOptIn === true ? 'Opted_In' : 'Consent_Pending',
         attribution: {
           platform: 'Website',
           inquiryMessage: dto.message ?? null,
+          ...(dto.whatsappOptIn === true
+            ? {
+                rawMeta: {
+                  optInText: dto.optInText || PUBLIC_FORM_OPT_IN_TEXT,
+                  optInAt: new Date().toISOString(),
+                  optInSource: 'public_lead_form',
+                },
+              }
+            : {}),
         },
       },
       'merge_preserve'
     );
 
     if (res.leadCreated) {
+      await applyNewLeadSettings(prisma, res.lead, { automations: this.automationsService });
       if (res.lead.customerId) {
         realtimeEmitter.emitToTenant(res.lead.customerId, 'lead:created', res.lead);
       } else {
