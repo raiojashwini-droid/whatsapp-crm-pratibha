@@ -1088,6 +1088,7 @@ export class IngestService {
             amount: dto.eventType === 'payment.received' ? paidAmountInput : outstanding,
             currency: invoice.currency,
             dueDate: invoice.dueDate,
+            outstanding: invStatus === 'Paid' ? 0 : outstanding,
           })
           .catch(() => {});
 

@@ -144,6 +144,7 @@ export class PaymentsService {
           amount: status === 'Paid' ? Number(created.paidAmount) : Number(created.outstandingAmount),
           currency: created.currency,
           dueDate: created.dueDate,
+          outstanding: status === 'Paid' ? 0 : Number(created.outstandingAmount),
         })
         .catch(() => {});
     }
@@ -201,6 +202,7 @@ export class PaymentsService {
             amount: paymentIncreased ? nextPaid - Number(existing.paidAmount) : Number(updated.paidAmount),
             currency: updated.currency,
             dueDate: updated.dueDate,
+            outstanding: updated.status === 'Paid' ? 0 : Number(updated.outstandingAmount),
           })
           .catch(() => {});
       } else if (updated.status === 'Overdue') {
@@ -215,6 +217,7 @@ export class PaymentsService {
             amount: Number(updated.outstandingAmount),
             currency: updated.currency,
             dueDate: updated.dueDate,
+            outstanding: Number(updated.outstandingAmount),
           })
           .catch(() => {});
       }

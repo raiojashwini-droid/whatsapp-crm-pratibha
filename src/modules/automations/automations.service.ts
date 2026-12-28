@@ -2313,6 +2313,8 @@ export class AutomationsService {
     amount: number;
     currency: string;
     dueDate: Date;
+    /** Balance still owed after this event. Queued reminders stop only when it is zero. */
+    outstanding: number;
   }): Promise<void> {
     const prisma = this.getPrisma();
 
@@ -2321,17 +2323,33 @@ export class AutomationsService {
       typeof (prisma as unknown as { scheduledAutomationJob?: unknown }).scheduledAutomationJob ===
         'object'
     ) {
-      await prisma.scheduledAutomationJob.updateMany({
-        where: {
-          customerId: params.customerId,
-          invoiceId: params.invoiceId,
-          status: 'Pending',
-        },
-        data: {
-          status: 'Cancelled',
-          cancelReason: 'Payment received',
-        },
-      });
+      const queued = {
+        customerId: params.customerId,
+        invoiceId: params.invoiceId,
+        status: 'Pending',
+      };
+      if (params.outstanding <= 0) {
+        await prisma.scheduledAutomationJob.updateMany({
+          where: queued,
+          data: { status: 'Cancelled', cancelReason: 'Payment received' },
+        });
+      } else {
+        // Part payment: reminders stay queued and quote the balance, not the old amount.
+        const jobs = await prisma.scheduledAutomationJob.findMany({ where: queued });
+        for (const job of jobs) {
+          const payload = (job.payload ?? {}) as Prisma.JsonObject;
+          if (job.eventType === 'payment.received' || !payload.amount) continue;
+          await prisma.scheduledAutomationJob.update({
+            where: { id: job.id },
+            data: {
+              payload: {
+                ...payload,
+                amount: `${params.currency} ${params.outstanding.toFixed(2)}`,
+              },
+            },
+          });
+        }
+      }
     }
 
     await this.fireEventTrigger({
