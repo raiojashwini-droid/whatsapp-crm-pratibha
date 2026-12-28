@@ -44,12 +44,6 @@ const whatsappDispatch = new WhatsAppDispatchService(
   metaClient,
   walletService
 );
-const aiAgentService = new AiAgentService(
-  getPrismaClient,
-  env,
-  undefined,
-  whatsappDispatch
-);
 const telegramDispatch = new TelegramDispatchService(getPrismaClient, env);
 const automationsService = new AutomationsService(getPrismaClient, whatsappDispatch, {
   telegram: telegramDispatch,
@@ -58,6 +52,14 @@ const campaignsService = new CampaignsService(getPrismaClient, whatsappDispatch,
   telegramDispatch,
 });
 const appointmentsService = new AppointmentsService(getPrismaClient, automationsService);
+const aiAgentService = new AiAgentService(
+  getPrismaClient,
+  env,
+  undefined,
+  whatsappDispatch,
+  undefined,
+  appointmentsService
+);
 const leadsService = new LeadsService(getPrismaClient, automationsService);
 const paymentsService = new PaymentsService(getPrismaClient, automationsService);
 const integrationsService = new IntegrationsService(

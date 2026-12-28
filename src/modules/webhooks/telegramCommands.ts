@@ -83,7 +83,7 @@ export async function findContact(
 }
 
 /** Records of this contact; ones saved with only a number count if nobody else has that number. */
-async function ownRecords(prisma: PrismaClient, customerId: string, contact: LinkedContact) {
+export async function ownRecords(prisma: PrismaClient, customerId: string, contact: LinkedContact) {
   const number = digits(contact.phone);
   if (contact.phone.startsWith('tg:') || !number) return { contactId: contact.id };
   const variants = [contact.phone, number, `+${number}`];

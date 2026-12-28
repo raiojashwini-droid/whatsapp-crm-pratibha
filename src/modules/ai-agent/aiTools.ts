@@ -82,14 +82,21 @@ export async function workspaceTimeZone(prisma: PrismaClient, customerId: string
   return normalizeTimeZone(saved) ?? DEFAULT_QUIET_TIMEZONE;
 }
 
-export function toolInstructions(now: Date, timeZone: string): string {
+export function toolInstructions(now: Date, timeZone: string, canBook = false): string {
   const { year, month, day } = getLocalPartsInTimeZone(now, timeZone);
   const today = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
   return [
     'Tools (their results are a trusted source, in addition to the Business Knowledge Base):',
     `- Today is ${today} (${timeZone}).`,
     '- Use check_free_slots for availability, show_dues for what the customer owes, capture_lead for buying interest. Never guess any of these.',
-    '- You cannot book, reschedule or cancel appointments, and must never say you did. If the customer wants that, say a team member will do it and append [HANDOVER_NEEDED].',
+    ...(canBook
+      ? [
+          '- To book or move an appointment, call propose_booking or propose_reschedule once you know the date and time. The customer is then asked to confirm, and it is saved only after their yes. Never say it is booked or moved yourself.',
+          '- You cannot cancel appointments. If the customer wants that, say a team member will do it and append [HANDOVER_NEEDED].',
+        ]
+      : [
+          '- You cannot book, reschedule or cancel appointments, and must never say you did. If the customer wants that, say a team member will do it and append [HANDOVER_NEEDED].',
+        ]),
     '- The tools always act for the person in this chat. Never look up or discuss anyone else.',
   ].join('\n');
 }
@@ -107,7 +114,7 @@ interface Chat {
   contact: LinkedContact | null;
 }
 
-async function identifyChat(
+export async function identifyChat(
   prisma: PrismaClient,
   customerId: string,
   conversationId: string
@@ -138,7 +145,61 @@ const minutes = (value: string) => Number(value.slice(0, 2)) * 60 + Number(value
 const clock = (value: number) =>
   `${String(Math.floor(value / 60)).padStart(2, '0')}:${String(value % 60).padStart(2, '0')}`;
 
+export type OpenSlots =
+  | { kind: 'ok'; times: string[]; closed?: boolean }
+  | { kind: 'invalid' }
+  /** Hours are not set up, or a booking cannot be read: nothing can be promised. */
+  | { kind: 'unknown' };
+
 /** Appointments carry no length or calendar, so each blocks one slot's length for everyone. */
+export async function openSlots(
+  prisma: PrismaClient,
+  customerId: string,
+  date: string,
+  settings: AiToolsSettings,
+  zone: string,
+  now: Date,
+  /** An appointment being moved does not block its own new time. */
+  ignoreId?: string
+): Promise<OpenSlots> {
+  const { workingHours, slotMinutes } = settings;
+  if (!workingHours || !slotMinutes) return { kind: 'unknown' };
+  const day = new Date(`${date}T00:00:00Z`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(day.getTime()) || !day.toISOString().startsWith(date)) {
+    return { kind: 'invalid' };
+  }
+  if (!workingHours.days.includes(day.getUTCDay())) return { kind: 'ok', times: [], closed: true };
+
+  const booked = await prisma.appointment.findMany({
+    where: { customerId, scheduledDate: date, status: { in: ['Scheduled', 'Confirmed', 'Rescheduled'] } },
+    select: { id: true, scheduledTime: true, timezone: true },
+  });
+  const starts: number[] = [];
+  for (const appointment of booked) {
+    if (ignoreId && appointment.id === ignoreId) continue;
+    // The parser assumes 09:00 for a time it cannot read, so the format is checked here first.
+    if (!/^\d{1,2}:\d{2}(\s*(AM|PM))?$/i.test(appointment.scheduledTime.trim())) {
+      return { kind: 'unknown' };
+    }
+    const at = parseAppointmentDateTime(
+      date,
+      appointment.scheduledTime,
+      normalizeTimeZone(appointment.timezone) ?? zone
+    );
+    if (!at) return { kind: 'unknown' };
+    const local = getLocalPartsInTimeZone(at, zone);
+    starts.push(local.hour * 60 + local.minute);
+  }
+
+  const times: string[] = [];
+  for (let t = minutes(workingHours.start); t + slotMinutes <= minutes(workingHours.end); t += slotMinutes) {
+    if (starts.some((busy) => busy < t + slotMinutes && t < busy + slotMinutes)) continue;
+    const at = parseAppointmentDateTime(date, clock(t), zone);
+    if (at && at > now) times.push(clock(t));
+  }
+  return { kind: 'ok', times };
+}
+
 async function freeSlots(
   prisma: PrismaClient,
   customerId: string,
@@ -146,48 +207,17 @@ async function freeSlots(
   settings: AiToolsSettings,
   now: Date
 ): Promise<ToolOutcome> {
-  const { workingHours, slotMinutes } = settings;
-  if (!workingHours || !slotMinutes) return { kind: 'handover' };
-  const day = new Date(`${date}T00:00:00Z`);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(day.getTime()) || !day.toISOString().startsWith(date)) {
+  const zone = await workspaceTimeZone(prisma, customerId);
+  const open = await openSlots(prisma, customerId, date, settings, zone, now);
+  if (open.kind === 'unknown') return { kind: 'handover' };
+  if (open.kind === 'invalid') {
     return { kind: 'result', content: 'That is not a valid date. Ask the customer which date they mean.' };
   }
-  const zone = await workspaceTimeZone(prisma, customerId);
-  if (!workingHours.days.includes(day.getUTCDay())) {
-    return { kind: 'result', content: `We are closed on ${date}.` };
-  }
-
-  const booked = await prisma.appointment.findMany({
-    where: { customerId, scheduledDate: date, status: { in: ['Scheduled', 'Confirmed', 'Rescheduled'] } },
-    select: { scheduledTime: true, timezone: true },
-  });
-  const starts: number[] = [];
-  for (const appointment of booked) {
-    // The parser assumes 09:00 for a time it cannot read, so the format is checked here first.
-    if (!/^\d{1,2}:\d{2}(\s*(AM|PM))?$/i.test(appointment.scheduledTime.trim())) {
-      return { kind: 'handover' };
-    }
-    const at = parseAppointmentDateTime(
-      date,
-      appointment.scheduledTime,
-      normalizeTimeZone(appointment.timezone) ?? zone
-    );
-    // A booking that cannot be read could be any time, so no slot can be promised.
-    if (!at) return { kind: 'handover' };
-    const local = getLocalPartsInTimeZone(at, zone);
-    starts.push(local.hour * 60 + local.minute);
-  }
-
-  const free: string[] = [];
-  for (let t = minutes(workingHours.start); t + slotMinutes <= minutes(workingHours.end); t += slotMinutes) {
-    if (starts.some((busy) => busy < t + slotMinutes && t < busy + slotMinutes)) continue;
-    const at = parseAppointmentDateTime(date, clock(t), zone);
-    if (at && at > now) free.push(clock(t));
-  }
+  if (open.closed) return { kind: 'result', content: `We are closed on ${date}.` };
   return {
     kind: 'result',
-    content: free.length
-      ? `Free start times on ${date} (${zone}): ${free.join(', ')}. Nothing has been booked.`
+    content: open.times.length
+      ? `Free start times on ${date} (${zone}): ${open.times.join(', ')}. Nothing has been booked.`
       : `No free times on ${date}.`,
   };
 }

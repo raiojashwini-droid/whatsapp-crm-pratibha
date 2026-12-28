@@ -60,6 +60,9 @@ export interface OpsActorContext {
   tenantCustomerId: string | null;
 }
 
+/** Runs just before the row is written, in the same transaction; throwing stops the write. */
+export type AppointmentGuard = (tx: Prisma.TransactionClient) => Promise<void>;
+
 export class AppointmentsService {
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
@@ -73,6 +76,18 @@ export class AppointmentsService {
         : actor.tenantCustomerId;
     if (!customerId) throw new BadRequestError('customerId is required');
     return customerId;
+  }
+
+  private write<T>(
+    guard: AppointmentGuard | undefined,
+    save: (db: Prisma.TransactionClient) => Promise<T>
+  ): Promise<T> {
+    const prisma = this.getPrisma();
+    if (!guard) return save(prisma);
+    return prisma.$transaction(async (tx) => {
+      await guard(tx);
+      return save(tx);
+    });
   }
 
   async list(query: z.infer<typeof listAppointmentsQuerySchema>, actor: OpsActorContext) {
@@ -98,7 +113,11 @@ export class AppointmentsService {
     return { items, meta: buildPaginationMeta(total, query.page, query.limit) };
   }
 
-  async create(dto: z.infer<typeof createAppointmentDtoSchema>, actor: OpsActorContext) {
+  async create(
+    dto: z.infer<typeof createAppointmentDtoSchema>,
+    actor: OpsActorContext,
+    guard?: AppointmentGuard
+  ) {
     const prisma = this.getPrisma();
     const customerId = this.resolveCustomerId(dto.customerId, actor);
 
@@ -115,7 +134,7 @@ export class AppointmentsService {
       }
     }
 
-    const created = await prisma.appointment.create({
+    const created = await this.write(guard, (db) => db.appointment.create({
       data: {
         customerId,
         contactId: dto.contactId ?? null,
@@ -130,7 +149,7 @@ export class AppointmentsService {
         source: dto.source,
         notes: dto.notes ?? null,
       },
-    });
+    }));
 
     if (this.automationsService) {
       await this.automationsService.handleAppointmentBooked(created).catch(() => {});
@@ -142,7 +161,8 @@ export class AppointmentsService {
   async update(
     id: string,
     dto: z.infer<typeof updateAppointmentDtoSchema>,
-    actor: OpsActorContext
+    actor: OpsActorContext,
+    guard?: AppointmentGuard
   ) {
     const prisma = this.getPrisma();
     const existing = await prisma.appointment.findFirst({
@@ -163,7 +183,7 @@ export class AppointmentsService {
     const nextStatus =
       dto.status ?? (scheduleChanged ? 'Rescheduled' : existing.status);
 
-    const updated = await prisma.appointment.update({
+    const updated = await this.write(guard, (db) => db.appointment.update({
       where: { id },
       data: {
         ...(dto.counselorName !== undefined ? { counselorName: dto.counselorName } : {}),
@@ -172,7 +192,7 @@ export class AppointmentsService {
         ...(dto.status !== undefined || scheduleChanged ? { status: nextStatus } : {}),
         ...(dto.notes !== undefined ? { notes: dto.notes } : {}),
       },
-    });
+    }));
 
     if (this.automationsService) {
       if (updated.status === 'Cancelled' && prevStatus !== 'Cancelled') {
