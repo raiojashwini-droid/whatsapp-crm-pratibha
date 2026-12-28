@@ -1,0 +1,434 @@
+/**
+ * Walks a visual workflow and keeps each run in the database, so delays survive a restart.
+ * Sending and HTTP calls are done by the automations service (the host).
+ */
+import crypto from 'node:crypto';
+import type { Prisma, PrismaClient, WorkflowRun } from '@prisma/client';
+import { workflowGraphSchema, type WorkflowGraph, type WorkflowNode } from './automations.dto';
+
+export const MAX_RUN_STEPS = 30;
+/** A run left 'Running' this long was cut off by a restart or crash. It is ended, never repeated. */
+const STALE_RUN_MS = 10 * 60_000;
+
+const LEAD_FOLLOW_UP_TRIGGERS = new Set([
+  'lead.created',
+  'lead.followup',
+  'lead_followup',
+  'follow_up',
+  'followup',
+]);
+
+export interface WorkflowAutomation {
+  id: string;
+  customerId: string;
+  name: string;
+  templateId: string | null;
+  conditions: unknown;
+  variableMappings?: unknown;
+  status?: string;
+  quietHours?: unknown;
+  schedule?: unknown;
+  deletedAt?: Date | null;
+}
+
+export interface StepResult {
+  nodeId: string;
+  type: string;
+  label: string;
+  status: 'completed' | 'scheduled' | 'skipped' | 'failed';
+  detail: string;
+}
+
+export interface StepContext {
+  automation: WorkflowAutomation;
+  node: WorkflowNode;
+  vars: Record<string, string>;
+  recipientName: string;
+  phone: string;
+  isTest: boolean;
+  now: Date;
+  runId?: string;
+}
+
+export interface SendOutcome {
+  status: 'sent' | 'failed';
+  detail: string;
+}
+
+export interface WorkflowHost {
+  getPrisma(): PrismaClient;
+  send(ctx: StepContext): Promise<SendOutcome>;
+  http(ctx: StepContext): Promise<{ ok: boolean; detail: string }>;
+  /** When quiet hours end, or null if a message may go now. */
+  quietUntil(automation: WorkflowAutomation, now: Date): Promise<Date | null>;
+}
+
+export interface ExecuteParams {
+  automation: WorkflowAutomation;
+  graph: WorkflowGraph;
+  recipientName: string;
+  recipientPhone: string;
+  replyText?: string;
+  buttonPayload?: string;
+  variables?: Record<string, string>;
+  isTest: boolean;
+  now?: Date;
+}
+
+interface Walk {
+  automation: WorkflowAutomation;
+  graph: WorkflowGraph;
+  run: WorkflowRun | null;
+  vars: Record<string, string>;
+  recipientName: string;
+  phone: string;
+  isTest: boolean;
+  now: Date;
+}
+
+export const contactKeyOf = (phone: string) => phone.replace(/\D/g, '');
+const activeKeyOf = (customerId: string, contactKey: string) => `${customerId}:${contactKey}`;
+const isUniqueError = (err: unknown) => (err as { code?: string } | null)?.code === 'P2002';
+
+export function graphOf(conditions: unknown): WorkflowGraph | null {
+  const raw = (conditions as { workflowGraph?: unknown } | null | undefined)?.workflowGraph;
+  if (!raw) return null;
+  const parsed = workflowGraphSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+export const triggerEventOf = (graph: WorkflowGraph) =>
+  String(graph.nodes.find((n) => n.type === 'trigger')?.config?.eventType ?? '');
+
+export function interpolate(text: string, vars: Record<string, string>): string {
+  return text.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, key: string) => vars[key] ?? '');
+}
+
+function passesFilter(node: WorkflowNode, vars: Record<string, string>): boolean {
+  const cfg = node.config || {};
+  const expected = String(cfg.value || '').toLowerCase();
+  const actual = vars[String(cfg.field || 'phone')] ?? '';
+  const operator = String(cfg.operator || 'exists');
+  if (operator === 'equals') return actual.toLowerCase() === expected;
+  if (operator === 'not_equals') return actual.toLowerCase() !== expected;
+  if (operator === 'contains') return actual.toLowerCase().includes(expected);
+  return actual.trim().length > 0;
+}
+
+export function keywordsOf(node: WorkflowNode): string[] {
+  const raw = node.config?.keywords;
+  return (Array.isArray(raw) ? raw.map(String) : String(raw || '').split(','))
+    .map((k) => k.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function matchesKeywords(node: WorkflowNode, vars: Record<string, string>): boolean {
+  const candidate = (vars.buttonPayload || vars.replyText || '').trim().toLowerCase();
+  if (!candidate) return false;
+  return keywordsOf(node).some((kw) => candidate === kw || candidate.includes(kw));
+}
+
+export class WorkflowEngine {
+  constructor(private readonly host: WorkflowHost) {}
+
+  private runs() {
+    return (this.host.getPrisma() as unknown as { workflowRun?: PrismaClient['workflowRun'] })
+      .workflowRun;
+  }
+
+  /** A test or a manual run started from the builder. */
+  async execute(params: ExecuteParams) {
+    const now = params.now ?? new Date();
+    const contactKey = contactKeyOf(params.recipientPhone);
+    const phone = `+${contactKey}`;
+    const vars: Record<string, string> = {
+      name: params.recipientName,
+      phone,
+      replyText: params.replyText ?? '',
+      buttonPayload: params.buttonPayload ?? '',
+      ...(params.variables ?? {}),
+    };
+    const walk: Walk = {
+      automation: params.automation,
+      graph: params.graph,
+      run: null,
+      vars,
+      recipientName: params.recipientName,
+      phone,
+      isTest: params.isTest,
+      now,
+    };
+    const trigger = params.graph.nodes.find((n) => n.type === 'trigger');
+    if (!params.isTest && this.runs()) {
+      try {
+        walk.run = await this.createRun({
+          automation: params.automation,
+          graph: params.graph,
+          contactKey,
+          recipientName: params.recipientName,
+          eventType: triggerEventOf(params.graph),
+          manual: true,
+          vars,
+          dedupeKey: `manual:${crypto.randomUUID()}`,
+          now,
+        });
+      } catch (err) {
+        if (!isUniqueError(err)) throw err;
+        return this.record(walk, 'Failed', 'This contact is already in a workflow', []);
+      }
+    }
+    return this.walk(walk, trigger);
+  }
+
+  private createRun(input: {
+    automation: WorkflowAutomation;
+    graph: WorkflowGraph;
+    contactKey: string;
+    recipientName: string;
+    eventType: string;
+    manual: boolean;
+    vars: Record<string, string>;
+    dedupeKey: string;
+    now: Date;
+  }): Promise<WorkflowRun> {
+    const { customerId } = input.automation;
+    return this.runs()!.create({
+      data: {
+        customerId,
+        automationId: input.automation.id,
+        contactKey: input.contactKey,
+        recipientName: input.recipientName,
+        eventType: input.eventType,
+        manual: input.manual,
+        graph: input.graph as unknown as Prisma.InputJsonValue,
+        vars: input.vars,
+        nodeId: input.graph.nodes.find((n) => n.type === 'trigger')!.id,
+        status: 'Running',
+        steps: 0,
+        replying: false,
+        activeKey: activeKeyOf(customerId, input.contactKey),
+        dedupeKey: input.dedupeKey.slice(0, 255),
+        createdAt: input.now,
+      },
+    });
+  }
+
+  private async save(walk: Walk, data: Prisma.WorkflowRunUpdateInput) {
+    if (!walk.run) return;
+    walk.run = await this.runs()!.update({
+      where: { id: walk.run.id },
+      data: { vars: walk.vars, ...data },
+    });
+  }
+
+  private async end(walk: Walk, status: 'Done' | 'Cancelled' | 'Failed', reason: string) {
+    await this.save(walk, {
+      status,
+      reason: reason.slice(0, 255),
+      activeKey: null,
+      resumeAt: null,
+      replying: false,
+    });
+  }
+
+  private async record(
+    walk: Walk,
+    status: 'Success' | 'Failed',
+    reason: string,
+    stepResults: StepResult[]
+  ) {
+    const record = await this.host.getPrisma().automationExecution.create({
+      data: {
+        customerId: walk.automation.customerId,
+        automationId: walk.automation.id,
+        recipientName: walk.recipientName,
+        recipientPhone: walk.phone,
+        status,
+        reason: reason.slice(0, 255),
+        isTest: walk.isTest,
+      },
+    });
+    return { ...record, stepResults };
+  }
+
+  private async walk(walk: Walk, start: WorkflowNode | undefined) {
+    const nodes = new Map(walk.graph.nodes.map((n) => [n.id, n]));
+    const edgeFrom = (id: string, condition: string) =>
+      walk.graph.edges.find((e) => e.source === id && e.condition === condition);
+    const results: StepResult[] = [];
+    let current = start;
+    let steps = walk.run?.steps ?? 0;
+    let failure: string | null = null;
+    let paused = false;
+    const add = (node: WorkflowNode, status: StepResult['status'], detail: string) =>
+      results.push({ nodeId: node.id, type: node.type, label: node.label, status, detail });
+    const context = (node: WorkflowNode): StepContext => ({
+      automation: walk.automation,
+      node,
+      vars: walk.vars,
+      recipientName: walk.recipientName,
+      phone: walk.phone,
+      isTest: walk.isTest,
+      now: walk.now,
+      runId: walk.run?.id,
+    });
+
+    try {
+      while (current) {
+        if (steps >= MAX_RUN_STEPS) {
+          failure = `Stopped after ${MAX_RUN_STEPS} steps`;
+          break;
+        }
+        steps += 1;
+        let condition = 'default';
+
+        if (current.type === 'trigger') {
+          add(current, 'completed', `Triggered for ${walk.recipientName} (${walk.phone})`);
+        } else if (current.type === 'filter') {
+          const passed = passesFilter(current, walk.vars);
+          condition = passed ? 'true' : 'false';
+          add(current, 'completed', `Condition evaluated to ${passed}`);
+        } else if (current.type === 'branch') {
+          const matched = matchesKeywords(current, walk.vars);
+          condition = matched ? 'matched' : 'fallback';
+          add(current, 'completed', matched ? 'Reply/button branch matched' : 'Routed to fallback branch');
+        } else if (current.type === 'delay') {
+          const minutes = Number(current.config?.delayMinutes ?? 0);
+          const next = edgeFrom(current.id, 'default') ?? walk.graph.edges.find((e) => e.source === current!.id);
+          if (walk.run && minutes > 0 && next) {
+            add(current, 'scheduled', `Delayed ${minutes} min; resumes at ${next.target}`);
+            await this.save(walk, {
+              status: 'Ready',
+              nodeId: next.target,
+              resumeAt: new Date(walk.now.getTime() + Math.round(minutes * 60_000)),
+              steps,
+              replying: false,
+            });
+            paused = true;
+            break;
+          }
+          add(current, 'completed', `Delay step (${minutes} min)`);
+        } else if (current.type === 'action') {
+          if (walk.isTest) {
+            const text = interpolate(String(current.config?.message || `Hello ${walk.recipientName}`), walk.vars);
+            add(current, 'completed', `Test WhatsApp action prepared: "${text.slice(0, 80)}"`);
+          } else {
+            const sent = await this.host.send(context(current));
+            add(current, sent.status === 'sent' ? 'completed' : 'failed', sent.detail);
+            if (sent.status !== 'sent') {
+              failure = sent.detail;
+              break;
+            }
+          }
+        } else if (current.type === 'http' || current.type === 'webhook') {
+          const outcome = await this.host.http(context(current));
+          add(current, outcome.ok ? 'completed' : 'failed', outcome.detail);
+          if (!outcome.ok) {
+            failure = outcome.detail;
+            break;
+          }
+        }
+
+        const next = edgeFrom(current.id, condition) ?? edgeFrom(current.id, 'default');
+        current = next ? nodes.get(next.target) : undefined;
+      }
+    } catch (err) {
+      await this.end(walk, 'Failed', 'Stopped by an error').catch(() => {});
+      throw err;
+    }
+
+    if (!paused) await this.end(walk, failure ? 'Failed' : 'Done', failure ?? 'Finished');
+    return this.record(
+      walk,
+      failure ? 'Failed' : 'Success',
+      failure ?? `Workflow executed (${results.length} step(s))`,
+      results
+    );
+  }
+
+  /** Called every minute: resumes due delays from the database. */
+  async processDue(now: Date = new Date()): Promise<number> {
+    const runs = this.runs();
+    if (!runs) return 0;
+    await runs.updateMany({
+      where: { status: 'Running', updatedAt: { lt: new Date(now.getTime() - STALE_RUN_MS) } },
+      data: { status: 'Failed', reason: 'Interrupted; not repeated', activeKey: null, replying: false },
+    });
+    const due = await runs.findMany({
+      where: { status: 'Ready', resumeAt: { lte: now } },
+      orderBy: { resumeAt: 'asc' },
+      take: 100,
+    });
+    let processed = 0;
+    for (const row of due) {
+      const claimed = await runs.updateMany({
+        where: { id: row.id, status: row.status },
+        data: { status: 'Running' },
+      });
+      if (claimed.count !== 1) continue;
+      await this.resume({ ...row, status: 'Running' }, now).catch(async () => {
+        await runs.updateMany({
+          where: { id: row.id },
+          data: { status: 'Failed', reason: 'Stopped by an error', activeKey: null },
+        });
+      });
+      processed += 1;
+    }
+    return processed;
+  }
+
+  private async load(row: WorkflowRun, now: Date): Promise<Walk | null> {
+    const automation = (await this.host.getPrisma().automation.findFirst({
+      where: { id: row.automationId, customerId: row.customerId, deletedAt: null },
+    })) as WorkflowAutomation | null;
+    if (!automation) return null;
+    return {
+      automation,
+      graph: row.graph as unknown as WorkflowGraph,
+      run: row,
+      vars: { ...(row.vars as Record<string, string>) },
+      recipientName: row.recipientName,
+      phone: `+${row.contactKey}`,
+      isTest: false,
+      now,
+    };
+  }
+
+  private async resume(row: WorkflowRun, now: Date) {
+    const walk = await this.load(row, now);
+    const cancel = (reason: string) =>
+      this.runs()!.update({
+        where: { id: row.id },
+        data: { status: 'Cancelled', reason, activeKey: null, resumeAt: null },
+      });
+    if (!walk) return cancel('Workflow no longer exists');
+    // A delayed step of a workflow that was paused meanwhile is dropped, not sent later.
+    if (walk.automation.status === 'Paused' || walk.automation.status === 'Disabled') {
+      return cancel('Workflow paused');
+    }
+    // Only lead follow-ups stop on reply; reply-driven and appointment flows carry on.
+    if (
+      LEAD_FOLLOW_UP_TRIGGERS.has(row.eventType) &&
+      (await this.repliedSince(row, row.lastReplyAt ?? row.createdAt))
+    ) {
+      return cancel('Contact replied');
+    }
+    const quiet = await this.host.quietUntil(walk.automation, now);
+    if (quiet) {
+      return this.runs()!.update({ where: { id: row.id }, data: { status: 'Ready', resumeAt: quiet } });
+    }
+    await this.walk(walk, walk.graph.nodes.find((n) => n.id === row.nodeId));
+  }
+
+  private async repliedSince(row: WorkflowRun, since: Date): Promise<boolean> {
+    const conversation = await this.host.getPrisma().conversation?.findFirst?.({
+      where: {
+        customerId: row.customerId,
+        externalContactId: { in: [row.contactKey, `+${row.contactKey}`] },
+        lastInboundAt: { gt: since },
+      },
+      select: { id: true },
+    });
+    return Boolean(conversation);
+  }
+}

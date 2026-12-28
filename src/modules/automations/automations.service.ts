@@ -68,6 +68,7 @@ import {
   type TemplateSendResult,
   type TemplateValueMapping,
 } from '../templates/templateSend';
+import { interpolate, WorkflowEngine, type ExecuteParams, type SendOutcome, type StepContext } from './workflowEngine';
 import type { TelegramDispatchService } from '../campaigns/telegramDispatch.service';
 
 export interface AutomationActorContext {
@@ -769,40 +770,6 @@ export class AutomationsService {
     });
   }
 
-  private interpolateTemplate(text: string, vars: Record<string, string>): string {
-    return text.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, key: string) => vars[key] ?? '');
-  }
-
-  private evaluateFilterNode(node: WorkflowNode, vars: Record<string, string>): boolean {
-    const cfg = node.config || {};
-    const field = String(cfg.field || 'phone');
-    const operator = String(cfg.operator || 'exists');
-    const expected = String(cfg.value || '');
-    const actual = vars[field] ?? '';
-
-    if (operator === 'equals') return actual.toLowerCase() === expected.toLowerCase();
-    if (operator === 'not_equals') return actual.toLowerCase() !== expected.toLowerCase();
-    if (operator === 'contains') return actual.toLowerCase().includes(expected.toLowerCase());
-    return actual.trim().length > 0;
-  }
-
-  private evaluateBranchNode(
-    node: WorkflowNode,
-    replyText: string,
-    buttonPayload: string
-  ): boolean {
-    const cfg = node.config || {};
-    const rawKeywords = Array.isArray(cfg.keywords)
-      ? cfg.keywords.map((k) => String(k).trim().toLowerCase()).filter(Boolean)
-      : String(cfg.keywords || '')
-          .split(',')
-          .map((k) => k.trim().toLowerCase())
-          .filter(Boolean);
-    const candidate = (buttonPayload || replyText || '').trim().toLowerCase();
-    if (!candidate || rawKeywords.length === 0) return false;
-    return rawKeywords.some((kw) => candidate === kw || candidate.includes(kw));
-  }
-
   /**
    * Runs an HTTP or webhook step. The returned detail is stored and shown to users, so it holds
    * only the method, host and status: never the path, query, headers, body or a raw error.
@@ -836,7 +803,7 @@ export class AutomationsService {
       return { ok: true, detail: `Test: ${target} not called` };
     }
 
-    const bodyRaw = this.interpolateTemplate(
+    const bodyRaw = interpolate(
       String(
         config.bodyTemplate ||
           JSON.stringify({
@@ -903,278 +870,85 @@ export class AutomationsService {
     }
   }
 
-  async executeWorkflowGraph(params: {
-    automation: {
-      id: string;
-      customerId: string;
-      name: string;
-      templateId: string | null;
-      conditions: unknown;
-      variableMappings?: unknown;
-    };
-    graph: WorkflowGraph;
-    recipientName: string;
-    recipientPhone: string;
-    replyText?: string;
-    buttonPayload?: string;
-    variables?: Record<string, string>;
-    sequenceStartedAt?: string;
-    startNodeId?: string;
-    isTest: boolean;
-  }) {
-    const prisma = this.getPrisma();
-    const normalizedPhone = normalizePhoneE164(params.recipientPhone) || params.recipientPhone;
-    const vars: Record<string, string> = {
-      name: params.recipientName,
-      phone: normalizedPhone,
-      replyText: params.replyText ?? '',
-      buttonPayload: params.buttonPayload ?? '',
-      ...(params.variables ?? {}),
-    };
+  private workflowEngine?: WorkflowEngine;
 
-    const nodeMap = new Map(params.graph.nodes.map((n) => [n.id, n]));
-    let current: WorkflowNode | undefined = params.startNodeId
-      ? nodeMap.get(params.startNodeId)
-      : params.graph.nodes.find((n) => n.type === 'trigger');
-    const stepResults: Array<{
-      nodeId: string;
-      type: string;
-      label: string;
-      status: 'completed' | 'scheduled' | 'skipped' | 'failed';
-      detail: string;
-    }> = [];
-
-    let steps = 0;
-    let overallStatus: 'Success' | 'Failed' = 'Success';
-    let failureReason: string | null = null;
-
-    while (current && steps < 30) {
-      steps += 1;
-      let nextCondition: 'default' | 'true' | 'false' | 'matched' | 'fallback' = 'default';
-
-      if (current.type === 'trigger') {
-        stepResults.push({
-          nodeId: current.id,
-          type: current.type,
-          label: current.label,
-          status: 'completed',
-          detail: `Triggered for ${params.recipientName} (${normalizedPhone})`,
-        });
-      } else if (current.type === 'filter') {
-        const passed = this.evaluateFilterNode(current, vars);
-        nextCondition = passed ? 'true' : 'false';
-        stepResults.push({
-          nodeId: current.id,
-          type: current.type,
-          label: current.label,
-          status: 'completed',
-          detail: `Condition evaluated to ${passed}`,
-        });
-      } else if (current.type === 'branch') {
-        const matched = this.evaluateBranchNode(
-          current,
-          vars.replyText ?? '',
-          vars.buttonPayload ?? ''
+  get workflows(): WorkflowEngine {
+    return (this.workflowEngine ??= new WorkflowEngine({
+      getPrisma: () => this.getPrisma(),
+      send: (ctx) => this.sendWorkflowMessage(ctx),
+      http: (ctx) =>
+        this.runHttpNode({
+          node: ctx.node,
+          vars: ctx.vars,
+          automationId: ctx.automation.id,
+          recipientName: ctx.recipientName,
+          phone: ctx.phone,
+          isTest: ctx.isTest,
+        }),
+      quietUntil: async (automation, now) => {
+        const { quietHours, timeZone } = await this.resolveQuietWindow(
+          this.getPrisma(),
+          automation.customerId,
+          automation
         );
-        nextCondition = matched ? 'matched' : 'fallback';
-        stepResults.push({
-          nodeId: current.id,
-          type: current.type,
-          label: current.label,
-          status: 'completed',
-          detail: matched ? 'Reply/button branch matched' : 'Routed to fallback branch',
-        });
-      } else if (current.type === 'delay') {
-        const delayMinutes = Number(current.config?.delayMinutes ?? 0);
-        const nextEdge =
-          params.graph.edges.find(
-            (e) => e.source === current!.id && e.condition === 'default'
-          ) ?? params.graph.edges.find((e) => e.source === current!.id);
-
-        if (!params.isTest && delayMinutes > 0 && nextEdge) {
-          await enqueueAutomationJob(
-            {
-              customerId: params.automation.customerId,
-              automationId: params.automation.id,
-              recipientPhone: normalizedPhone,
-              recipientName: params.recipientName,
-              workflowResumeNodeId: nextEdge.target,
-              sequenceStartedAt: params.sequenceStartedAt ?? new Date().toISOString(),
-              replyText: params.replyText,
-              buttonPayload: params.buttonPayload,
-              variables: params.variables,
-              isTest: false,
-            },
-            { delayMs: Math.round(delayMinutes * 60_000) }
-          );
-          stepResults.push({
-            nodeId: current.id,
-            type: current.type,
-            label: current.label,
-            status: 'scheduled',
-            detail: `Delayed ${delayMinutes} min; queued async resumption at ${nextEdge.target}`,
-          });
-          break;
-        }
-
-        stepResults.push({
-          nodeId: current.id,
-          type: current.type,
-          label: current.label,
-          status: 'completed',
-          detail: `Delay step (${delayMinutes} min)`,
-        });
-      } else if (current.type === 'action') {
-        const messageText = this.interpolateTemplate(
-          String(current.config?.message || `Hello ${params.recipientName}`),
-          vars
-        );
-        if (params.isTest) {
-          stepResults.push({
-            nodeId: current.id,
-            type: current.type,
-            label: current.label,
-            status: 'completed',
-            detail: `Test WhatsApp action prepared: "${messageText.slice(0, 80)}"`,
-          });
-        } else {
-          const consent = await this.checkRecipientConsent(prisma, {
-            customerId: params.automation.customerId,
-            recipientPhone: normalizedPhone,
-          });
-          if (!consent.allowed) {
-            overallStatus = 'Failed';
-            failureReason = consent.reason || 'Consent check blocked action';
-            stepResults.push({
-              nodeId: current.id,
-              type: current.type,
-              label: current.label,
-              status: 'failed',
-              detail: failureReason,
-            });
-            break;
-          }
-          if (this.whatsappDispatch) {
-            const templateId =
-              typeof current.config?.templateId === 'string' && current.config.templateId
-                ? current.config.templateId
-                : params.automation.templateId;
-            const template = templateId
-              ? await prisma.whatsAppTemplate.findFirst({
-                  where: { id: templateId, customerId: params.automation.customerId, deletedAt: null },
-                })
-              : null;
-
-            const variableMappings =
-              current.config?.variableMappings ?? params.automation.variableMappings;
-            const templateVars: Record<string, string> = {
-              name: params.recipientName,
-              phone: normalizedPhone,
-              ...Object.fromEntries(Object.entries(vars).map(([k, v]) => [k, String(v ?? '')])),
-            };
-            const bodyParameters = template
-              ? this.resolveTemplateParameters({
-                  variableMappings,
-                  templateBody: template.body,
-                  vars: templateVars,
-                })
-              : [];
-            const built: TemplateSendResult = template
-              ? this.buildTemplateComponents({
-                  template,
-                  bodyParameters,
-                  variableMappings,
-                  vars: templateVars,
-                })
-              : { ok: true, components: undefined };
-
-            const dispatchRes = !built.ok ? built : await this.whatsappDispatch.sendDirectMessage({
-              customerId: params.automation.customerId,
-              phone: normalizedPhone,
-              contactName: params.recipientName,
-              type: template ? 'template' : 'text',
-              body: template
-                ? renderTemplateText(
-                    template.body,
-                    Object.fromEntries(bodyParameters.map((v, i) => [String(i + 1), v]))
-                  )
-                : messageText,
-              templateName: template?.name,
-              templateLanguage: template?.language,
-              templateComponents: built.components,
-              pricingCategory: template?.category ?? 'Utility',
-              note: `Workflow: ${params.automation.name}`,
-            });
-            if (!dispatchRes.ok) {
-              overallStatus = 'Failed';
-              failureReason = dispatchRes.errorReason || 'WhatsApp dispatch failed';
-              stepResults.push({
-                nodeId: current.id,
-                type: current.type,
-                label: current.label,
-                status: 'failed',
-                detail: failureReason,
-              });
-              break;
-            }
-          }
-          stepResults.push({
-            nodeId: current.id,
-            type: current.type,
-            label: current.label,
-            status: 'completed',
-            detail: `WhatsApp message dispatched to ${normalizedPhone}`,
-          });
-        }
-      } else if (current.type === 'http' || current.type === 'webhook') {
-        const outcome = await this.runHttpNode({
-          node: current,
-          vars,
-          automationId: params.automation.id,
-          recipientName: params.recipientName,
-          phone: normalizedPhone,
-          isTest: params.isTest,
-        });
-        stepResults.push({
-          nodeId: current.id,
-          type: current.type,
-          label: current.label,
-          status: outcome.ok ? 'completed' : 'failed',
-          detail: outcome.detail,
-        });
-        if (!outcome.ok) {
-          overallStatus = 'Failed';
-          failureReason = outcome.detail;
-          break;
-        }
-      }
-
-      const nextEdge =
-        params.graph.edges.find(
-          (e) => e.source === current!.id && e.condition === nextCondition
-        ) ??
-        params.graph.edges.find(
-          (e) => e.source === current!.id && e.condition === 'default'
-        );
-      current = nextEdge ? nodeMap.get(nextEdge.target) : undefined;
-    }
-
-    const execRecord = await prisma.automationExecution.create({
-      data: {
-        customerId: params.automation.customerId,
-        automationId: params.automation.id,
-        recipientName: params.recipientName,
-        recipientPhone: normalizedPhone,
-        status: overallStatus,
-        reason: failureReason ?? `Workflow executed (${stepResults.length} step(s))`,
-        isTest: params.isTest,
+        return isWithinQuietHours(quietHours, now, timeZone)
+          ? computeNextQuietHoursEndUtc(quietHours, now, timeZone)
+          : null;
       },
-    });
+    }));
+  }
 
-    return {
-      ...execRecord,
-      stepResults,
-    };
+  executeWorkflowGraph(params: ExecuteParams) {
+    return this.workflows.execute(params);
+  }
+
+  private async sendWorkflowMessage(ctx: StepContext): Promise<SendOutcome> {
+    const prisma = this.getPrisma();
+    const { automation, node, vars, recipientName, phone } = ctx;
+    const done: SendOutcome = { status: 'sent', detail: `WhatsApp message dispatched to ${phone}` };
+    const failed = (detail: string): SendOutcome => ({ status: 'failed', detail });
+    const consent = await this.checkRecipientConsent(prisma, {
+      customerId: automation.customerId,
+      recipientPhone: phone,
+    });
+    if (!consent.allowed) return failed(consent.reason || 'Consent check blocked action');
+    if (!this.whatsappDispatch) return done;
+
+    const templateId =
+      typeof node.config?.templateId === 'string' && node.config.templateId
+        ? node.config.templateId
+        : automation.templateId;
+    const template = templateId
+      ? await prisma.whatsAppTemplate.findFirst({
+          where: { id: templateId, customerId: automation.customerId, deletedAt: null },
+        })
+      : null;
+
+    const variableMappings = node.config?.variableMappings ?? automation.variableMappings;
+    const templateVars: Record<string, string> = { ...vars, name: recipientName, phone };
+    const bodyParameters = template
+      ? this.resolveTemplateParameters({ variableMappings, templateBody: template.body, vars: templateVars })
+      : [];
+    const built: TemplateSendResult = template
+      ? this.buildTemplateComponents({ template, bodyParameters, variableMappings, vars: templateVars })
+      : { ok: true, components: undefined };
+    if (!built.ok) return failed(built.errorReason || 'WhatsApp dispatch failed');
+
+    const sent = await this.whatsappDispatch.sendDirectMessage({
+      customerId: automation.customerId,
+      phone,
+      contactName: recipientName,
+      type: template ? 'template' : 'text',
+      body: template
+        ? renderTemplateText(template.body, Object.fromEntries(bodyParameters.map((v, i) => [String(i + 1), v])))
+        : interpolate(String(node.config?.message || `Hello ${recipientName}`), vars),
+      templateName: template?.name,
+      templateLanguage: template?.language,
+      templateComponents: built.components,
+      pricingCategory: template?.category ?? 'Utility',
+      note: `Workflow: ${automation.name}`,
+    });
+    return sent.ok ? done : failed(sent.errorReason || 'WhatsApp dispatch failed');
   }
 
   async executeWorkflow(id: string, dto: ExecuteWorkflowDto, actor: AutomationActorContext) {
@@ -1191,7 +965,7 @@ export class AutomationsService {
     }
 
     const graph = workflowGraphSchema.parse(rawGraph);
-    return this.executeWorkflowGraph({
+    return this.workflows.execute({
       automation,
       graph,
       recipientName: dto.recipientName,
@@ -1216,7 +990,7 @@ export class AutomationsService {
 
     if (rawGraph) {
       const graph = workflowGraphSchema.parse(rawGraph);
-      return this.executeWorkflowGraph({
+      return this.workflows.execute({
         automation,
         graph,
         recipientName: dto.recipientName,
@@ -2435,62 +2209,8 @@ export class AutomationsService {
 
   async runAutomationJob(data: AutomationRunJobData): Promise<void> {
     const prisma = this.getPrisma();
-    if (data.workflowResumeNodeId) {
-      const automation = await prisma.automation.findFirst({
-        where: { id: data.automationId, customerId: data.customerId, deletedAt: null },
-      });
-      if (
-        automation &&
-        automation.conditions &&
-        typeof automation.conditions === 'object' &&
-        'workflowGraph' in automation.conditions
-      ) {
-        // A delayed step of a workflow that was paused meanwhile is dropped, not sent later.
-        if (!data.isTest && (automation.status === 'Paused' || automation.status === 'Disabled')) {
-          return;
-        }
-        if (!data.isTest) {
-          const { quietHours, timeZone } = await this.resolveQuietWindow(
-            prisma,
-            data.customerId,
-            automation
-          );
-          const now = new Date();
-          if (isWithinQuietHours(quietHours, now, timeZone)) {
-            const resumeAt = computeNextQuietHoursEndUtc(quietHours, now, timeZone);
-            await enqueueAutomationJob(data, {
-              delayMs: Math.max(1000, resumeAt.getTime() - now.getTime()),
-            });
-            return;
-          }
-        }
-        const graph = workflowGraphSchema.parse(
-          (automation.conditions as { workflowGraph: unknown }).workflowGraph
-        );
-        // Only lead follow-ups stop on reply; reply-driven and appointment flows carry on.
-        const trigger = graph.nodes.find((n) => n.type === 'trigger');
-        if (
-          data.sequenceStartedAt &&
-          FOLLOW_UP_EVENT_TYPES.has(String(trigger?.config?.eventType ?? '')) &&
-          (await this.hasRepliedSince(data.customerId, data.recipientPhone, data.sequenceStartedAt))
-        ) {
-          return;
-        }
-        await this.executeWorkflowGraph({
-          sequenceStartedAt: data.sequenceStartedAt,
-          automation,
-          graph,
-          recipientName: data.recipientName,
-          recipientPhone: data.recipientPhone,
-          replyText: data.replyText,
-          buttonPayload: data.buttonPayload,
-          variables: data.variables,
-          startNodeId: data.workflowResumeNodeId,
-          isTest: Boolean(data.isTest),
-        });
-        return;
-      }
-    }
+    // Workflow delays now resume from the database. A job queued before that change is dropped.
+    if (data.workflowResumeNodeId) return;
 
     const res = await this.executeAutomationForRecipient({
       automationId: data.automationId,
@@ -2527,6 +2247,8 @@ export class AutomationsService {
     if (this.dueJobsRunning) return { processedJobs: 0, birthdaysTriggered: 0 };
     this.dueJobsRunning = true;
     try {
+      // A workflow problem must not stop reminders or birthdays.
+      await this.workflows.processDue(now).catch(() => 0);
       return await this.runDueScheduledJobs(now);
     } finally {
       this.dueJobsRunning = false;

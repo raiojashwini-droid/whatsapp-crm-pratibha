@@ -1573,3 +1573,40 @@ model ExternalImportMark {
 
   @@unique([customerId, recordType, recordId])
 }
+
+/// One contact's path through a visual workflow. Delays and waits resume from here.
+model WorkflowRun {
+  id            String    @id @default(uuid()) @db.Uuid
+  customerId    String    @db.Uuid
+  automationId  String    @db.Uuid
+  contactKey    String    @db.VarChar(32)
+  recipientName String    @db.VarChar(191)
+  eventType     String    @db.VarChar(64)
+  manual        Boolean   @default(false)
+  graph         Json
+  vars          Json
+  nodeId        String    @db.VarChar(64)
+  status        String    @db.VarChar(16)
+  resumeAt      DateTime?
+  steps         Int       @default(0)
+  replying      Boolean   @default(false)
+  lastReplyAt   DateTime?
+  activeKey     String?   @unique @db.VarChar(80)
+  dedupeKey     String    @unique @db.VarChar(255)
+  reason        String?   @db.VarChar(255)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([status, resumeAt])
+  @@index([customerId, contactKey, createdAt])
+  @@index([automationId, status])
+}
+
+model WorkflowStepSend {
+  id        String   @id @default(uuid()) @db.Uuid
+  runId     String   @db.Uuid
+  nodeId    String   @db.VarChar(64)
+  createdAt DateTime @default(now())
+
+  @@unique([runId, nodeId])
+}

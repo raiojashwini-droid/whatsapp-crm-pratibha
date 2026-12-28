@@ -39,7 +39,16 @@ export function memoryPrisma(seed: Record<string, Row[]> = {}, now: () => Date =
   let ids = 0;
   const nextId = () => `00000000-0000-4000-8000-${String((ids += 1)).padStart(12, '0')}`;
   const rows = (name: string) => (tables[name] ??= []);
+  // The unique indexes the workflow tables rely on, enforced as the database would.
+  const uniques: Record<string, string[][]> = {
+    workflowRun: [['activeKey'], ['dedupeKey']],
+    workflowStepSend: [['runId', 'nodeId']],
+  };
   const insert = (name: string, data: Row) => {
+    for (const fields of uniques[name] ?? []) {
+      const taken = rows(name).some((r) => fields.every((f) => data[f] != null && r[f] === data[f]));
+      if (taken) throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' });
+    }
     const row = { id: nextId(), createdAt: now(), updatedAt: now(), deletedAt: null, ...data };
     rows(name).push(row);
     return row;
