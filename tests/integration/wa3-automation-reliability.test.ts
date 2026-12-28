@@ -189,6 +189,12 @@ function createWa3MockPrisma() {
             e.duplicateKey === where.duplicateKey &&
             e.status === where.status
         ) ?? null,
+      findMany: async ({ where }: { where?: Record<string, unknown> } = {}) =>
+        automationExecutions.filter((e) =>
+          Object.entries(where ?? {}).every(([k, v]) => (typeof v === 'object' ? true : (e as Record<string, unknown>)[k] === v))
+        ),
+      update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) =>
+        Object.assign(automationExecutions.find((e) => (e as Record<string, unknown>).id === where.id)!, data),
       create: async ({ data }: { data: Record<string, unknown> }) => {
         const row = { id: `exec-${automationExecutions.length + 1}`, ...data };
         automationExecutions.push(row);

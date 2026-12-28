@@ -420,6 +420,12 @@ export function planReminder(params: {
   return { sendAt: new Date(Math.max(windowStart.getTime() - PRE_QUIET_MARGIN_MS, now.getTime())) };
 }
 
+/** Limits for sends that the minute poller would otherwise repeat. */
+const MAX_SEND_ATTEMPTS = 3;
+const SEND_RETRY_GAP_MS = 60 * 60 * 1000;
+/** Left on an attempt whose outcome was never recorded; it is not retried, so it cannot send twice. */
+const SEND_STARTED = 'Send started, result not recorded';
+
 export class AutomationsService {
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
@@ -1376,6 +1382,27 @@ export class AutomationsService {
       }
     }
 
+    // Birthdays are re-checked every minute, so their retries and skip logs are limited.
+    const polled = params.eventType === 'birthday' && Boolean(params.duplicateKey);
+    if (polled) {
+      const failures = await prisma.automationExecution.findMany({
+        where: {
+          customerId: params.customerId,
+          automationId: params.automationId,
+          duplicateKey: params.duplicateKey,
+          status: 'Failed',
+        },
+        select: { reason: true, executedAt: true },
+      });
+      const retryAfter = (params.now ?? new Date()).getTime() - SEND_RETRY_GAP_MS;
+      if (
+        failures.length >= MAX_SEND_ATTEMPTS ||
+        failures.some((f) => f.reason === SEND_STARTED || f.executedAt.getTime() > retryAfter)
+      ) {
+        return { status: 'Skipped', reason: 'Retry limit reached or waiting to retry' };
+      }
+    }
+
     const automation = await prisma.automation.findFirst({
       where: { id: params.automationId, customerId: params.customerId, deletedAt: null },
       include: { template: true },
@@ -1468,17 +1495,16 @@ export class AutomationsService {
         }
       }
 
-      await prisma.automationExecution.create({
-        data: {
+      await this.recordSkip(
+        {
           customerId: params.customerId,
           automationId: automation.id,
           recipientName: params.recipientName,
           recipientPhone: params.recipientPhone,
-          status: 'Skipped',
           reason: `Deferred due to quiet hours window until ${deferredFor.toISOString()}`,
-          duplicateKey: null,
         },
-      });
+        polled ? this.dailyLogKey(params.duplicateKey!, 'quiet', now, effectiveTz) : null
+      );
       return { status: 'Skipped', reason: 'Quiet hours active', deferredFor };
     }
 
@@ -1488,17 +1514,16 @@ export class AutomationsService {
       contactId: params.contactId,
     });
     if (!consent.allowed) {
-      await prisma.automationExecution.create({
-        data: {
+      await this.recordSkip(
+        {
           customerId: params.customerId,
           automationId: automation.id,
           recipientName: params.recipientName,
           recipientPhone: params.recipientPhone,
-          status: 'Skipped',
           reason: consent.reason.slice(0, 255),
-          duplicateKey: null,
         },
-      });
+        polled ? this.dailyLogKey(params.duplicateKey!, 'consent', now, effectiveTz) : null
+      );
       return { status: 'Skipped', reason: consent.reason };
     }
 
@@ -1529,6 +1554,20 @@ export class AutomationsService {
     let execStatus: 'Success' | 'Failed' = 'Success';
     let execReason = 'WhatsApp message dispatched';
 
+    const record = {
+      customerId: params.customerId,
+      automationId: automation.id,
+      recipientName: params.recipientName,
+      recipientPhone: params.recipientPhone,
+      duplicateKey: params.duplicateKey ?? null,
+    };
+    const attempt =
+      polled && this.whatsappDispatch
+        ? await prisma.automationExecution.create({
+            data: { ...record, status: 'Failed', reason: SEND_STARTED, executedAt: now },
+          })
+        : null;
+
     if (this.whatsappDispatch) {
       const category: PricingCategory = automation.template?.category ?? 'Utility';
       const built: TemplateSendResult = automation.template
@@ -1540,18 +1579,23 @@ export class AutomationsService {
           })
         : { ok: true, components: undefined };
 
-      const res = !built.ok ? built : await this.whatsappDispatch.sendDirectMessage({
-        customerId: params.customerId,
-        phone: params.recipientPhone,
-        contactName: params.recipientName,
-        type: automation.template ? 'template' : 'text',
-        body: bodyText,
-        templateName: automation.template?.name,
-        templateLanguage: automation.template?.language,
-        templateComponents: built.components,
-        pricingCategory: category,
-        note: `Automation (${params.eventType || automation.type}): ${automation.name}`,
-      });
+      const send = async () =>
+        !built.ok ? built : await this.whatsappDispatch!.sendDirectMessage({
+          customerId: params.customerId,
+          phone: params.recipientPhone,
+          contactName: params.recipientName,
+          type: automation.template ? 'template' : 'text',
+          body: bodyText,
+          templateName: automation.template?.name,
+          templateLanguage: automation.template?.language,
+          templateComponents: built.components,
+          pricingCategory: category,
+          note: `Automation (${params.eventType || automation.type}): ${automation.name}`,
+        });
+      // A polled send that throws is a counted failure and must not stop the other contacts.
+      const res = attempt
+        ? await send().catch(() => ({ ok: false as const, errorReason: 'WhatsApp dispatch failed' }))
+        : await send();
 
       if (!res.ok) {
         execStatus = 'Failed';
@@ -1561,19 +1605,52 @@ export class AutomationsService {
       execReason = 'Dispatch service unavailable in current context';
     }
 
-    await prisma.automationExecution.create({
-      data: {
-        customerId: params.customerId,
-        automationId: automation.id,
-        recipientName: params.recipientName,
-        recipientPhone: params.recipientPhone,
-        status: execStatus,
-        reason: execReason,
-        duplicateKey: params.duplicateKey ?? null,
-      },
-    });
+    if (attempt) {
+      await prisma.automationExecution.update({
+        where: { id: attempt.id },
+        data: { status: execStatus, reason: execReason },
+      });
+    } else {
+      await prisma.automationExecution.create({
+        data: { ...record, status: execStatus, reason: execReason },
+      });
+    }
 
     return { status: execStatus, reason: execReason };
+  }
+
+  private dailyLogKey(key: string, kind: string, now: Date, timeZone: string): string {
+    const { year, month, day } = getLocalPartsInTimeZone(now, timeZone);
+    return `${key}:${kind}:${year}-${month}-${day}`;
+  }
+
+  /** Writes a Skipped row; with a log key, only the first one for that key. */
+  private async recordSkip(
+    row: {
+      customerId: string;
+      automationId: string;
+      recipientName: string;
+      recipientPhone: string;
+      reason: string;
+    },
+    logKey: string | null
+  ): Promise<void> {
+    const prisma = this.getPrisma();
+    if (logKey) {
+      const logged = await prisma.automationExecution.findFirst({
+        where: {
+          customerId: row.customerId,
+          automationId: row.automationId,
+          duplicateKey: logKey,
+          status: 'Skipped',
+        },
+        select: { id: true },
+      });
+      if (logged) return;
+    }
+    await prisma.automationExecution.create({
+      data: { ...row, status: 'Skipped', duplicateKey: logKey },
+    });
   }
 
   async fireEventTrigger(
@@ -2243,6 +2320,13 @@ export class AutomationsService {
             ? (job.payload as Record<string, string>)
             : {};
 
+        // Kept across retries, which move scheduledFor, so a rule that already sent stays sent.
+        const fallbackKey =
+          payloadObj.__dedupeBase ||
+          `${job.eventType}:${job.appointmentId || job.invoiceId || job.id}:${job.scheduledFor
+            .toISOString()
+            .slice(0, 13)}`;
+
         try {
           const variables = {
             ...Object.fromEntries(
@@ -2266,9 +2350,6 @@ export class AutomationsService {
             now,
             variables,
           };
-          const fallbackKey = `${job.eventType}:${job.appointmentId || job.invoiceId || job.id}:${job.scheduledFor
-            .toISOString()
-            .slice(0, 13)}`;
 
           let status: string;
           let skipReason: string | undefined;
@@ -2302,9 +2383,19 @@ export class AutomationsService {
           });
           processedJobs += 1;
         } catch {
-          // Leave the job due so the next tick retries it.
+          const attempts = Number(payloadObj.__attempts ?? 0) + 1;
           await prisma.scheduledAutomationJob
-            .update({ where: { id: job.id }, data: { status: 'Pending' } })
+            .update({
+              where: { id: job.id },
+              data:
+                attempts >= MAX_SEND_ATTEMPTS
+                  ? { status: 'Failed', executedAt: new Date(), cancelReason: `Failed ${attempts} times` }
+                  : {
+                      status: 'Pending',
+                      scheduledFor: new Date(now.getTime() + SEND_RETRY_GAP_MS),
+                      payload: { ...payloadObj, __attempts: String(attempts), __dedupeBase: fallbackKey },
+                    },
+            })
             .catch(() => {});
         }
       }
