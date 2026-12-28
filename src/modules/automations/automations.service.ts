@@ -18,6 +18,19 @@ import {
   protectWorkflowSecrets,
   revealSecret,
 } from './workflowSecrets';
+import {
+  CONFIRMATION_WINDOW_MS,
+  enabledSteps,
+  isBirthdayOn,
+  LAST_SEND_HOUR,
+  recipeOf,
+  recipeSchema,
+  reminderDeadline,
+  retryGapMs,
+  timingSignature,
+  type Recipe,
+  type RecipeStep,
+} from './recipes';
 import { getPrismaClient } from '../../config/database';
 import { DEFAULT_QUIET_HOURS, DEFAULT_QUIET_TIMEZONE } from '../../common/utils/quietDefaults';
 import { enqueueAutomationJob, type AutomationRunJobData } from '../../queues';
@@ -426,6 +439,30 @@ const SEND_RETRY_GAP_MS = 60 * 60 * 1000;
 /** Left on an attempt whose outcome was never recorded; it is not retried, so it cannot send twice. */
 const SEND_STARTED = 'Send started, result not recorded';
 
+interface RecipeContext {
+  rule: { id: string; customerId: string };
+  now: Date;
+  quietHours: unknown;
+  timeZone: string;
+  /** Nothing that was due before this is sent. */
+  since: Date;
+}
+
+async function forEachPage<T extends { id: string }>(
+  load: (cursor: { take: number; cursor?: { id: string }; skip?: number }) => Promise<T[]>,
+  handle: (row: T) => Promise<void>
+): Promise<void> {
+  const take = 250;
+  let last: string | undefined;
+  for (;;) {
+    const rows = await load({ take, ...(last ? { cursor: { id: last }, skip: 1 } : {}) });
+    for (const row of rows) await handle(row);
+    const next = rows[rows.length - 1]?.id;
+    if (rows.length < take || !next || next === last) return;
+    last = next;
+  }
+}
+
 export class AutomationsService {
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
@@ -521,15 +558,26 @@ export class AutomationsService {
       workflowGraphSchema.parse((dto.conditions as { workflowGraph: unknown }).workflowGraph);
     }
 
-    const conditions = protectWorkflowSecrets(dto.conditions, null, this.options.env);
+    let conditions: unknown = protectWorkflowSecrets(dto.conditions, null, this.options.env);
+    let status = dto.status;
+    let type = dto.type;
+    let templateId = dto.templateId ?? null;
+    if ((dto.conditions as { recipe?: unknown } | null | undefined)?.recipe) {
+      const recipe = this.parseRecipe((dto.conditions as { recipe: unknown }).recipe);
+      delete recipe.effectiveFrom;
+      conditions = { recipe };
+      status = 'Draft';
+      type = `recipe_${recipe.kind}`;
+      templateId = null;
+    }
 
     const created = await prisma.automation.create({
       data: {
         customerId,
-        templateId: dto.templateId ?? null,
+        templateId,
         name: dto.name,
         description: dto.description ?? null,
-        type: dto.type,
+        type,
         triggerType: dto.triggerType,
         quietHours: dto.quietHours ? (dto.quietHours as Prisma.InputJsonValue) : undefined,
         conditions: conditions ? (conditions as Prisma.InputJsonValue) : undefined,
@@ -540,7 +588,7 @@ export class AutomationsService {
           ? (dto.variableMappings as Prisma.InputJsonValue)
           : undefined,
         schedule: dto.schedule ? (dto.schedule as Prisma.InputJsonValue) : undefined,
-        status: dto.status,
+        status,
       },
     });
     return maskWorkflowSecrets(created);
@@ -585,11 +633,13 @@ export class AutomationsService {
       workflowGraphSchema.parse((dto.conditions as { workflowGraph: unknown }).workflowGraph);
     }
 
-    const conditions = protectWorkflowSecrets(
+    let conditions: unknown = protectWorkflowSecrets(
       dto.conditions,
       existing.conditions,
       this.options.env
     );
+    const recipeConditions = await this.prepareRecipeUpdate(existing, dto);
+    if (recipeConditions) conditions = recipeConditions;
 
     const updated = await prisma.automation.update({
       where: { id },
@@ -597,12 +647,12 @@ export class AutomationsService {
         ...(dto.templateId !== undefined ? { templateId: dto.templateId } : {}),
         ...(dto.name !== undefined ? { name: dto.name } : {}),
         ...(dto.description !== undefined ? { description: dto.description } : {}),
-        ...(dto.type !== undefined ? { type: dto.type } : {}),
+        ...(dto.type !== undefined && !recipeConditions ? { type: dto.type } : {}),
         ...(dto.triggerType !== undefined ? { triggerType: dto.triggerType } : {}),
         ...(dto.quietHours !== undefined
           ? { quietHours: dto.quietHours as Prisma.InputJsonValue }
           : {}),
-        ...(dto.conditions !== undefined
+        ...(dto.conditions !== undefined || recipeConditions
           ? { conditions: conditions as Prisma.InputJsonValue }
           : {}),
         ...(dto.audienceConfig !== undefined
@@ -1107,6 +1157,7 @@ export class AutomationsService {
     rule: { type: string; conditions: unknown },
     eventType: AutomationEventType
   ): boolean {
+    if (recipeOf(rule)) return false;
     if (rule.type === eventType) return true;
     if (rule.conditions && typeof rule.conditions === 'object') {
       const condEvent = (rule.conditions as { eventType?: string }).eventType;
@@ -1364,6 +1415,8 @@ export class AutomationsService {
     invoiceId?: string;
     now?: Date;
     deferIfQuietHours?: boolean;
+    /** A recipe step: it brings its own template, and the poller has already applied the timing. */
+    step?: RecipeStep;
   }): Promise<{ status: 'Success' | 'Failed' | 'Skipped'; reason: string; deferredFor?: Date }> {
     const prisma = this.getPrisma();
 
@@ -1383,7 +1436,9 @@ export class AutomationsService {
     }
 
     // Birthdays are re-checked every minute, so their retries and skip logs are limited.
-    const polled = params.eventType === 'birthday' && Boolean(params.duplicateKey);
+    const polled =
+      (params.eventType === 'birthday' || Boolean(params.step)) && Boolean(params.duplicateKey);
+    const retryGap = params.step ? retryGapMs(params.step.hoursBefore) : SEND_RETRY_GAP_MS;
     if (polled) {
       const failures = await prisma.automationExecution.findMany({
         where: {
@@ -1394,12 +1449,20 @@ export class AutomationsService {
         },
         select: { reason: true, executedAt: true },
       });
-      const retryAfter = (params.now ?? new Date()).getTime() - SEND_RETRY_GAP_MS;
+      const retryAfter = (params.now ?? new Date()).getTime() - retryGap;
       if (
         failures.length >= MAX_SEND_ATTEMPTS ||
         failures.some((f) => f.reason === SEND_STARTED || f.executedAt.getTime() > retryAfter)
       ) {
         return { status: 'Skipped', reason: 'Retry limit reached or waiting to retry' };
+      }
+      // A birthday wish from an old rule is not retried late at night or the next morning.
+      if (failures.length > 0 && params.eventType === 'birthday') {
+        const now = params.now ?? new Date();
+        const zone = await this.resolveTenantTimeZone(prisma, params.customerId);
+        if (getLocalPartsInTimeZone(now, zone).hour >= LAST_SEND_HOUR) {
+          return { status: 'Skipped', reason: 'Too late to retry' };
+        }
       }
     }
 
@@ -1410,6 +1473,16 @@ export class AutomationsService {
 
     if (!automation || automation.status !== 'Active') {
       return { status: 'Skipped', reason: 'Automation rule is not active' };
+    }
+    if (params.step) {
+      const template = await prisma.whatsAppTemplate.findFirst({
+        where: { id: params.step.templateId ?? '', customerId: params.customerId, deletedAt: null },
+      });
+      if (!template || template.status !== 'Approved') {
+        return { status: 'Skipped', reason: 'Recipe template is not approved' };
+      }
+      automation.template = template;
+      automation.variableMappings = (params.step.variableMappings ?? {}) as Prisma.JsonObject;
     }
 
     const now = params.now ?? new Date();
@@ -2354,7 +2427,11 @@ export class AutomationsService {
           let status: string;
           let skipReason: string | undefined;
           let deferredFor: Date | undefined;
-          if (job.automationId) {
+          const deadline = payloadObj.__attempts ? await this.reminderRetryDeadline(job) : null;
+          if (deadline && now > deadline) {
+            status = 'Skipped';
+            skipReason = 'Too late to retry';
+          } else if (job.automationId) {
             // A job deferred for one rule replays that rule only.
             const result = await this.executeAutomationForRecipient({
               ...base,
@@ -2384,15 +2461,23 @@ export class AutomationsService {
           processedJobs += 1;
         } catch {
           const attempts = Number(payloadObj.__attempts ?? 0) + 1;
+          const gap = job.eventType === 'appointment.day_reminder' ? retryGapMs(2) : SEND_RETRY_GAP_MS;
+          const retryAt = new Date(now.getTime() + gap);
+          const deadline = await this.reminderRetryDeadline(job).catch(() => null);
+          const tooLate = Boolean(deadline && retryAt > deadline);
           await prisma.scheduledAutomationJob
             .update({
               where: { id: job.id },
               data:
-                attempts >= MAX_SEND_ATTEMPTS
-                  ? { status: 'Failed', executedAt: new Date(), cancelReason: `Failed ${attempts} times` }
+                attempts >= MAX_SEND_ATTEMPTS || tooLate
+                  ? {
+                      status: 'Failed',
+                      executedAt: new Date(),
+                      cancelReason: tooLate ? 'Too late to retry' : `Failed ${attempts} times`,
+                    }
                   : {
                       status: 'Pending',
-                      scheduledFor: new Date(now.getTime() + SEND_RETRY_GAP_MS),
+                      scheduledFor: retryAt,
                       payload: { ...payloadObj, __attempts: String(attempts), __dedupeBase: fallbackKey },
                     },
             })
@@ -2462,6 +2547,259 @@ export class AutomationsService {
       }
     }
 
+    await this.runRecipes(now);
+
     return { processedJobs, birthdaysTriggered };
+  }
+
+  /** Latest time a retried appointment reminder is still useful; null for other jobs. */
+  private async reminderRetryDeadline(job: {
+    customerId: string;
+    appointmentId?: string | null;
+    eventType: string;
+  }): Promise<Date | null> {
+    if (!job.appointmentId || !APPOINTMENT_REMINDER_EVENTS.has(job.eventType)) return null;
+    const at = (
+      await this.resolveAppointmentTimes(this.getPrisma(), job.customerId, [job.appointmentId])
+    ).get(job.appointmentId);
+    return at ? reminderDeadline(at, job.eventType === 'appointment.reminder' ? 24 : 2) : null;
+  }
+
+  private parseRecipe(raw: unknown): Recipe {
+    const parsed = recipeSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new BadRequestError(parsed.error.issues[0]?.message ?? 'Invalid recipe settings');
+    }
+    return parsed.data;
+  }
+
+  private async prepareRecipeUpdate(
+    existing: { id: string; customerId: string; status: string; conditions: unknown },
+    dto: UpdateAutomationDto
+  ): Promise<{ recipe: Recipe } | null> {
+    const saved = recipeOf(existing);
+    const incoming = (dto.conditions as { recipe?: unknown } | null | undefined)?.recipe;
+    if (!saved) {
+      if (incoming) throw new BadRequestError('Create a new recipe instead of converting a rule');
+      return null;
+    }
+    if (dto.conditions !== undefined && !incoming) {
+      throw new BadRequestError('This is a recipe: change it in the recipe editor');
+    }
+    // Edits that touch neither the recipe nor its status (such as quiet hours) need no re-check.
+    if (!incoming && dto.status === undefined) return null;
+    const recipe = incoming ? this.parseRecipe(incoming) : { ...saved };
+    if (recipe.kind !== saved.kind) throw new BadRequestError('The recipe kind cannot be changed');
+    delete recipe.effectiveFrom;
+
+    if ((dto.status ?? existing.status) === 'Active') {
+      await this.assertRecipeCanRun(existing, recipe);
+      const unchanged =
+        existing.status === 'Active' && timingSignature(recipe) === timingSignature(saved);
+      recipe.effectiveFrom =
+        unchanged && saved.effectiveFrom ? saved.effectiveFrom : new Date().toISOString();
+    }
+    return { recipe };
+  }
+
+  private async assertRecipeCanRun(
+    existing: { id: string; customerId: string },
+    recipe: Recipe
+  ): Promise<void> {
+    const prisma = this.getPrisma();
+    const steps = enabledSteps(recipe);
+    if (steps.length === 0) throw new BadRequestError('Turn on at least one message');
+
+    const others = (
+      await prisma.automation.findMany({
+        where: { customerId: existing.customerId, status: 'Active', deletedAt: null },
+      })
+    ).filter((rule) => rule.id !== existing.id);
+    const conflict = others.find(
+      (rule) =>
+        recipeOf(rule)?.kind === recipe.kind ||
+        steps.some((step) => this.matchesEvent(rule, step.legacyEvent))
+    );
+    if (conflict) {
+      throw new BadRequestError(`Pause "${conflict.name}" first: it sends the same messages`);
+    }
+
+    for (const step of steps) {
+      const template = step.templateId
+        ? await prisma.whatsAppTemplate.findFirst({
+            where: { id: step.templateId, customerId: existing.customerId, deletedAt: null },
+          })
+        : null;
+      if (!template || template.status !== 'Approved') {
+        throw new BadRequestError(`Choose an approved template for the ${step.name} message`);
+      }
+      const mappings = this.toMappingRecord(step.variableMappings);
+      if (getBodyPlaceholderKeys(template.body).some((key) => !mappings[key])) {
+        throw new BadRequestError(`Fill every template variable of the ${step.name} message`);
+      }
+      const built = this.buildTemplateComponents({
+        template,
+        bodyParameters: [],
+        variableMappings: step.variableMappings,
+        vars: { name: 'Sample' },
+      });
+      if (!built.ok) throw new BadRequestError(built.errorReason);
+    }
+  }
+
+  private async runRecipes(now: Date): Promise<void> {
+    const prisma = this.getPrisma();
+    if (typeof (prisma as unknown as { automation?: unknown }).automation !== 'object') return;
+    const active = await prisma.automation.findMany({
+      where: { status: 'Active', deletedAt: null, type: { startsWith: 'recipe_' } },
+    });
+
+    for (const rule of active) {
+      const recipe = recipeOf(rule);
+      if (!recipe?.effectiveFrom) continue;
+      try {
+        const legacy = (
+          await prisma.automation.findMany({
+            where: { customerId: rule.customerId, status: 'Active', deletedAt: null },
+          })
+        ).filter((other) => other.customerId === rule.customerId);
+        // An old rule switched on later keeps working; the recipe step steps aside.
+        const steps = enabledSteps(recipe).filter(
+          (step) => !legacy.some((other) => this.matchesEvent(other, step.legacyEvent))
+        );
+        if (steps.length === 0) continue;
+        const { quietHours, timeZone } = await this.resolveQuietWindow(prisma, rule.customerId, rule);
+        if (isWithinQuietHours(quietHours, now, timeZone)) continue;
+
+        const context = { rule, now, quietHours, timeZone, since: new Date(recipe.effectiveFrom) };
+        if (recipe.kind === 'birthday') {
+          await this.runBirthdayRecipe(context, recipe.sendTime, steps[0]!);
+        } else {
+          await this.runAppointmentRecipe(context, steps);
+        }
+      } catch {
+        // One broken recipe must not stop the others; it is tried again on the next tick.
+      }
+    }
+  }
+
+  private async runBirthdayRecipe(
+    context: RecipeContext,
+    sendTime: string,
+    step: RecipeStep
+  ): Promise<void> {
+    const { rule, now, quietHours, timeZone, since } = context;
+    const today = getLocalPartsInTimeZone(now, timeZone);
+    const [hour, minute] = sendTime.split(':').map(Number) as [number, number];
+    let due = zonedLocalToUtc({ ...today, hour, minute, second: 0, timeZone });
+    // A send time inside quiet hours waits for them to end.
+    if (isWithinQuietHours(quietHours, due, timeZone)) {
+      due = computeNextQuietHoursEndUtc(quietHours, due, timeZone);
+    }
+    if (now < due || due < since || today.hour >= LAST_SEND_HOUR) return;
+
+    await forEachPage(
+      (cursor) =>
+        this.getPrisma().contact.findMany({
+          where: {
+            customerId: rule.customerId,
+            deletedAt: null,
+            dateOfBirth: { not: null },
+            consentStatus: 'Opted_In',
+          },
+          select: { id: true, name: true, phone: true, dateOfBirth: true },
+          orderBy: { id: 'asc' },
+          ...cursor,
+        }),
+      async (contact) => {
+        if (!contact.dateOfBirth || !isBirthdayOn(new Date(contact.dateOfBirth), today)) return;
+        await this.executeAutomationForRecipient({
+          automationId: rule.id,
+          customerId: rule.customerId,
+          recipientName: contact.name,
+          recipientPhone: contact.phone,
+          contactId: contact.id,
+          duplicateKey: `${rule.id}:recipe.birthday:${contact.id}:${today.year}`,
+          variables: { name: contact.name },
+          now,
+          step,
+        });
+      }
+    );
+  }
+
+  private async runAppointmentRecipe(context: RecipeContext, steps: RecipeStep[]): Promise<void> {
+    const { rule, now, quietHours, timeZone, since } = context;
+    const prisma = this.getPrisma();
+
+    // Read from the record on every tick, so cancelling stops and rescheduling resets by itself.
+    await forEachPage(
+      (cursor) =>
+        prisma.appointment.findMany({
+          where: {
+            customerId: rule.customerId,
+            status: { in: ['Scheduled', 'Confirmed', 'Rescheduled'] },
+          },
+          orderBy: { id: 'asc' },
+          ...cursor,
+        }),
+      async (appointment) => {
+        const zone = await this.resolveAppointmentTimeZone(
+          prisma,
+          rule.customerId,
+          appointment.timezone
+        );
+        const at = parseAppointmentDateTime(
+          appointment.scheduledDate,
+          appointment.scheduledTime,
+          zone
+        );
+        if (!at || at <= now) return;
+
+        for (const step of steps) {
+          let key = `${rule.id}:recipe.${step.name}:${appointment.id}`;
+          if (step.name === 'confirmation') {
+            const bookedAt = appointment.createdAt;
+            if (bookedAt < since || now.getTime() - bookedAt.getTime() > CONFIRMATION_WINDOW_MS) {
+              continue;
+            }
+          } else {
+            let due = new Date(at.getTime() - step.hoursBefore * 60 * 60 * 1000);
+            const deadline = reminderDeadline(at, step.hoursBefore);
+            if (isWithinQuietHours(quietHours, due, timeZone)) {
+              const quietEnd = computeNextQuietHoursEndUtc(quietHours, due, timeZone);
+              // Waiting would be too late, so it goes just before quiet hours begin.
+              due =
+                quietEnd <= deadline
+                  ? quietEnd
+                  : new Date(
+                      computeQuietHoursStartUtc(quietHours, due, timeZone).getTime() -
+                        PRE_QUIET_MARGIN_MS
+                    );
+            }
+            if (now < due || now > deadline || due < since) continue;
+            key += `:${at.toISOString()}`;
+          }
+
+          await this.executeAutomationForRecipient({
+            automationId: rule.id,
+            customerId: rule.customerId,
+            recipientName: appointment.customerName,
+            recipientPhone: appointment.phone,
+            contactId: appointment.contactId ?? undefined,
+            duplicateKey: key,
+            variables: {
+              name: appointment.customerName,
+              appointmentType: appointment.appointmentType,
+              counselorName: appointment.counselorName ?? '',
+              date: appointment.scheduledDate,
+              time: appointment.scheduledTime,
+            },
+            now,
+            step,
+          });
+        }
+      }
+    );
   }
 }
