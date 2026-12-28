@@ -37,6 +37,7 @@ import {
   type Recipe,
   type RecipeStep,
 } from './recipes';
+import { importCutoff, type ImportRecordType } from './importMarks';
 import {
   checkInvoice,
   checkPlan,
@@ -485,9 +486,26 @@ const TELEGRAM_CONTACTS: Prisma.ContactWhereInput = {
 
 type CustomRecipe = Extract<Recipe, { kind: 'custom' }>;
 
+/** Which record a custom reminder is about, for the client-pull cutoff. */
+function importMarkOf(
+  field: { source: string; key: string },
+  record: { id: string; contactId?: string | null }
+): Candidate['mark'] {
+  if (field.source !== 'own') {
+    if (field.key === 'invoice_due') return { type: 'invoice', id: record.id, dated: true };
+    if (field.key === 'appointment_date') return { type: 'appointment', id: record.id, dated: true };
+    if (field.key === 'plan_expiry') return { type: 'membership', id: record.id, dated: true };
+    if (field.key === 'plan_start') return { type: 'membership', id: record.id, dated: false };
+  }
+  // Birthdays, "customer since" and own dates belong to the contact and return every year.
+  return { type: 'contact', id: record.contactId ?? record.id, dated: false };
+}
+
 interface Candidate {
   id: string;
   date: Date;
+  /** The record a client pull may have marked; `dated` when its date passing makes it past due. */
+  mark: { type: ImportRecordType; id: string; dated: boolean };
   step: RecipeStep;
   check: () => Promise<RecordCheck>;
 }
@@ -1239,7 +1257,7 @@ export class AutomationsService {
     return aliases.includes(rule.type);
   }
 
-  private async resolveTenantTimeZone(
+  async resolveTenantTimeZone(
     prisma: PrismaClient,
     customerId: string,
     preferredTz?: string | null
@@ -2314,6 +2332,72 @@ export class AutomationsService {
     return { cancelledPrevious };
   }
 
+  /** Queued messages follow an invoice's balance: stopped when nothing is owed. Sends nothing. */
+  async syncQueuedPaymentJobs(params: {
+    customerId: string;
+    invoiceId: string;
+    currency: string;
+    outstanding: number;
+  }): Promise<void> {
+    const prisma = this.getPrisma();
+    if (
+      typeof (prisma as unknown as { scheduledAutomationJob?: unknown }).scheduledAutomationJob !==
+      'object'
+    ) {
+      return;
+    }
+    const queued = {
+      customerId: params.customerId,
+      invoiceId: params.invoiceId,
+      status: 'Pending',
+    };
+    if (params.outstanding <= 0) {
+      await prisma.scheduledAutomationJob.updateMany({
+        where: queued,
+        data: { status: 'Cancelled', cancelReason: 'Payment received' },
+      });
+      return;
+    }
+    // Part payment: reminders stay queued and quote the balance, not the old amount.
+    const jobs = await prisma.scheduledAutomationJob.findMany({ where: queued });
+    for (const job of jobs) {
+      const payload = (job.payload ?? {}) as Prisma.JsonObject;
+      if (job.eventType === 'payment.received' || !payload.amount) continue;
+      await prisma.scheduledAutomationJob.update({
+        where: { id: job.id },
+        data: {
+          payload: { ...payload, amount: `${params.currency} ${params.outstanding.toFixed(2)}` },
+        },
+      });
+    }
+  }
+
+  /**
+   * An appointment as a client pull left it: reminders are queued, moved or cancelled to match.
+   * No booking, reschedule or cancellation message is sent.
+   */
+  async syncImportedAppointment(
+    appointment: AppointmentReminderTarget,
+    moved: boolean,
+    now: Date
+  ): Promise<void> {
+    const { customerId, id } = appointment;
+    if (['Cancelled', 'Completed', 'Missed'].includes(String(appointment.status))) {
+      await this.cancelAppointmentReminders(customerId, id, `Appointment ${String(appointment.status).toLowerCase()}`);
+      return;
+    }
+    if (moved) {
+      await this.cancelAppointmentReminders(customerId, id, 'Appointment rescheduled');
+    } else {
+      const queued = await this.getPrisma().scheduledAutomationJob.findFirst({
+        where: { customerId, appointmentId: id },
+        select: { id: true },
+      });
+      if (queued) return;
+    }
+    await this.scheduleAppointmentReminders(appointment, { now });
+  }
+
   async handlePaymentEvent(params: {
     customerId: string;
     invoiceId: string;
@@ -2329,38 +2413,8 @@ export class AutomationsService {
   }): Promise<void> {
     const prisma = this.getPrisma();
 
-    if (
-      params.eventType === 'payment.received' &&
-      typeof (prisma as unknown as { scheduledAutomationJob?: unknown }).scheduledAutomationJob ===
-        'object'
-    ) {
-      const queued = {
-        customerId: params.customerId,
-        invoiceId: params.invoiceId,
-        status: 'Pending',
-      };
-      if (params.outstanding <= 0) {
-        await prisma.scheduledAutomationJob.updateMany({
-          where: queued,
-          data: { status: 'Cancelled', cancelReason: 'Payment received' },
-        });
-      } else {
-        // Part payment: reminders stay queued and quote the balance, not the old amount.
-        const jobs = await prisma.scheduledAutomationJob.findMany({ where: queued });
-        for (const job of jobs) {
-          const payload = (job.payload ?? {}) as Prisma.JsonObject;
-          if (job.eventType === 'payment.received' || !payload.amount) continue;
-          await prisma.scheduledAutomationJob.update({
-            where: { id: job.id },
-            data: {
-              payload: {
-                ...payload,
-                amount: `${params.currency} ${params.outstanding.toFixed(2)}`,
-              },
-            },
-          });
-        }
-      }
+    if (params.eventType === 'payment.received') {
+      await this.syncQueuedPaymentJobs(params);
     }
 
     await this.fireEventTrigger({
@@ -2825,6 +2879,7 @@ export class AutomationsService {
           if (!isBirthdayOn(dob, localNow)) {
             continue;
           }
+          if (await this.importedToday(contact.customerId, contact.id, localNow, tenantTz)) continue;
 
           const res = await this.fireEventTrigger({
             customerId: contact.customerId,
@@ -3007,6 +3062,7 @@ export class AutomationsService {
         async (contact) => {
           const dob = contact.dateOfBirth;
           if (!dob || !isBirthdayOn(dob, today)) return;
+          if (await this.importedToday(rule.customerId, contact.id, today, zone)) return;
           await this.executeAutomationForRecipient({
             automationId: rule.id,
             customerId: rule.customerId,
@@ -3061,6 +3117,19 @@ export class AutomationsService {
         // One broken recipe must not stop the others; it is tried again on the next tick.
       }
     }
+  }
+
+  /** An old birthday rule has no send time, so a birthday on the day of import counts as past. */
+  private async importedToday(
+    customerId: string,
+    contactId: string,
+    today: { year: number; month: number; day: number },
+    timeZone: string
+  ): Promise<boolean> {
+    const cutoff = await importCutoff(this.getPrisma(), customerId, 'contact', contactId);
+    if (!cutoff) return false;
+    const local = getLocalPartsInTimeZone(cutoff, timeZone);
+    return local.year === today.year && local.month === today.month && local.day === today.day;
   }
 
   private isOldRuleFor(
@@ -3165,6 +3234,7 @@ export class AutomationsService {
           candidates.push({
             id: invoice.id,
             date: invoice.dueDate,
+            mark: { type: 'invoice', id: invoice.id, dated: true },
             step,
             check: () => this.checkFeeRecord(rule.customerId, invoice.id, offsetDays, target, needsOptIn),
           });
@@ -3177,13 +3247,14 @@ export class AutomationsService {
           candidates.push({
             id: plan.id,
             date: plan.expiryDate!,
+            mark: { type: 'membership', id: plan.id, dated: true },
             step,
             check: () => this.checkPlanRecord(rule.customerId, plan.id, target, needsOptIn),
           });
         }
       }
     }
-    await this.sendOnePerContact(context, candidates, window.dateKey);
+    await this.sendOnePerContact(context, candidates, window);
   }
 
   /** Today's workspace date once the send time has come, or null when nothing should go now. */
@@ -3200,6 +3271,8 @@ export class AutomationsService {
 
     const sinceLocal = getLocalPartsInTimeZone(since, timeZone);
     return {
+      due,
+      timeZone,
       todayDay: Date.UTC(today.year, today.month - 1, today.day),
       sinceDay: Date.UTC(sinceLocal.year, sinceLocal.month - 1, sinceLocal.day),
       dateKey: `${today.year}-${today.month}-${today.day}`,
@@ -3209,7 +3282,7 @@ export class AutomationsService {
   private async sendOnePerContact(
     context: RecipeContext,
     candidates: Candidate[],
-    dateKey: string
+    { dateKey, due, timeZone }: { dateKey: string; due: Date; timeZone: string }
   ): Promise<void> {
     const { rule, now } = context;
     // Oldest date first, so the most pressing record is the one that gets the day's message.
@@ -3218,6 +3291,13 @@ export class AutomationsService {
     const messaged = new Set<string>();
     for (const candidate of candidates) {
       try {
+        const { type, id, dated } = candidate.mark;
+        const cutoff = await importCutoff(this.getPrisma(), rule.customerId, type, id);
+        if (cutoff) {
+          const local = getLocalPartsInTimeZone(cutoff, timeZone);
+          const cutoffDay = Date.UTC(local.year, local.month - 1, local.day);
+          if (due < cutoff || (dated && dayOf(candidate.date) < cutoffDay)) continue;
+        }
         const found = await candidate.check();
         const phone = found.phone.replace(/\D/g, '');
         const skip = (reason: string) =>
@@ -3286,12 +3366,13 @@ export class AutomationsService {
         candidates.push({
           id: record.id,
           date,
+          mark: importMarkOf(recipe.dateField, record),
           step,
           check: () => this.checkCustomRecord(context, recipe, record.id, target, dateKey),
         });
       }
     });
-    await this.sendOnePerContact(context, candidates, dateKey);
+    await this.sendOnePerContact(context, candidates, window);
   }
 
   /** Every record holding the recipe's date, or just one of them when an id is given. */
@@ -3498,6 +3579,8 @@ export class AutomationsService {
         }),
       async (contact) => {
         if (!contact.dateOfBirth || !isBirthdayOn(new Date(contact.dateOfBirth), today)) return;
+        const cutoff = await importCutoff(this.getPrisma(), rule.customerId, 'contact', contact.id);
+        if (cutoff && due < cutoff) return;
         await this.executeAutomationForRecipient({
           automationId: rule.id,
           customerId: rule.customerId,
@@ -3540,12 +3623,14 @@ export class AutomationsService {
           zone
         );
         if (!at || at <= now) return;
+        const cutoff = await importCutoff(prisma, rule.customerId, 'appointment', appointment.id);
 
         for (const step of steps) {
           let key = `${rule.id}:recipe.${step.name}:${appointment.id}`;
           if (step.name === 'confirmation') {
             const bookedAt = appointment.createdAt;
-            if (bookedAt < since || now.getTime() - bookedAt.getTime() > CONFIRMATION_WINDOW_MS) {
+            // A pulled appointment was booked in the client's software, so it gets no confirmation.
+            if (cutoff || bookedAt < since || now.getTime() - bookedAt.getTime() > CONFIRMATION_WINDOW_MS) {
               continue;
             }
           } else {
@@ -3562,7 +3647,7 @@ export class AutomationsService {
                         PRE_QUIET_MARGIN_MS
                     );
             }
-            if (now < due || now > deadline || due < since) continue;
+            if (now < due || now > deadline || due < since || (cutoff && due < cutoff)) continue;
             key += `:${at.toISOString()}`;
           }
 

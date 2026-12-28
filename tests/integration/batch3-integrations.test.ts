@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../../src/app';
 import { ACTIVE_ROLES, DASHBOARD_TIERS } from '../../src/common/constants/roles';
 import { signAccessToken } from '../../src/common/utils/jwt';
+import { ClientPullService } from '../../src/modules/integrations/clientPull.service';
 import { parseEnv } from '../../src/config/env';
 import { AiAgentService } from '../../src/modules/ai-agent/aiAgent.service';
 import { GoogleService } from '../../src/modules/google/google.service';
@@ -194,6 +195,7 @@ describe('Batch 3: AI Agent, Integrations, Google & Instagram', () => {
       env: testEnv,
       aiAgentService: new AiAgentService(() => mockStore.prisma, testEnv),
       integrationsService: new IntegrationsService(() => mockStore.prisma, testEnv),
+      clientPullService: new ClientPullService(() => mockStore.prisma, testEnv),
       googleService: new GoogleService(() => mockStore.prisma, testEnv),
     });
 
@@ -264,10 +266,21 @@ describe('Batch 3: AI Agent, Integrations, Google & Instagram', () => {
     expect(extRes.status).toBe(201);
     expect(extRes.body.data.apiKeyEncrypted).toBeUndefined();
 
+    // Sync is a real pull now (INT-3), so without a token it says what is missing.
+    const bare = await request(app)
+      .post('/api/v1/external-integrations')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        softwareName: 'No Token CRM',
+        category: 'CRM',
+        apiEndpoint: 'https://api.example.com/export',
+        authType: 'Bearer',
+      });
     const syncRes = await request(app)
-      .post(`/api/v1/external-integrations/${extRes.body.data.id}/sync`)
+      .post(`/api/v1/external-integrations/${bare.body.data.id}/sync`)
       .set('Authorization', `Bearer ${adminToken}`);
-    expect(syncRes.status).toBe(201);
+    expect(syncRes.status).toBe(400);
+    expect(syncRes.body.error.message).toContain('Not set up: no API token is saved');
 
     const igRes = await request(app)
       .post('/api/v1/instagram/comment-rules')

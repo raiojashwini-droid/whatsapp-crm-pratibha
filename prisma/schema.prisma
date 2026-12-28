@@ -1545,3 +1545,31 @@ model MetaWebhookEvent {
   @@index([customerId, createdAt])
   @@index([phoneNumberId, createdAt])
 }
+
+/// INT-3: one row per software connection that pulls from the client.
+model ExternalPullState {
+  id              String    @id @default(uuid()) @db.Uuid
+  customerId      String    @db.Uuid
+  integrationId   String    @unique @db.Uuid
+  endpoint        String    @db.VarChar(255)
+  backfilledAt    DateTime?
+  lastSyncAt      DateTime?
+  lastRun         Json?
+  runningSince    DateTime?
+  nightlyDay      String?   @db.VarChar(10)
+  nightlyAttempts Int       @default(0)
+  nightlyTriedAt  DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+}
+
+/// INT-3: no message about this record may have been due before `cutoff`.
+model ExternalImportMark {
+  id         String   @id @default(uuid()) @db.Uuid
+  customerId String   @db.Uuid
+  recordType String   @db.VarChar(16)
+  recordId   String   @db.Uuid
+  cutoff     DateTime
+
+  @@unique([customerId, recordType, recordId])
+}

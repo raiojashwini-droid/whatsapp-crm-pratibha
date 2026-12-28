@@ -15,6 +15,7 @@ import {
   updateApiKeySigningDtoSchema,
 } from '../ingest/ingest.service';
 import { enqueueMetaAdsSyncJob } from '../../queues';
+import { ClientPullService, type PullMode } from './clientPull.service';
 import {
   assignIntegrationLicenseDtoSchema,
   connectMetaAdsDtoSchema,
@@ -41,6 +42,7 @@ const sourceKeyParamsSchema = z.object({ sourceKey: z.string().trim().min(2).max
 export interface CreateIntegrationsRouterOptions {
   env?: AppEnv;
   integrationsService?: IntegrationsService;
+  clientPullService?: ClientPullService;
   ingestService?: IngestService;
 }
 
@@ -237,6 +239,7 @@ export function createExternalIntegrationsRouter(
   const env = options.env ?? getEnv();
   const service = options.integrationsService ?? new IntegrationsService(getPrismaClient, env);
   const ingestService = options.ingestService ?? new IngestService(getPrismaClient, env);
+  const clientPull = options.clientPullService ?? new ClientPullService(getPrismaClient, env);
   const router = Router();
   router.use(
     createAuthenticateJwt(env),
@@ -352,13 +355,22 @@ export function createExternalIntegrationsRouter(
     await service.deleteExternalIntegration(id, getActor(req));
     sendSuccess(res, { deleted: true });
   }));
-  router.post('/:id/sync', asyncHandler(async (req, res) => {
+  // INT-3: pulling from the client's own API. A run is started here and followed by pull-status.
+  const startPull = (mode: PullMode) =>
+    asyncHandler(async (req, res) => {
+      const { id } = uuidParamsSchema.parse(req.params);
+      sendSuccess(res, await clientPull.start(id, mode, getActor(req)), 202);
+    });
+  router.post('/:id/sync', startPull('sync'));
+  router.post('/:id/dry-run', startPull('dry_run'));
+  router.post('/:id/backfill', startPull('backfill'));
+  router.get('/:id/pull-status', asyncHandler(async (req, res) => {
     const { id } = uuidParamsSchema.parse(req.params);
-    sendSuccess(res, await service.triggerExternalSync(id, getActor(req)), 201);
+    sendSuccess(res, await clientPull.status(id, getActor(req)));
   }));
   router.post('/:id/test', asyncHandler(async (req, res) => {
     const { id } = uuidParamsSchema.parse(req.params);
-    sendSuccess(res, await service.testExternalIntegration(id, getActor(req)));
+    sendSuccess(res, await clientPull.test(id, getActor(req)));
   }));
 
   return router;

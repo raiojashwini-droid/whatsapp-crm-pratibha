@@ -1,7 +1,12 @@
 import type { AppointmentStatus, InvoiceStatus, MembershipStatus, PrismaClient } from '@prisma/client';
 import { getPrismaClient } from '../../config/database';
 import { normalizePhoneE164 } from '../ingest/ingest.service';
-import { externalContactItemSchema, type ExternalContactItem } from './externalContacts.dto';
+import {
+  externalContactItemSchema,
+  pulledContactItemSchema,
+  type ExternalContactItem,
+  type PulledContactItem,
+} from './externalContacts.dto';
 import { mergeSyncedPayment } from './mergeSyncedPayment';
 
 export interface ExternalContactErrorDetail {
@@ -26,9 +31,29 @@ export interface ExternalContactsPushResult {
   errors: ExternalContactErrorDetail[];
 }
 
+/** What one pushed or pulled contact left behind, for the client pull's follow-up work. */
+export interface SavedContact {
+  contact: { id: string; isNew: boolean };
+  appointments: Array<{
+    id: string;
+    isNew: boolean;
+    /** Date, time or zone differs from what was stored. */
+    moved: boolean;
+  }>;
+  invoices: Array<{ id: string; isNew: boolean; outstanding: number; currency: string }>;
+  memberships: Array<{ id: string; isNew: boolean }>;
+}
+
 export interface ExternalContactsPushContext {
   customerId: string;
   integrationId: string | null;
+  /** Set only by the client pull (INT-3); the inbound API never sets it. */
+  pull?: {
+    /** Runs in the same transaction as the save, so no sender sees a record before this. */
+    recordInTransaction: (tx: PrismaClient, saved: SavedContact) => Promise<void>;
+    /** Runs after the save is committed. */
+    afterSave: (saved: SavedContact) => Promise<void>;
+  };
 }
 
 interface ExistingContact {
@@ -78,7 +103,7 @@ async function resolveConsent(
  * Matches by the caller's external ID first, then by phone. Every query is limited to one
  * workspace. A new number that already belongs to another contact is rejected, never merged.
  */
-async function findExistingContact(
+export async function findExistingContact(
   tx: PrismaClient,
   customerId: string,
   externalId: string | undefined,
@@ -108,7 +133,7 @@ async function findExistingContact(
   return tx.contact.findFirst({ where: { ...scope, phone }, select });
 }
 
-function normalizeAndValidatePhone(raw: string): string | null {
+export function normalizeAndValidatePhone(raw: string): string | null {
   const trimmed = raw.trim();
   if (!/^\+?[0-9\s\-().]+$/.test(trimmed)) {
     return null;
@@ -222,7 +247,7 @@ export class ExternalContactsService {
 
     for (let index = 0; index < rawItems.length; index += 1) {
       const rawItem = rawItems[index];
-      const parsed = externalContactItemSchema.safeParse(rawItem);
+      const parsed = (context.pull ? pulledContactItemSchema : externalContactItemSchema).safeParse(rawItem);
 
       if (!parsed.success) {
         const rawObj =
@@ -234,12 +259,14 @@ export class ExternalContactsService {
           index,
           ...(typeof rawObj.name === 'string' ? { name: rawObj.name } : {}),
           ...(typeof rawObj.phone === 'string' ? { phone: rawObj.phone } : {}),
-          error: parsed.error.issues.map((i) => i.message).join('; '),
+          error: parsed.error.issues
+            .map((i) => (context.pull ? `${i.path.join('.') || 'record'}: ${i.message}` : i.message))
+            .join('; '),
         });
         continue;
       }
 
-      const data = parsed.data;
+      const data: PulledContactItem = parsed.data;
       const normalizedPhone = normalizeAndValidatePhone(data.phone);
       if (!normalizedPhone) {
         failed += 1;
@@ -328,7 +355,8 @@ export class ExternalContactsService {
                 channel: 'WhatsApp',
                 source: data.source ?? 'External Software API',
                 consentStatus: data.consentStatus ?? 'Consent_Pending',
-                customerSince: new Date(),
+                // A pull brings old customers in, so today is not when they became one.
+                customerSince: context.pull ? null : new Date(),
                 ...optionalUpdateFields,
               },
               select: { id: true },
@@ -336,6 +364,13 @@ export class ExternalContactsService {
             contactId = createdContact.id;
             wasCreated = true;
           }
+
+          const left: SavedContact = {
+            contact: { id: contactId, isNew: wasCreated },
+            appointments: [],
+            invoices: [],
+            memberships: [],
+          };
 
           let aptCount = 0;
           const cancelledAppointmentIds: string[] = [];
@@ -356,6 +391,17 @@ export class ExternalContactsService {
                 status: mapAppointmentStatus(apt.status),
                 source: data.source ?? 'External Software API',
               };
+              const before = context.pull
+                ? await tx.appointment.findUnique({
+                    where: {
+                      customerId_externalAppointmentId: {
+                        customerId: context.customerId,
+                        externalAppointmentId: apt.externalId,
+                      },
+                    },
+                    select: { scheduledDate: true, scheduledTime: true, timezone: true },
+                  })
+                : null;
               const saved = await tx.appointment.upsert({
                 where: {
                   customerId_externalAppointmentId: {
@@ -371,6 +417,18 @@ export class ExternalContactsService {
                 },
               });
               if (aptPayload.status === 'Cancelled' && saved?.id) cancelledAppointmentIds.push(saved.id);
+              if (context.pull) {
+                left.appointments.push({
+                  id: saved.id,
+                  isNew: !before,
+                  moved: Boolean(
+                    before &&
+                      (before.scheduledDate !== aptPayload.scheduledDate ||
+                        before.scheduledTime !== aptPayload.scheduledTime ||
+                        before.timezone !== aptPayload.timezone)
+                  ),
+                });
+              }
               aptCount += 1;
             }
           }
@@ -378,7 +436,18 @@ export class ExternalContactsService {
           let memCount = 0;
           if (data.memberships && data.memberships.length > 0) {
             for (const mem of data.memberships) {
-              await tx.contactMembership.upsert({
+              const known = context.pull
+                ? await tx.contactMembership.findUnique({
+                    where: {
+                      customerId_externalId: {
+                        customerId: context.customerId,
+                        externalId: mem.externalId,
+                      },
+                    },
+                    select: { id: true },
+                  })
+                : null;
+              const plan = await tx.contactMembership.upsert({
                 where: {
                   customerId_externalId: {
                     customerId: context.customerId,
@@ -406,6 +475,7 @@ export class ExternalContactsService {
                   status: mem.status as MembershipStatus,
                 },
               });
+              if (context.pull) left.memberships.push({ id: plan.id, isNew: !known });
               memCount += 1;
             }
           }
@@ -415,8 +485,16 @@ export class ExternalContactsService {
             for (const pay of data.payments) {
               const invoiceNumber = pay.invoiceNo || pay.externalId;
               const mappedStatus = mapInvoiceStatus(pay.status);
-              const paidAmount = mappedStatus === 'Paid' ? pay.amount : 0;
-              const outstandingAmount = mappedStatus === 'Paid' ? 0 : pay.amount;
+              // Only a pulled record carries paidAmount; a pushed one is all or nothing.
+              const paidAmount =
+                mappedStatus === 'Paid' ? pay.amount : Math.min(pay.paidAmount ?? 0, pay.amount);
+              const outstandingAmount = Number((pay.amount - paidAmount).toFixed(4));
+              const status: InvoiceStatus =
+                paidAmount > 0 && outstandingAmount === 0
+                  ? 'Paid'
+                  : paidAmount > 0 && mappedStatus === 'Pending'
+                    ? 'Partially_Paid'
+                    : mappedStatus;
 
               const matches = await tx.paymentInvoice.findMany({
                 where: {
@@ -458,12 +536,12 @@ export class ExternalContactsService {
                 currency: pay.currency,
                 dueDate: parseIsoDateUtc(pay.dueDate),
                 paymentLink: pay.paymentLink ?? null,
-                status: mappedStatus,
+                status,
               };
 
               if (existingPay) {
                 const amounts = mergeSyncedPayment(existingPay, {
-                  status: mappedStatus,
+                  status,
                   totalAmount: pay.amount,
                   paidAmount,
                   outstandingAmount,
@@ -474,19 +552,37 @@ export class ExternalContactsService {
                   data: { ...payPayload, ...amounts },
                 });
                 if (amounts.status === 'Paid') paidInvoiceIds.push(existingPay.id);
+                if (context.pull) {
+                  left.invoices.push({
+                    id: existingPay.id,
+                    isNew: false,
+                    outstanding: amounts.status === 'Paid' ? 0 : amounts.outstandingAmount,
+                    currency: amounts.currency,
+                  });
+                }
               } else {
-                await tx.paymentInvoice.create({
+                const invoice = await tx.paymentInvoice.create({
                   data: {
                     customerId: context.customerId,
                     ...payPayload,
                   },
                 });
+                if (context.pull) {
+                  left.invoices.push({
+                    id: invoice.id,
+                    isNew: true,
+                    outstanding: outstandingAmount,
+                    currency: pay.currency,
+                  });
+                }
               }
               payCount += 1;
             }
           }
 
-          return { wasCreated, aptCount, memCount, payCount, cancelledAppointmentIds, paidInvoiceIds };
+          await context.pull?.recordInTransaction(tx, left);
+
+          return { wasCreated, aptCount, memCount, payCount, cancelledAppointmentIds, paidInvoiceIds, saved: left };
         };
 
         const txResult =
@@ -495,6 +591,7 @@ export class ExternalContactsService {
             : await runTx(prisma);
 
         await cancelSettledReminders(prisma, context.customerId, txResult);
+        await context.pull?.afterSave(txResult.saved);
 
         if (txResult.wasCreated) created += 1;
         else updated += 1;
@@ -518,7 +615,8 @@ export class ExternalContactsService {
 
     let syncLogId: string | null = null;
     try {
-      const log = await prisma.externalSyncLog.create({
+      // A pull writes one log entry for the whole run instead.
+      const log = context.pull ? { id: null } : await prisma.externalSyncLog.create({
         data: {
           customerId: context.customerId,
           integrationId: context.integrationId,

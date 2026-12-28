@@ -1916,41 +1916,6 @@ export class IntegrationsService {
     });
   }
 
-  async triggerExternalSync(id: string, actor: IntegrationActorContext) {
-    const prisma = this.getPrisma();
-    const integration = await prisma.externalIntegration.findFirst({
-      where: {
-        id,
-        deletedAt: null,
-        ...(actor.role !== ACTIVE_ROLES.SUPER_ADMIN && actor.tenantCustomerId
-          ? { customerId: actor.tenantCustomerId }
-          : {}),
-      },
-    });
-    if (!integration) throw new NotFoundError('External integration not found');
-
-    const now = new Date();
-    return prisma.$transaction(async (tx) => {
-      await tx.externalIntegration.update({
-        where: { id: integration.id },
-        data: { lastSyncAt: now, lastSyncStatus: 'Success' },
-      });
-
-      return tx.externalSyncLog.create({
-        data: {
-          customerId: integration.customerId,
-          integrationId: integration.id,
-          action: 'MANUAL_SYNC',
-          recordsProcessed: 0,
-          successRecords: 0,
-          failedRecords: 0,
-          status: 'Success',
-          message: 'Sync job recorded',
-        },
-      });
-    });
-  }
-
   // --- Instagram Comment Rules ---
   async listInstagramRules(actor: IntegrationActorContext) {
     const prisma = this.getPrisma();
@@ -3329,74 +3294,5 @@ export class IntegrationsService {
       credentialsEncrypted: undefined,
       hasCredentials: true,
     };
-  }
-
-  async testExternalIntegration(id: string, actor: IntegrationActorContext) {
-    const prisma = this.getPrisma();
-    const existing = await prisma.externalIntegration.findFirst({
-      where: {
-        id,
-        deletedAt: null,
-        ...(actor.role !== ACTIVE_ROLES.SUPER_ADMIN && actor.tenantCustomerId
-          ? { customerId: actor.tenantCustomerId }
-          : {}),
-      },
-    });
-    if (!existing) throw new NotFoundError('External integration not found');
-
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(existing.apiEndpoint);
-    } catch {
-      throw new BadRequestError('Invalid integration endpoint URL');
-    }
-
-    const host = parsedUrl.hostname.toLowerCase();
-    const blockedHosts = ['localhost', '127.0.0.1', '0.0.0.0', '::1', '169.254.169.254'];
-    if (
-      !['https:', 'http:'].includes(parsedUrl.protocol) ||
-      blockedHosts.includes(host) ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
-    ) {
-      throw new BadRequestError('Private/local endpoint addresses are not allowed for outbound checks');
-    }
-
-    const started = Date.now();
-    try {
-      const response = await this.fetchImpl(parsedUrl.toString(), {
-        method: 'HEAD',
-        signal: AbortSignal.timeout(8000),
-      });
-      const latencyMs = Date.now() - started;
-      const ok = response.status < 500;
-      await prisma.externalIntegration.update({
-        where: { id: existing.id },
-        data: { lastSyncAt: new Date(), lastSyncStatus: ok ? 'Healthy' : `HTTP_${response.status}` },
-      });
-      return {
-        ok,
-        latencyMs,
-        status: response.status,
-        message: ok
-          ? `Endpoint reachable (${response.status}) in ${latencyMs}ms.`
-          : `Endpoint returned HTTP ${response.status}.`,
-      };
-    } catch (err) {
-      const latencyMs = Date.now() - started;
-      await prisma.externalIntegration
-        .update({
-          where: { id: existing.id },
-          data: { lastSyncAt: new Date(), lastSyncStatus: 'Unreachable' },
-        })
-        .catch(() => {});
-      return {
-        ok: false,
-        latencyMs,
-        status: 0,
-        message: err instanceof Error ? err.message : 'Connection failed',
-      };
-    }
   }
 }

@@ -20,6 +20,7 @@ import { IngestService } from './modules/ingest/ingest.service';
 import { InstagramService } from './modules/instagram/instagram.service';
 import { LeadAssignmentService } from './modules/leads/leadAssignment.service';
 import { IntegrationsService } from './modules/integrations/integrations.service';
+import { ClientPullService } from './modules/integrations/clientPull.service';
 import { PaymentsService } from './modules/payments/payments.service';
 import { WalletService } from './modules/wallet/wallet.service';
 import { createTelegramCommandHandler } from './modules/webhooks/telegramCommands';
@@ -72,6 +73,9 @@ const integrationsService = new IntegrationsService(
   fetch,
   automationsService
 );
+const clientPullService = new ClientPullService(getPrismaClient, env, {
+  automations: automationsService,
+});
 const googleService = new GoogleService(getPrismaClient, env, { walletService });
 const ingestService = new IngestService(getPrismaClient, env, automationsService);
 const webhooksService = new WebhooksService(getPrismaClient, env);
@@ -185,6 +189,7 @@ const app = createApp({
   leadsService,
   paymentsService,
   integrationsService,
+  clientPullService,
   googleService,
   ingestService,
 });
@@ -202,6 +207,9 @@ const schedulerTimer = setInterval(() => {
   });
   automationsService.processDueScheduledJobs().catch((err) => {
     logger.warn({ err }, 'Scheduled automation poller error');
+  });
+  clientPullService.runNightly().catch((err) => {
+    logger.warn({ err }, 'Nightly client pull error');
   });
   handoverService.runUnassignedReminders().catch((err) => {
     logger.warn({ err }, 'Handover reminder sweep error');

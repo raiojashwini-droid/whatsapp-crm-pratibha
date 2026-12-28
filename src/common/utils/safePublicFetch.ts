@@ -298,7 +298,10 @@ export interface PublicRequestOptions {
  * One SSRF-hardened call to a public API or webhook, with the same address checks and pinning
  * as fetchPublicPage. Redirects are never followed: the 3xx status is returned to the caller.
  */
-export async function safePublicRequest(rawUrl: string, options: PublicRequestOptions): Promise<{ status: number }> {
+export async function safePublicRequest(
+  rawUrl: string,
+  options: PublicRequestOptions
+): Promise<{ status: number; body: Buffer; truncated: boolean }> {
   const url = parsePublicUrl(rawUrl);
   const target = await resolvePublicAddress(url, options.lookup ?? defaultLookup);
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -313,7 +316,7 @@ export async function safePublicRequest(rawUrl: string, options: PublicRequestOp
     maxBytes: options.maxBytes ?? 64 * 1024,
     headers: { 'User-Agent': 'WhatsAppCRM-Workflow/1.0', ...options.headers, Host: url.host },
   });
-  return { status: res.status };
+  return { status: res.status, body: res.body, truncated: res.truncated };
 }
 
 export async function fetchPublicPage(rawUrl: string, options: FetchPublicPageOptions = {}): Promise<FetchedPage> {

@@ -80,7 +80,7 @@ export const externalMembershipItemSchema = z
   })
   .strict();
 
-export const externalPaymentItemSchema = z
+const paymentFields = z
   .object({
     externalId: z.string().trim().min(1, 'payment externalId is required').max(128),
     invoiceNo: z.string().trim().min(1).max(64).optional(),
@@ -90,14 +90,16 @@ export const externalPaymentItemSchema = z
     paymentLink: httpUrlSchema.optional(),
     status: externalPaymentStatusEnum.default('PENDING'),
   })
-  .strict()
-  .refine(
-    (p) => Boolean(p.invoiceNo) || p.externalId.length <= 64,
-    {
-      message: 'invoiceNo is required when payment externalId exceeds 64 characters',
-      path: ['invoiceNo'],
-    }
-  );
+  .strict();
+
+const hasInvoiceNumber = (p: { invoiceNo?: string; externalId: string }) =>
+  Boolean(p.invoiceNo) || p.externalId.length <= 64;
+const INVOICE_NUMBER_RULE = {
+  message: 'invoiceNo is required when payment externalId exceeds 64 characters',
+  path: ['invoiceNo'],
+};
+
+export const externalPaymentItemSchema = paymentFields.refine(hasInvoiceNumber, INVOICE_NUMBER_RULE);
 
 /**
  * Top-level envelope schema for POST /api/v1/external/contacts.
@@ -138,5 +140,23 @@ export const externalContactItemSchema = z
   })
   .strict();
 
+/**
+ * INT-3: a record read from the client's own API. The same as a pushed contact, except that a
+ * payment may also say how much of it has been paid.
+ */
+export const pulledContactItemSchema = externalContactItemSchema
+  .extend({
+    payments: z
+      .array(
+        paymentFields
+          .extend({ paidAmount: z.number().finite().nonnegative().optional() })
+          .refine(hasInvoiceNumber, INVOICE_NUMBER_RULE)
+      )
+      .max(100)
+      .optional(),
+  })
+  .strict();
+
+export type PulledContactItem = z.infer<typeof pulledContactItemSchema>;
 export type ExternalContactsPushEnvelope = z.infer<typeof externalContactsPushEnvelopeSchema>;
 export type ExternalContactItem = z.infer<typeof externalContactItemSchema>;
