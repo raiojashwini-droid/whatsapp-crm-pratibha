@@ -26,4 +26,31 @@ describe('Environment Validation (Zod)', () => {
     expect(() => parseEnv({ PORT: '99999' })).toThrow();
     expect(() => parseEnv({ API_PREFIX: 'api/v1' })).toThrow();
   });
+
+  it('treats empty or whitespace-only optional and defaulted variables as unset', () => {
+    const parsed = parseEnv({
+      NODE_ENV: '',
+      PORT: '   ',
+      API_PREFIX: '',
+      CORS_ORIGINS: '  ',
+      DATABASE_URL: '',
+      REDIS_URL: '   ',
+      JWT_ACCESS_EXPIRES_IN: '',
+      JWT_REFRESH_EXPIRES_IN: '',
+      APP_PUBLIC_URL: '',
+      OPENAI_API_KEY: '',
+      GOOGLE_SCRAPER_URL: '',
+    });
+    expect(parsed.NODE_ENV).toBe('development');
+    expect(parsed.PORT).toBe(4000);
+    expect(parsed.API_PREFIX).toBe('/api/v1');
+    expect(parsed.CORS_ORIGINS).toEqual(['http://localhost:3000']);
+    expect(parsed.DATABASE_URL).toBeUndefined();
+    expect(parsed.REDIS_URL).toBeUndefined();
+    expect(parsed.JWT_ACCESS_EXPIRES_IN).toBe('15m');
+    expect(parsed.JWT_REFRESH_EXPIRES_IN).toBe('7d');
+    expect(parsed.APP_PUBLIC_URL).toBe('http://localhost:4000');
+    expect(parsed.OPENAI_API_KEY).toBeUndefined();
+    expect(parsed.GOOGLE_SCRAPER_URL).toBeUndefined();
+  });
 });
