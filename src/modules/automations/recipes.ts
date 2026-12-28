@@ -11,7 +11,10 @@ export const CONFIRMATION_WINDOW_MS = 24 * HOUR_MS;
 const message = {
   templateId: z.string().uuid().nullable().optional(),
   variableMappings: z.record(z.string(), z.unknown()).optional(),
+  telegramText: z.string().max(4096).optional(),
 };
+/** Absent means WhatsApp. */
+const channel = z.enum(['WhatsApp', 'Telegram']).optional();
 const reminder = (hoursBefore: number) =>
   z
     .object({
@@ -59,6 +62,7 @@ export const ONE_OFF_FIELDS = new Set<string>(['plan_expiry', 'appointment_date'
 export const recipeSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('custom'),
+    channel,
     dateField: z.object({
       source: z.enum(['builtin', 'own']),
       key: z.string().trim().min(1).max(64),
@@ -77,24 +81,28 @@ export const recipeSchema = z.discriminatedUnion('kind', [
   }),
   z.object({
     kind: z.literal('fee'),
+    channel,
     sendTime: sendTime('10:00'),
     reminders: datedReminders(-60, 60, [-7, -1, 0, 3, 7]),
     effectiveFrom: z.string().optional(),
   }),
   z.object({
     kind: z.literal('renewal'),
+    channel,
     sendTime: sendTime('10:00'),
     reminders: datedReminders(-365, -1, [-30, -15, -7, -1]),
     effectiveFrom: z.string().optional(),
   }),
   z.object({
     kind: z.literal('birthday'),
+    channel,
     sendTime: sendTime('09:00'),
     effectiveFrom: z.string().optional(),
     ...message,
   }),
   z.object({
     kind: z.literal('appointment'),
+    channel,
     confirmation: z
       .object({ enabled: z.boolean().default(true), ...message })
       .default({ enabled: true }),
@@ -111,6 +119,8 @@ export interface RecipeStep {
   legacyEvent: string;
   templateId?: string | null;
   variableMappings?: Record<string, unknown>;
+  telegramText?: string;
+  channel?: 'Telegram';
   hoursBefore: number;
   /** Days from the due or expiry date; negative is before it. */
   offsetDays?: number;
@@ -142,15 +152,23 @@ const OLD_EVENTS: Record<string, string> = {
 };
 
 export function enabledSteps(recipe: Recipe): RecipeStep[] {
+  const steps = stepsOf(recipe);
+  if (recipe.channel !== 'Telegram') return steps;
+  return steps.map((step) => ({ ...step, channel: 'Telegram' as const }));
+}
+
+function stepsOf(recipe: Recipe): RecipeStep[] {
   if (recipe.kind === 'birthday') {
-    const { templateId, variableMappings } = recipe;
-    return [{ name: 'birthday', legacyEvent: 'birthday', templateId, variableMappings, hoursBefore: 0 }];
+    const { templateId, variableMappings, telegramText } = recipe;
+    return [
+      { name: 'birthday', legacyEvent: 'birthday', templateId, variableMappings, telegramText, hoursBefore: 0 },
+    ];
   }
   if (recipe.kind === 'fee' || recipe.kind === 'renewal' || recipe.kind === 'custom') {
     const legacyEvent = OLD_EVENTS[subjectOf(recipe)] ?? '';
     return recipe.reminders
       .filter((reminder) => reminder.enabled)
-      .map(({ offsetDays, templateId, variableMappings }) => ({
+      .map(({ offsetDays, templateId, variableMappings, telegramText }) => ({
         name:
           offsetDays === 0
             ? 'due day'
@@ -158,6 +176,7 @@ export function enabledSteps(recipe: Recipe): RecipeStep[] {
         legacyEvent,
         templateId,
         variableMappings,
+        telegramText,
         offsetDays,
         hoursBefore: 0,
       }));

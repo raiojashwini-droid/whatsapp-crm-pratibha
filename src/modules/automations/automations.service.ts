@@ -464,6 +464,20 @@ const DATED_VARIABLES: Partial<Record<Recipe['kind'], string[]>> = {
   custom: ['name', 'date', 'fieldName', 'custom'],
 };
 
+/** Placeholders a recipe's Telegram message may use. */
+const TELEGRAM_VARIABLES: Record<Recipe['kind'], string[]> = {
+  birthday: ['name'],
+  appointment: ['name', 'appointmentType', 'date', 'time', 'counselorName'],
+  fee: ['name', 'amount', 'dueDate', 'invoiceNumber', 'paymentLink'],
+  renewal: ['name', 'planName', 'expiryDate'],
+  custom: ['name', 'date', 'fieldName'],
+};
+
+/** Contacts that could have a Telegram chat: linked, or created by the bot. */
+const TELEGRAM_CONTACTS: Prisma.ContactWhereInput = {
+  OR: [{ telegramChatId: { not: null } }, { channel: 'Telegram' }],
+};
+
 type CustomRecipe = Extract<Recipe, { kind: 'custom' }>;
 
 interface Candidate {
@@ -1524,7 +1538,9 @@ export class AutomationsService {
     if (!automation || automation.status !== 'Active') {
       return { status: 'Skipped', reason: 'Automation rule is not active' };
     }
-    if (params.step) {
+    if (params.step?.channel === 'Telegram') {
+      automation.conditions = { channel: 'Telegram', telegramText: params.step.telegramText ?? '' };
+    } else if (params.step) {
       const template = await prisma.whatsAppTemplate.findFirst({
         where: { id: params.step.templateId ?? '', customerId: params.customerId, deletedAt: null },
       });
@@ -1632,15 +1648,14 @@ export class AutomationsService {
     }
 
     // Telegram has its own opt-in and text; WhatsApp consent and templates do not apply.
-    if (isTelegramRule(automation)) {
-      return this.sendTelegramRule(automation, params, now, effectiveTz, polled);
-    }
-
-    const consent = await this.checkRecipientConsent(prisma, {
-      customerId: params.customerId,
-      recipientPhone: params.recipientPhone,
-      contactId: params.contactId,
-    });
+    const telegram = isTelegramRule(automation);
+    const consent = telegram
+      ? { allowed: true, reason: '' }
+      : await this.checkRecipientConsent(prisma, {
+          customerId: params.customerId,
+          recipientPhone: params.recipientPhone,
+          contactId: params.contactId,
+        });
     if (!consent.allowed) {
       await this.recordSkip(
         {
@@ -1680,6 +1695,10 @@ export class AutomationsService {
         return { status: 'Skipped', reason };
       }
       variables = fresh.variables;
+    }
+
+    if (telegram) {
+      return this.sendTelegramRule(automation, { ...params, variables }, now, effectiveTz, polled);
     }
 
     const vars: Record<string, string> = {
@@ -2784,6 +2803,7 @@ export class AutomationsService {
       }
     }
 
+    await this.runTelegramBirthdays(now);
     await this.runRecipes(now);
 
     return { processedJobs, birthdaysTriggered };
@@ -2870,6 +2890,10 @@ export class AutomationsService {
     }
 
     for (const step of steps) {
+      if (step.channel === 'Telegram') {
+        this.assertTelegramText(recipe.kind, step);
+        continue;
+      }
       const template = step.templateId
         ? await prisma.whatsAppTemplate.findFirst({
             where: { id: step.templateId, customerId: existing.customerId, deletedAt: null },
@@ -2893,6 +2917,65 @@ export class AutomationsService {
         vars: { name: 'Sample' },
       });
       if (!built.ok) throw new BadRequestError(built.errorReason);
+    }
+  }
+
+  private assertTelegramText(kind: Recipe['kind'], step: RecipeStep): void {
+    const text = step.telegramText?.trim();
+    if (!text) throw new BadRequestError(`Write the Telegram message for the ${step.name} reminder`);
+    const offered = TELEGRAM_VARIABLES[kind];
+    const used = [...text.matchAll(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g)].map((match) => match[1]!);
+    if (used.some((key) => !offered.includes(key))) {
+      throw new BadRequestError(
+        `The ${step.name} message can only use ${offered.map((v) => `{{${v}}}`).join(', ')}`
+      );
+    }
+  }
+
+  /**
+   * The birthday check above only reads WhatsApp opted-in contacts. Telegram rules also cover
+   * linked contacts without that opt-in.
+   */
+  private async runTelegramBirthdays(now: Date): Promise<void> {
+    const prisma = this.getPrisma();
+    if (typeof (prisma as unknown as { contact?: unknown }).contact !== 'object') return;
+    const rules = (
+      await prisma.automation.findMany({ where: { status: 'Active', deletedAt: null } })
+    ).filter((rule) => isTelegramRule(rule) && this.matchesEvent(rule, 'birthday'));
+
+    for (const rule of rules) {
+      const zone = await this.resolveTenantTimeZone(prisma, rule.customerId);
+      const today = getLocalPartsInTimeZone(now, zone);
+      await forEachPage(
+        (cursor) =>
+          prisma.contact.findMany({
+            where: {
+              customerId: rule.customerId,
+              deletedAt: null,
+              dateOfBirth: { not: null },
+              consentStatus: { not: 'Opted_In' },
+              ...TELEGRAM_CONTACTS,
+            },
+            select: { id: true, name: true, phone: true, dateOfBirth: true },
+            orderBy: { id: 'asc' },
+            ...cursor,
+          }),
+        async (contact) => {
+          const dob = contact.dateOfBirth;
+          if (!dob || dob.getUTCMonth() + 1 !== today.month || dob.getUTCDate() !== today.day) return;
+          await this.executeAutomationForRecipient({
+            automationId: rule.id,
+            customerId: rule.customerId,
+            recipientName: contact.name,
+            recipientPhone: contact.phone,
+            contactId: contact.id,
+            eventType: 'birthday',
+            duplicateKey: `${rule.id}:birthday:${contact.id}:${today.year}`,
+            variables: { name: contact.name },
+            now,
+          });
+        }
+      );
     }
   }
 
@@ -2968,7 +3051,8 @@ export class AutomationsService {
     customerId: string,
     invoiceId: string,
     offsetDays: number,
-    expectedDay: number
+    expectedDay: number,
+    needsOptIn: boolean
   ): Promise<RecordCheck> {
     const prisma = this.getPrisma();
     const invoice = await prisma.paymentInvoice.findFirst({ where: { id: invoiceId, customerId } });
@@ -2986,14 +3070,16 @@ export class AutomationsService {
       checkInvoice(invoice, offsetDays, expectedDay),
       contact,
       invoice.phone,
-      invoice.clientName
+      invoice.clientName,
+      needsOptIn
     );
   }
 
   private async checkPlanRecord(
     customerId: string,
     planId: string,
-    expectedDay: number
+    expectedDay: number,
+    needsOptIn: boolean
   ): Promise<RecordCheck> {
     const prisma = this.getPrisma();
     const plan = await prisma.contactMembership.findFirst({ where: { id: planId, customerId } });
@@ -3004,7 +3090,7 @@ export class AutomationsService {
     const others = await prisma.contactMembership.findMany({
       where: { customerId, contactId: plan.contactId },
     });
-    return withContact(checkPlan(plan, others, expectedDay), contact, null, '');
+    return withContact(checkPlan(plan, others, expectedDay), contact, null, '', needsOptIn);
   }
 
   private async runDatedRecipe(
@@ -3021,6 +3107,7 @@ export class AutomationsService {
 
     const candidates: Candidate[] = [];
     for (const step of steps) {
+      const needsOptIn = step.channel !== 'Telegram';
       const offsetDays = step.offsetDays ?? 0;
       const target = todayDay - offsetDays * DAY_MS;
       // Records dated before activation get no messages at all, follow-ups included.
@@ -3035,7 +3122,7 @@ export class AutomationsService {
             id: invoice.id,
             date: invoice.dueDate,
             step,
-            check: () => this.checkFeeRecord(rule.customerId, invoice.id, offsetDays, target),
+            check: () => this.checkFeeRecord(rule.customerId, invoice.id, offsetDays, target, needsOptIn),
           });
         }
       } else {
@@ -3047,7 +3134,7 @@ export class AutomationsService {
             id: plan.id,
             date: plan.expiryDate!,
             step,
-            check: () => this.checkPlanRecord(rule.customerId, plan.id, target),
+            check: () => this.checkPlanRecord(rule.customerId, plan.id, target, needsOptIn),
           });
         }
       }
@@ -3304,7 +3391,8 @@ export class AutomationsService {
           },
       contact,
       record.phone ?? null,
-      ''
+      '',
+      recipe.channel !== 'Telegram'
     );
     if (!checked.send) return checked;
     const stop = (reason: string): RecordCheck => ({
@@ -3327,7 +3415,9 @@ export class AutomationsService {
         (e) =>
           !e.isTest &&
           e.duplicateKey !== todayKey &&
-          (e.status === 'Success' || e.reason === SEND_STARTED)
+          (e.status === 'Success' ||
+            e.reason === SEND_STARTED ||
+            e.reason === TELEGRAM_UNCONFIRMED)
       ).length;
       if (sends >= recipe.stop.maxSends) return stop('send limit reached');
     }
@@ -3356,7 +3446,7 @@ export class AutomationsService {
             customerId: rule.customerId,
             deletedAt: null,
             dateOfBirth: { not: null },
-            consentStatus: 'Opted_In',
+            ...(step.channel === 'Telegram' ? TELEGRAM_CONTACTS : { consentStatus: 'Opted_In' }),
           },
           select: { id: true, name: true, phone: true, dateOfBirth: true },
           orderBy: { id: 'asc' },

@@ -117,12 +117,16 @@ export function checkPlan(
   return { variables: { planName, expiryDate: isoDay(plan.expiryDate) } };
 }
 
-/** Adds the contact rules: known, opted in, and the same number the record holds. */
+/**
+ * Adds the contact rules: known, the same number the record holds and, for WhatsApp, opted in.
+ * Telegram has its own opt-in, checked when sending.
+ */
 export function withContact(
   checked: { reason: string } | { variables: Record<string, string> },
   contact: ReminderContact | null,
   recordPhone: string | null,
-  fallbackName: string
+  fallbackName: string,
+  needsWhatsAppOptIn = true
 ): RecordCheck {
   const name = contact?.name || fallbackName;
   const phone = recordPhone || contact?.phone || '';
@@ -133,7 +137,7 @@ export function withContact(
   if (!digits(phone) || digits(phone) !== digits(contact.phone)) {
     return skip('phone number differs from the contact');
   }
-  if (contact.consentStatus !== 'Opted_In') return skip('contact has not opted in');
+  if (needsWhatsAppOptIn && contact.consentStatus !== 'Opted_In') return skip('contact has not opted in');
   return {
     send: true,
     contactId: contact.id,
