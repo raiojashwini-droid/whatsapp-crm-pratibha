@@ -2132,7 +2132,12 @@ export class WebhooksService {
           let isInvalidOptInPayload = false;
           // Personal link for an existing contact: accepted only for this workspace and unused.
           let linkContact: LinkedContact | null = null;
-          if (startParam.startsWith('c_')) {
+          // A contact is only ever linked to a private chat, never to a group or channel.
+          const chatType = update.message.chat.type;
+          const isPrivateChat = chatType ? chatType === 'private' : !chatId.startsWith('-');
+          if (startParam.startsWith('c_') && !isPrivateChat) {
+            isInvalidOptInPayload = true;
+          } else if (startParam.startsWith('c_')) {
             linkContact = await this.resolveTelegramLinkContact(
               channelAccount.customerId,
               startParam,

@@ -61,7 +61,7 @@ function matches(row: Row, where: Row = {}): boolean {
 
 function createDb() {
   const conv = (id: string, customerId: string, channel: string, assignedTo: string | null, chat: string): Row => ({
-    id, customerId, channel, assignedTo, externalContactId: chat, optedOut: false, aiPaused: false,
+    id, customerId, channel, assignedTo, deletedAt: null, externalContactId: chat, optedOut: false, aiPaused: false,
     handoverStatus: 'None', channelAccountId: null, lastMessageAt: new Date(), updatedAt: new Date(),
     lead: null, assignedUser: null, messages: [],
   });
