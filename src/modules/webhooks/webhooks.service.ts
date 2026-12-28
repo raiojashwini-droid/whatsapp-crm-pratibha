@@ -8,6 +8,7 @@ import {
   parseTelegramCommand,
   type TelegramCommandRequest,
 } from './telegramCommands';
+import { replyAction, type WriteBack } from '../integrations/writeBack';
 import crypto from 'node:crypto';
 import type { Prisma, PrismaClient, TemplateCategory, TemplateStatus } from '@prisma/client';
 import { z } from 'zod';
@@ -101,6 +102,9 @@ interface MetaWhatsAppRawMessage {
     ctwa_clid?: string;
   };
   history_context?: { status?: string; from_me?: boolean };
+  /** Read for write-back only. */
+  context?: { id?: string };
+  button?: { text?: string; payload?: string };
 }
 
 interface MetaWebhookPayload {
@@ -461,6 +465,7 @@ export class WebhooksService {
     channel?: 'Telegram';
   }) => Promise<void>;
   private onMetaLeadGen?: (payload: MetaLeadGenHookPayload) => Promise<void>;
+  private writeBack?: Pick<WriteBack, 'status' | 'reply'>;
   private onInstagramComment?: (payload: InstagramCommentHookPayload) => Promise<void>;
   private onInstagramMessage?: (payload: InstagramMessageHookPayload) => Promise<void>;
 
@@ -496,6 +501,10 @@ export class WebhooksService {
     handler: NonNullable<WebhooksService['onInboundReply']>
   ): void {
     this.onInboundReply = handler;
+  }
+
+  setWriteBack(writeBack: Pick<WriteBack, 'status' | 'reply'>): void {
+    this.writeBack = writeBack;
   }
 
   setMetaLeadGenHandler(handler: (payload: MetaLeadGenHookPayload) => Promise<void>): void {
@@ -1453,6 +1462,21 @@ export class WebhooksService {
               conversation
             );
 
+            const action = replyAction(
+              msg.button?.text,
+              msg.button?.payload,
+              msg.interactive?.button_reply?.title,
+              msg.text?.body
+            );
+            if (action && msg.context?.id) {
+              void this.writeBack?.reply(
+                channelAccount.customerId,
+                msg.context.id,
+                action,
+                createdMsg.id
+              );
+            }
+
             if (this.onInboundReply && !isOptOut && fromPhone) {
               await this.onInboundReply({
                 customerId: channelAccount.customerId,
@@ -1546,6 +1570,11 @@ export class WebhooksService {
                 'Wallet hold settlement failed for WhatsApp message'
               );
               deferredError = deferredError ?? err;
+            }
+
+            // Not awaited: the client's software must never slow this webhook.
+            if (msgUpdate?.count) {
+              void this.writeBack?.status(channelAccount.customerId, st.id, nextStatus);
             }
 
             // Checked on the message's current state, not on msgUpdate.count, so a redelivered or

@@ -69,6 +69,7 @@ export interface QueueHandlers {
   onMetaLeadGenJob?: (data: MetaLeadGenJobData) => Promise<void>;
   onMetaWebhookEventJob?: (data: MetaWebhookEventJobData) => Promise<void>;
   onMetaAdsSyncJob?: (data: MetaAdsSyncJobData) => Promise<void>;
+  onWriteBackJob?: (data: WriteBackJobData) => Promise<void>;
   onSheetsSyncJob?: () => Promise<void>;
   onGoogleSearchJob?: (data: GooglePlacesSearchJobData) => Promise<void>;
 }
@@ -80,11 +81,25 @@ let leadIngestQueue: Queue<MetaLeadGenJobData> | null = null;
 let metaWebhookQueue: Queue<MetaWebhookEventJobData> | null = null;
 let metaAdsSyncQueue: Queue<MetaAdsSyncJobData> | null = null;
 let sheetsSyncQueue: Queue<Record<string, unknown>> | null = null;
+let writeBackQueue: Queue<WriteBackJobData> | null = null;
 let googleSearchQueue: Queue<GooglePlacesSearchJobData> | null = null;
 const activeWorkers: Worker[] = [];
 let registeredHandlers: QueueHandlers = {};
 let queueLogger: Logger | null = null;
 let configuredNodeEnv: AppEnv['NODE_ENV'] = 'development';
+
+/** INT-4: identifiers and a status only; the URL and secret are read at send time. */
+export interface WriteBackJobData {
+  customerId: string;
+  eventId: string;
+  type: string;
+  messageId: string;
+  appointmentId: string | null;
+  invoiceId: string | null;
+  occurredAt: string;
+}
+
+const WRITE_BACK_ATTEMPTS = 5;
 
 export function registerQueueHandlers(handlers: QueueHandlers): void {
   registeredHandlers = { ...registeredHandlers, ...handlers };
@@ -230,6 +245,27 @@ export async function initQueuesAndWorkers(env: AppEnv, logger: Logger): Promise
       removeOnFail: { count: 200 },
     },
   });
+
+  writeBackQueue = new Queue<WriteBackJobData>('write-back', {
+    connection: queueConn,
+    defaultJobOptions: {
+      attempts: WRITE_BACK_ATTEMPTS,
+      backoff: { type: 'exponential', delay: 5000 },
+      removeOnComplete: { count: 1000 },
+      removeOnFail: { count: 500 },
+    },
+  });
+
+  const writeBackWorker = new Worker<WriteBackJobData>(
+    'write-back',
+    async (job: Job<WriteBackJobData>) => {
+      await registeredHandlers.onWriteBackJob?.(job.data);
+    },
+    { connection: workerConn }
+  );
+  attachWorkerLifecycleLogging(writeBackWorker, 'write-back', logger);
+  activeWorkers.push(writeBackWorker);
+  await writeBackWorker.waitUntilReady();
 
   const msgWorker = new Worker<OutboundMessageJobData>(
     'message-outbound',
@@ -561,6 +597,7 @@ export async function shutdownQueues(): Promise<void> {
     metaWebhookQueue?.close(),
     metaAdsSyncQueue?.close(),
     sheetsSyncQueue?.close(),
+    writeBackQueue?.close(),
     googleSearchQueue?.close(),
   ]);
   activeWorkers.length = 0;
@@ -571,6 +608,26 @@ export async function shutdownQueues(): Promise<void> {
   metaWebhookQueue = null;
   metaAdsSyncQueue = null;
   sheetsSyncQueue = null;
+  writeBackQueue = null;
   googleSearchQueue = null;
   queueLogger = null;
+}
+
+/** Without Redis the retries run in this process and are lost if it stops. */
+export async function enqueueWriteBackJob(data: WriteBackJobData): Promise<{ queued: boolean }> {
+  if (writeBackQueue) {
+    await writeBackQueue.add('write-back', data, { jobId: data.eventId });
+    return { queued: true };
+  }
+  const attempt = (count: number) => {
+    registeredHandlers.onWriteBackJob?.(data).catch(() => {
+      if (count < WRITE_BACK_ATTEMPTS) {
+        setTimeout(() => attempt(count + 1), configuredNodeEnv === 'test' ? 0 : 5000 * 2 ** (count - 1)).unref();
+      } else {
+        queueLogger?.warn({ eventId: data.eventId }, 'Write-back gave up');
+      }
+    });
+  };
+  setImmediate(() => attempt(1));
+  return { queued: false };
 }

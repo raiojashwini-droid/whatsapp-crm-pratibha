@@ -30,6 +30,11 @@ import { resolveWorkspaceBusinessPhone } from '../instagram/instagram.service';
 import { renderReplyWithWhatsAppLink } from '../instagram/whatsappLink';
 import { upsertSharedLeadSafe } from '../leads/sharedLead.utils';
 import { realtimeEmitter } from '../../realtime/socket';
+import {
+  getWriteBackSettings,
+  saveWriteBackUrl,
+  WRITE_BACK_CATEGORY,
+} from './writeBack';
 
 export const upsertLeadSourceDtoSchema = z
   .object({
@@ -140,6 +145,8 @@ export const metaConnectPageDtoSchema = z
     pageId: z.string().trim().min(2).max(128),
   })
   .strict();
+
+export const writeBackDtoSchema = z.object({ url: z.string().trim().max(255) }).strict();
 
 export const createExternalIntegrationDtoSchema = z
   .object({
@@ -1842,7 +1849,7 @@ export class IntegrationsService {
   async listExternalIntegrations(actor: IntegrationActorContext) {
     const prisma = this.getPrisma();
     const customerId = this.requireCustomerId(actor);
-    return prisma.externalIntegration.findMany({
+    const rows = await prisma.externalIntegration.findMany({
       where: { customerId, deletedAt: null },
       select: {
         id: true,
@@ -1862,6 +1869,16 @@ export class IntegrationsService {
       },
       orderBy: { createdAt: 'desc' },
     });
+    // The write-back URL has its own field and is not a software connection.
+    return rows.filter((row) => row.category !== WRITE_BACK_CATEGORY);
+  }
+
+  getWriteBack(actor: IntegrationActorContext) {
+    return getWriteBackSettings(this.getPrisma(), this.requireCustomerId(actor));
+  }
+
+  saveWriteBack(url: string, actor: IntegrationActorContext) {
+    return saveWriteBackUrl(this.getPrisma(), this.requireCustomerId(actor), url);
   }
 
   async createExternalIntegration(

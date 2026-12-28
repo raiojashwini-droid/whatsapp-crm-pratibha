@@ -79,8 +79,31 @@ export interface InboundTelegramMessageHookPayload {
   aiPaused: boolean;
   optedOut: boolean;
 }
-import type { AiChatMessage, AiProviderId } from './providers/aiProvider.interface';
+import type {
+  AiChatMessage,
+  AiCompletionRequest,
+  AiCompletionResponse,
+  AiProvider,
+  AiProviderId,
+} from './providers/aiProvider.interface';
 import { AiProviderRegistry } from './providers/aiProvider.registry';
+import type { AppointmentsService } from '../appointments/appointments.service';
+import {
+  BOOKING_TOOLS,
+  confirmProposal,
+  PROPOSAL_ACTIVITY,
+  runBookingTool,
+} from './aiBooking';
+import {
+  AI_TOOLS,
+  aiToolsSettingsSchema,
+  readAiTools,
+  runAiTool,
+  toolInstructions,
+  UNSURE_REPLY,
+  workspaceTimeZone,
+  type AiToolsSettings,
+} from './aiTools';
 import {
   aggregateUsage,
   MAX_EVAL_CASES,
@@ -117,6 +140,9 @@ export const upsertAiAgentDtoSchema = z
         message: 'settings.evaluation is server-managed and cannot be set here',
       })
       .refine((v) => JSON.stringify(v).length <= 20_000, { message: 'settings payload is too large (max 20 KB)' })
+      .refine((v) => v.aiTools === undefined || aiToolsSettingsSchema.safeParse(v.aiTools).success, {
+        message: 'Check the AI tool settings: working days, opening and closing time, and slot length',
+      })
       .optional(),
   })
   .strict();
@@ -174,6 +200,8 @@ export const testAiPromptDtoSchema = z
 
 export const MAX_PDF_UPLOAD_BYTES = 5 * 1024 * 1024;
 
+const MAX_TOOL_ROUNDS = 3;
+
 const DEFAULT_SYSTEM_INSTRUCTIONS =
   'Reply politely, concisely, and helpfully in the customer’s language using the Business Knowledge Base for business-specific details.';
 
@@ -198,7 +226,9 @@ export class AiAgentService {
     private readonly env: AppEnv = getEnv(),
     providerRegistry?: AiProviderRegistry,
     private readonly whatsappDispatch?: WhatsAppDispatchService,
-    private readonly telegramClient: TelegramBotClient = new TelegramBotClient()
+    private readonly telegramClient: TelegramBotClient = new TelegramBotClient(),
+    /** Without it the AI offers no booking. */
+    private readonly appointments?: AppointmentsService
   ) {
     this.providerRegistry = providerRegistry ?? new AiProviderRegistry(this.env.OPENAI_MODEL, fetch, this.env.OPENAI_FALLBACK_MODEL);
   }
@@ -768,7 +798,8 @@ export class AiAgentService {
       take: 50,
     });
 
-    return logs.map((l) => ({
+    // Booking proposals are working records, not activity.
+    return logs.filter((l) => l.activityType !== PROPOSAL_ACTIVITY).map((l) => ({
       ...l,
       tokenCostUsd: l.tokenCostUsd !== null ? Number(l.tokenCostUsd) : 0,
     }));
@@ -934,18 +965,60 @@ export class AiAgentService {
     }
 
     const provider = this.providerRegistry.getProvider(primaryProvider);
-    const completion = await provider.generateCompletion({
+    const request = {
       messages,
       apiKey,
       model: settingsObj.model,
       temperature: settingsObj.temperature,
-    });
+    };
+    // Tools act for the person in a chat, so there are none without a conversation.
+    const tools = params.conversationId ? readAiTools(config?.settings) : null;
+    let leadCaptured = false;
+    let completion;
+    // A yes to a shown time is acted on here; the model is not asked.
+    const confirmed =
+      tools && this.appointments
+        ? await confirmProposal({
+            prisma,
+            appointments: this.appointments,
+            customerId: params.customerId,
+            conversationId: params.conversationId!,
+            userMessage: params.userMessage,
+            settings: tools,
+            now: new Date(),
+          })
+        : null;
+    if (confirmed?.kind === 'silent') {
+      return { generated: false as const, reason: 'AI_BOOKING_ALREADY_HANDLED' };
+    }
+    if (confirmed) {
+      completion = {
+        reply:
+          confirmed.kind === 'reply'
+            ? neutralizeUntrustedText(confirmed.text)
+            : `${UNSURE_REPLY} [HANDOVER_NEEDED]`,
+        provider: primaryProvider,
+        model: 'booking-confirmation',
+        promptTokens: 0,
+        completionTokens: 0,
+        estimatedCostUsd: 0,
+      };
+    } else if (tools) {
+      ({ completion, leadCaptured } = await this.completeWithTools(provider, request, {
+        customerId: params.customerId,
+        conversationId: params.conversationId!,
+        settings: tools,
+      }));
+    } else {
+      completion = await provider.generateCompletion(request);
+    }
 
     const rawReply = completion.reply;
     const explicitHumanRequest = isExplicitHumanHandoverRequest(params.userMessage);
     const handoverNeeded = /\[HANDOVER_NEEDED\]/i.test(rawReply) || explicitHumanRequest;
     const leadMatch = /\[LEAD_QUALIFIED:\s*([^\]]+)\]/i.exec(rawReply);
-    const qualifiedRequirement = leadMatch?.[1]?.trim() || null;
+    // A lead the tool already saved is not saved a second time.
+    const qualifiedRequirement = leadCaptured ? null : leadMatch?.[1]?.trim() || null;
 
     const cleanReply = rawReply
       .replace(/\[HANDOVER_NEEDED\]/gi, '')
@@ -988,6 +1061,63 @@ export class AiAgentService {
       unresolved,
       qualifiedRequirement,
     };
+  }
+
+  /** Lets the model call tools, a few rounds at most; usage is added up over all rounds. */
+  private async completeWithTools(
+    provider: AiProvider,
+    request: AiCompletionRequest,
+    context: { customerId: string; conversationId: string; settings: AiToolsSettings }
+  ): Promise<{ completion: AiCompletionResponse; leadCaptured: boolean }> {
+    const prisma = this.getPrisma();
+    const now = new Date();
+    const zone = await workspaceTimeZone(prisma, context.customerId);
+    const [system, ...rest] = request.messages;
+    const messages: AiChatMessage[] = [
+      {
+        role: 'system',
+        content: `${system!.content}\n\n${toolInstructions(now, zone, Boolean(this.appointments))}`,
+      },
+      ...rest,
+    ];
+    const used = { promptTokens: 0, completionTokens: 0, estimatedCostUsd: 0 };
+    const handover = `${UNSURE_REPLY} [HANDOVER_NEEDED]`;
+    let leadCaptured = false;
+
+    for (let round = 1; ; round += 1) {
+      // The last round offers no tools, so the model has to answer.
+      const completion = await provider.generateCompletion({
+        ...request,
+        messages: [...messages],
+        ...(round < MAX_TOOL_ROUNDS
+          ? { tools: this.appointments ? [...AI_TOOLS, ...BOOKING_TOOLS] : AI_TOOLS }
+          : {}),
+      });
+      used.promptTokens += completion.promptTokens;
+      used.completionTokens += completion.completionTokens;
+      used.estimatedCostUsd += completion.estimatedCostUsd;
+      const done = (reply: string) => ({ completion: { ...completion, ...used, reply }, leadCaptured });
+      if (!completion.toolCalls?.length) return done(completion.reply);
+      if (round >= MAX_TOOL_ROUNDS) return done(handover);
+
+      messages.push({ role: 'assistant', content: completion.reply, toolCalls: completion.toolCalls });
+      let direct: string | null = null;
+      let unsure = false;
+      for (const call of completion.toolCalls) {
+        const run = this.appointments && call.name.startsWith('propose_') ? runBookingTool : runAiTool;
+        const outcome = await run({ prisma, ...context, call, now }).catch(
+          () => ({ kind: 'handover' }) as const
+        );
+        if (outcome.kind === 'handover') unsure = true;
+        else if (outcome.kind === 'reply') direct = neutralizeUntrustedText(outcome.text);
+        else {
+          leadCaptured ||= Boolean(outcome.leadCaptured);
+          messages.push({ role: 'tool', toolCallId: call.id, content: outcome.content });
+        }
+      }
+      if (unsure) return done(handover);
+      if (direct !== null) return done(direct);
+    }
   }
 
   // -------------------------------------------------------------------------

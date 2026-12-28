@@ -1,5 +1,6 @@
 import { BadRequestError } from '../../../common/errors/AppError';
 import type {
+  AiChatMessage,
   AiCompletionRequest,
   AiCompletionResponse,
   AiProvider,
@@ -48,7 +49,10 @@ export class OpenAiProvider implements AiProvider {
     }) => {
       const bodyPayload: Record<string, unknown> = {
         model,
-        messages: request.messages,
+        messages: request.messages.map(toOpenAiMessage),
+        ...(request.tools?.length
+          ? { tools: request.tools.map((tool) => ({ type: 'function', function: tool })) }
+          : {}),
         // GPT-6 models reason by default, which can use up the whole reply budget.
         ...(model.startsWith('gpt-6') ? { reasoning_effort: 'none' } : {}),
         ...(opts.useLegacyMaxTokens
@@ -70,7 +74,12 @@ export class OpenAiProvider implements AiProvider {
       });
 
       const data = (await res.json().catch(() => ({}))) as {
-        choices?: Array<{ message?: { content?: string } }>;
+        choices?: Array<{
+          message?: {
+            content?: string;
+            tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
+          };
+        }>;
         usage?: { prompt_tokens?: number; completion_tokens?: number };
         error?: { message?: string; param?: string; code?: string };
       };
@@ -105,8 +114,15 @@ export class OpenAiProvider implements AiProvider {
       );
     }
 
-    const reply = payload.choices?.[0]?.message?.content?.trim();
-    if (!reply) {
+    const reply = payload.choices?.[0]?.message?.content?.trim() ?? '';
+    const toolCalls = request.tools?.length
+      ? (payload.choices?.[0]?.message?.tool_calls ?? []).flatMap((call) =>
+          call.id && call.function?.name
+            ? [{ id: call.id, name: call.function.name, arguments: call.function.arguments ?? '' }]
+            : []
+        )
+      : [];
+    if (!reply && toolCalls.length === 0) {
       throw new BadRequestError('OpenAI returned an empty completion');
     }
 
@@ -124,7 +140,26 @@ export class OpenAiProvider implements AiProvider {
       promptTokens,
       completionTokens,
       estimatedCostUsd,
+      ...(toolCalls.length ? { toolCalls } : {}),
     };
   }
+}
+
+function toOpenAiMessage(message: AiChatMessage): Record<string, unknown> {
+  if (message.toolCallId) {
+    return { role: 'tool', tool_call_id: message.toolCallId, content: message.content };
+  }
+  if (message.toolCalls) {
+    return {
+      role: message.role,
+      content: message.content || null,
+      tool_calls: message.toolCalls.map((call) => ({
+        id: call.id,
+        type: 'function',
+        function: { name: call.name, arguments: call.arguments },
+      })),
+    };
+  }
+  return { role: message.role, content: message.content };
 }
 

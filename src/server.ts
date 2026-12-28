@@ -10,6 +10,7 @@ import { createLogger } from './config/logger';
 import { disconnectRedis } from './config/redis';
 import { AiAgentService } from './modules/ai-agent/aiAgent.service';
 import { AppointmentsService } from './modules/appointments/appointments.service';
+import { deliverWriteBack, WriteBack } from './modules/integrations/writeBack';
 import { LeadsService } from './modules/leads/leads.service';
 import { AutomationsService } from './modules/automations/automations.service';
 import { CampaignsService } from './modules/campaigns/campaigns.service';
@@ -29,6 +30,7 @@ import {
   enqueueMetaLeadGenJob,
   initQueuesAndWorkers,
   registerQueueHandlers,
+  enqueueWriteBackJob,
   shutdownQueues,
 } from './queues';
 import { closeSocketServer, initSocketServer } from './realtime/socket';
@@ -44,20 +46,24 @@ const whatsappDispatch = new WhatsAppDispatchService(
   metaClient,
   walletService
 );
-const aiAgentService = new AiAgentService(
-  getPrismaClient,
-  env,
-  undefined,
-  whatsappDispatch
-);
 const telegramDispatch = new TelegramDispatchService(getPrismaClient, env);
+const writeBack = new WriteBack({ getPrisma: getPrismaClient, enqueue: enqueueWriteBackJob });
 const automationsService = new AutomationsService(getPrismaClient, whatsappDispatch, {
   telegram: telegramDispatch,
+  writeBack,
 });
 const campaignsService = new CampaignsService(getPrismaClient, whatsappDispatch, {
   telegramDispatch,
 });
 const appointmentsService = new AppointmentsService(getPrismaClient, automationsService);
+const aiAgentService = new AiAgentService(
+  getPrismaClient,
+  env,
+  undefined,
+  whatsappDispatch,
+  undefined,
+  appointmentsService
+);
 const leadsService = new LeadsService(getPrismaClient, automationsService);
 const paymentsService = new PaymentsService(getPrismaClient, automationsService);
 const integrationsService = new IntegrationsService(
@@ -69,6 +75,7 @@ const integrationsService = new IntegrationsService(
 const googleService = new GoogleService(getPrismaClient, env, { walletService });
 const ingestService = new IngestService(getPrismaClient, env, automationsService);
 const webhooksService = new WebhooksService(getPrismaClient, env);
+webhooksService.setWriteBack(writeBack);
 
 webhooksService.setInboundMessageHandler(async (payload) => {
   await aiAgentService.handleInboundWhatsAppMessage(payload);
@@ -119,6 +126,7 @@ async function processMetaLeadGenJob(leadGen: {
 }
 
 registerQueueHandlers({
+  onWriteBackJob: (job) => deliverWriteBack(job, { prisma: getPrismaClient(), env, logger }),
   onMessageJob: async (data, meta) => {
     if (data.channel === 'Telegram') {
       await telegramDispatch.dispatchQueuedMessage(data.messageId);
