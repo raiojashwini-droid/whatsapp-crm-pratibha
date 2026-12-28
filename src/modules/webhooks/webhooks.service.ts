@@ -3,6 +3,7 @@ import {
   parseTelegramLinkToken,
   verifyTelegramLinkToken,
 } from '../../common/utils/telegramLinkToken';
+import { parseTelegramCommand, type TelegramCommandRequest } from './telegramCommands';
 import crypto from 'node:crypto';
 import type { Prisma, PrismaClient, TemplateCategory, TemplateStatus } from '@prisma/client';
 import { z } from 'zod';
@@ -477,6 +478,12 @@ export class WebhooksService {
     handler: (payload: InboundTelegramMessageHookPayload) => Promise<void>
   ): void {
     this.onInboundTelegramMessage = handler;
+  }
+
+  private onTelegramCommand?: (request: TelegramCommandRequest) => Promise<void>;
+
+  setTelegramCommandHandler(handler: (request: TelegramCommandRequest) => Promise<void>): void {
+    this.onTelegramCommand = handler;
   }
 
   setInboundReplyHandler(
@@ -2379,7 +2386,23 @@ export class WebhooksService {
 
           action = 'message_received';
 
-          if (this.onInboundTelegramMessage && !conversation.optedOut) {
+          const command = this.onTelegramCommand ? parseTelegramCommand(text) : null;
+          if (command) {
+            // Known commands are answered here and never reach the AI.
+            const customer = (channelAccount as { customer?: { status?: string; deletedAt?: Date | null } })
+              .customer;
+            const active =
+              !customer?.deletedAt && (customer?.status === undefined || customer.status === 'Active');
+            if (active && !conversation.optedOut) {
+              const chatType = update.message.chat.type;
+              await this.onTelegramCommand!({
+                customerId: channelAccount.customerId,
+                chatId,
+                isPrivate: chatType ? chatType === 'private' : !chatId.startsWith('-'),
+                command,
+              }).catch(() => {});
+            }
+          } else if (this.onInboundTelegramMessage && !conversation.optedOut) {
             await this.onInboundTelegramMessage({
               customerId: channelAccount.customerId,
               channelAccountId: channelAccount.id,

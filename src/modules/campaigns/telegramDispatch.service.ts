@@ -624,6 +624,8 @@ export class TelegramDispatchService {
     customerId: string;
     chatId: string;
     text: string;
+    /** How the inbox labels it; command replies are automatic, not an agent's. */
+    senderType?: 'Agent' | 'AI';
   }): Promise<TelegramRuleSendResult> {
     const prisma = this.getPrisma();
     const { customerId, chatId, text } = params;
@@ -696,7 +698,7 @@ export class TelegramDispatchService {
         data: {
           customerId,
           conversationId: conv.id,
-          senderType: 'Agent',
+          senderType: params.senderType ?? 'Agent',
           origin: 'CRM_API',
           messageType: 'text',
           body: text,
