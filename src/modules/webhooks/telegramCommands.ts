@@ -44,7 +44,7 @@ const HELP =
 const PRIVATE_ONLY = 'Please send this to me in a private chat.';
 const NOT_LINKED =
   'This chat is not linked to your record. Please ask the team for your personal Telegram link.';
-const DUES_UNCLEAR = 'I cannot show your dues reliably right now. Please contact the team.';
+export const DUES_UNCLEAR = 'I cannot show your dues reliably right now. Please contact the team.';
 
 /** Anything else, including other commands, is an ordinary message. */
 export function parseTelegramCommand(text: string): TelegramCommand | null {
@@ -52,7 +52,7 @@ export function parseTelegramCommand(text: string): TelegramCommand | null {
   return match ? (match[1]!.toLowerCase() as TelegramCommand) : null;
 }
 
-interface LinkedContact {
+export interface LinkedContact {
   id: string;
   phone: string;
   channel: string;
@@ -62,7 +62,7 @@ interface LinkedContact {
 
 const digits = (phone: string) => phone.replace(/\D/g, '');
 
-async function findContact(
+export async function findContact(
   prisma: PrismaClient,
   customerId: string,
   chatId: string
@@ -134,7 +134,7 @@ async function appointmentsText(
   return `Your upcoming appointments:\n${lines.join('\n')}`;
 }
 
-async function duesText(
+export async function duesText(
   prisma: PrismaClient,
   customerId: string,
   contact: LinkedContact
