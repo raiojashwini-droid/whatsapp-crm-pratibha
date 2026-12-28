@@ -254,12 +254,12 @@ describe('Leads & Contacts Modules Integration', () => {
     );
   });
 
-  it('shares leads pool across admins while scoping AGENTs to assigned + own-tenant unassigned', async () => {
+  it('isolates admins to their own workspace and scopes AGENTs to assigned + own-tenant unassigned', async () => {
     const adminList = await request(app)
       .get('/api/v1/leads')
       .set('Authorization', `Bearer ${adminToken}`);
     expect(adminList.status).toBe(200);
-    expect(adminList.body.data).toHaveLength(3);
+    expect(adminList.body.data).toHaveLength(2);
 
     const agentList = await request(app)
       .get('/api/v1/leads')
@@ -275,12 +275,12 @@ describe('Leads & Contacts Modules Integration', () => {
       .send({ stage: 'Qualified' });
     expect(agentCrossUpdate.status).toBe(404);
 
-    // Customer Admin CAN update shared lead across tenants
+    // Customer Admin cannot update another tenant's lead
     const adminSharedUpdate = await request(app)
       .patch(`/api/v1/leads/${UUID_LEAD_TENANT2}`)
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ stage: 'Qualified' });
-    expect(adminSharedUpdate.status).toBe(200);
+    expect(adminSharedUpdate.status).toBe(404);
   });
 
   it('supports lead create, assign, note, merge, and blocks AGENT export', async () => {
