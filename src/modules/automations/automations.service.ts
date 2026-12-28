@@ -729,6 +729,10 @@ export class AutomationsService {
           ? { schedule: dto.schedule as Prisma.InputJsonValue }
           : {}),
         ...(dto.status !== undefined ? { status: dto.status } : {}),
+        // The reason for a template pause goes once the user switches the rule on again.
+        ...(dto.status === 'Active' && (existing.stats as Prisma.JsonObject | null)?.pauseReason
+          ? { stats: { ...(existing.stats as Prisma.JsonObject), pauseReason: null } }
+          : {}),
       },
     });
     return maskWorkflowSecrets(updated);
@@ -2358,6 +2362,10 @@ export class AutomationsService {
         typeof automation.conditions === 'object' &&
         'workflowGraph' in automation.conditions
       ) {
+        // A delayed step of a workflow that was paused meanwhile is dropped, not sent later.
+        if (!data.isTest && (automation.status === 'Paused' || automation.status === 'Disabled')) {
+          return;
+        }
         if (!data.isTest) {
           const { quietHours, timeZone } = await this.resolveQuietWindow(
             prisma,

@@ -7,6 +7,7 @@ import {
 } from '@prisma/client';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../../common/errors/AppError';
+import { pauseAutomationsUsingTemplate } from '../automations/templatePause';
 import {
   MetaGraphClient,
   MetaGraphError,
@@ -85,7 +86,7 @@ export async function upsertMetaTemplatesForCustomer(
         name: remote.name,
         language: remote.language,
       },
-      select: { id: true, deletedAt: true },
+      select: { id: true, deletedAt: true, category: true, metaTemplateId: true },
     });
 
     if (!existing && remote.id) {
@@ -94,7 +95,7 @@ export async function upsertMetaTemplatesForCustomer(
           customerId,
           metaTemplateId: remote.id,
         },
-        select: { id: true, deletedAt: true },
+        select: { id: true, deletedAt: true, category: true, metaTemplateId: true },
       });
     }
 
@@ -122,6 +123,25 @@ export async function upsertMetaTemplatesForCustomer(
         },
       });
       updatedTemplates += 1;
+
+      const recategorised =
+        Boolean(remote.category && existing.metaTemplateId && existing.category) &&
+        existing.category !== category;
+      const problem = ['REJECTED', 'DISABLED', 'PENDING_DELETION', 'DELETED'].includes(remoteStatus)
+        ? 'was rejected or removed by Meta'
+        : remoteStatus === 'PAUSED'
+          ? 'was paused by Meta'
+          : recategorised
+            ? `was recategorised by Meta from ${existing.category} to ${category}`
+            : null;
+      if (problem) {
+        await pauseAutomationsUsingTemplate(
+          prisma,
+          customerId,
+          { id: existing.id, name: remote.name, language: remote.language },
+          problem
+        );
+      }
     } else {
       await prisma.whatsAppTemplate.create({
         data: {

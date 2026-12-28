@@ -165,6 +165,13 @@ function createTemplateWebhookMockPrisma() {
       },
     },
     automation: {
+      findMany: async ({ where }: { where: Record<string, unknown> }) =>
+        automations.filter(
+          (a) =>
+            a.customerId === where.customerId &&
+            a.status === where.status &&
+            (where.deletedAt === undefined || a.deletedAt === where.deletedAt)
+        ),
       updateMany: async ({
         where,
         data,
@@ -176,7 +183,8 @@ function createTemplateWebhookMockPrisma() {
         for (const a of automations) {
           if (
             a.customerId === where.customerId &&
-            a.templateId === where.templateId &&
+            (where.id === undefined || a.id === where.id) &&
+            (where.templateId === undefined || a.templateId === where.templateId) &&
             a.status === where.status &&
             (where.deletedAt === undefined || a.deletedAt === where.deletedAt)
           ) {

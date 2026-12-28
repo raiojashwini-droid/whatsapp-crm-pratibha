@@ -26,6 +26,7 @@ import { enqueueMetaWebhookEventJob } from '../../queues';
 import { realtimeEmitter } from '../../realtime/socket';
 import { upsertSharedLeadSafe } from '../leads/sharedLead.utils';
 import { upsertMetaTemplatesForCustomer } from '../templates/templates.service';
+import { pauseAutomationsUsingTemplate } from '../automations/templatePause';
 
 export interface InboundMessageHookPayload {
   customerId: string;
@@ -1755,38 +1756,6 @@ export class WebhooksService {
     return null;
   }
 
-  private async pauseAutomationsForTemplate(
-    prisma: PrismaClient,
-    customerId: string,
-    templateId: string
-  ): Promise<number> {
-    if (
-      typeof (prisma as unknown as { automation?: { updateMany?: unknown } }).automation
-        ?.updateMany !== 'function'
-    ) {
-      return 0;
-    }
-    const res = await prisma.automation.updateMany({
-      where: {
-        customerId,
-        templateId,
-        status: 'Active',
-        deletedAt: null,
-      },
-      data: {
-        status: 'Paused',
-      },
-    });
-    if (res.count > 0) {
-      realtimeEmitter.emitToTenant(customerId, 'automation:updated', {
-        templateId,
-        status: 'Paused',
-        pausedCount: res.count,
-      });
-    }
-    return res.count;
-  }
-
   private async notifyTemplateAdmin(
     prisma: PrismaClient,
     customerId: string,
@@ -1953,7 +1922,16 @@ export class WebhooksService {
       });
 
       const pausedCount = mapped.shouldPauseAutomations
-        ? await this.pauseAutomationsForTemplate(prisma, account.customerId, template.id)
+        ? await pauseAutomationsUsingTemplate(
+            prisma,
+            account.customerId,
+            template,
+            eventName === 'PAUSED'
+              ? 'was paused by Meta'
+              : eventName === 'REJECTED'
+                ? 'was rejected by Meta'
+                : 'was disabled or removed by Meta'
+          )
         : 0;
 
       if (mapped.shouldPauseAutomations) {
@@ -2003,7 +1981,12 @@ export class WebhooksService {
     });
 
     const pausedCount = categoryChanged
-      ? await this.pauseAutomationsForTemplate(prisma, account.customerId, template.id)
+      ? await pauseAutomationsUsingTemplate(
+          prisma,
+          account.customerId,
+          template,
+          `was recategorised by Meta from ${prevCategory} to ${nextCategory}`
+        )
       : 0;
 
     if (categoryChanged) {
