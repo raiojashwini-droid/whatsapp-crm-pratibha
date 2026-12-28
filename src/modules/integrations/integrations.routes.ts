@@ -28,6 +28,10 @@ import {
   metaConnectPageDtoSchema,
   metaOAuthPagesDtoSchema,
   syncMetaAdsDtoSchema,
+  adCampaignParamSchema,
+  confirmAdActionDtoSchema,
+  prepareAdActionDtoSchema,
+  setAdSpendLimitsDtoSchema,
   updateAdCampaignDtoSchema,
   updateExternalIntegrationDtoSchema,
   updateInstagramRuleDtoSchema,
@@ -216,9 +220,22 @@ export function createMetaAdsRouter(options: CreateIntegrationsRouterOptions = {
     sendSuccess(res, await service.syncAdsCampaigns(getActor(req), dto));
   }));
   router.patch('/campaigns/:campaignId', asyncHandler(async (req, res) => {
-    const campaignId = z.string().trim().min(1).max(128).parse(req.params.campaignId);
+    const campaignId = adCampaignParamSchema.parse(req.params.campaignId);
     const dto = updateAdCampaignDtoSchema.parse(req.body);
     sendSuccess(res, await service.updateAdCampaign(campaignId, dto, getActor(req)));
+  }));
+  router.put('/spend-limits', asyncHandler(async (req, res) => {
+    const dto = setAdSpendLimitsDtoSchema.parse(req.body);
+    sendSuccess(res, await service.setAdSpendLimits(dto, getActor(req)));
+  }));
+  router.post('/ad-actions', asyncHandler(async (req, res) => {
+    const dto = prepareAdActionDtoSchema.parse(req.body);
+    sendSuccess(res, await service.prepareAdAction(dto, getActor(req)));
+  }));
+  router.post('/ad-actions/:id/confirm', asyncHandler(async (req, res) => {
+    const id = z.string().uuid().parse(req.params.id);
+    const dto = confirmAdActionDtoSchema.parse(req.body);
+    sendSuccess(res, await service.confirmAdAction(id, dto, getActor(req)));
   }));
   router.get('/conversion-events', asyncHandler(async (req, res) => {
     sendSuccess(res, await service.listConversionEvents(getActor(req)));

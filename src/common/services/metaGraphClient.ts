@@ -157,6 +157,18 @@ export interface MetaAdCampaignSummary {
   insights?: { data?: MetaAdInsightRow[] };
 }
 
+export interface MetaCampaignBudgetRow {
+  id: string;
+  name?: string;
+  status?: string;
+  daily_budget?: string;
+  lifetime_budget?: string;
+  adsets?: {
+    data?: Array<{ status?: string; daily_budget?: string; lifetime_budget?: string }>;
+    paging?: { next?: string };
+  };
+}
+
 export function extractMetaLeadCount(actions?: MetaAdInsightAction[]): number {
   if (!Array.isArray(actions) || actions.length === 0) return 0;
   const byType = new Map<string, number>();
@@ -1014,7 +1026,9 @@ export class MetaGraphClient {
   private async requestPaginated<T>(
     initialUrl: string,
     accessToken: string,
-    maxPages = 10
+    maxPages = 10,
+    /** Fail instead of returning a partial list. Set when totals depend on every row. */
+    complete = false
   ): Promise<T[]> {
     const rows: T[] = [];
     let nextUrl: string | undefined = initialUrl;
@@ -1034,7 +1048,32 @@ export class MetaGraphClient {
       page += 1;
     }
 
+    if (complete && nextUrl) {
+      throw new MetaGraphError('Too many results to read completely', 502);
+    }
     return rows;
+  }
+
+  /** Every campaign that is not deleted or archived, with its own and its ad sets' budgets. */
+  async listCampaignBudgets(params: { adAccountId: string; accessToken: string }): Promise<MetaCampaignBudgetRow[]> {
+    const cleanId = params.adAccountId.startsWith('act_') ? params.adAccountId : `act_${params.adAccountId}`;
+    return this.requestPaginated<MetaCampaignBudgetRow>(
+      this.buildUrl(
+        `/${cleanId}/campaigns?fields=id,name,status,daily_budget,lifetime_budget,adsets.limit(100){status,daily_budget,lifetime_budget}&limit=50`
+      ),
+      params.accessToken,
+      40,
+      true
+    );
+  }
+
+  /** The ad account a campaign belongs to, without the act_ prefix. */
+  async getCampaignAccountId(params: { campaignId: string; accessToken: string }): Promise<string> {
+    const res = await this.requestJson<{ account_id?: string }>(
+      this.buildUrl(`/${encodeURIComponent(params.campaignId)}?fields=account_id`),
+      params.accessToken
+    );
+    return res.account_id ?? '';
   }
 
   async getAdCampaignsWithInsights(params: {

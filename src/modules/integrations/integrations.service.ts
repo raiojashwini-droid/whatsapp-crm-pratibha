@@ -19,10 +19,13 @@ import { z } from 'zod';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError, UnauthorizedError } from '../../common/errors/AppError';
 import { AdConnectionService, EXPIRY_WARNING_DAYS, type AdPlatform, type ResolvedAdAccount } from './adConnections';
+import { metaFromMinor } from './adMoney';
+import { AdSpendService, type LiveCampaign, type LiveRead } from './adSpend';
 import { ConversionSender, listConversionEvents, resolveClickCampaigns } from './conversions';
 import { GoogleAdsClient, GoogleAdsError } from '../../common/services/googleAdsClient';
 import { extractMetaLeadCount, MetaGraphClient, MetaGraphError } from '../../common/services/metaGraphClient';
 import { decryptSecret, encryptSecret } from '../../common/utils/crypto';
+import { createLogger } from '../../config/logger';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { getPrismaClient } from '../../config/database';
 import { DEFAULT_META_GRAPH_API_VERSION, getEnv, type AppEnv } from '../../config/env';
@@ -83,16 +86,46 @@ export const confirmAdAccountDtoSchema = z
   })
   .strict();
 
+// This route only pauses. Anything that can raise spend goes through prepare and confirm.
+const adPlatformSchema = z.enum(['meta', 'google']);
+const adCampaignIdSchema = z.string().regex(/^\d{1,32}$/, 'Invalid campaign id');
+const adAmountSchema = z.coerce.number().positive().max(1_000_000_000);
+
 export const updateAdCampaignDtoSchema = z
   .object({
-    platform: z.enum(['meta', 'google']).optional(),
-    status: z.enum(['ACTIVE', 'PAUSED']).optional(),
-    dailyBudget: z.coerce.number().positive().max(1000000).optional(),
+    platform: adPlatformSchema,
+    status: z.literal('PAUSED'),
+  })
+  .strict();
+
+export const adCampaignParamSchema = adCampaignIdSchema;
+
+export const setAdSpendLimitsDtoSchema = z
+  .object({
+    platform: adPlatformSchema,
+    maxDailyPerCampaign: adAmountSchema,
+    maxTotalDaily: adAmountSchema,
+  })
+  .strict();
+
+export const prepareAdActionDtoSchema = z
+  .object({
+    platform: adPlatformSchema,
+    campaignId: adCampaignIdSchema,
+    action: z.enum(['RESUME', 'SET_BUDGET']),
+    dailyBudget: adAmountSchema.optional(),
   })
   .strict()
-  .refine((val) => val.status !== undefined || val.dailyBudget !== undefined, {
-    message: 'status or dailyBudget is required',
+  .refine((val) => (val.action === 'SET_BUDGET') === (val.dailyBudget !== undefined), {
+    message: 'dailyBudget is required for SET_BUDGET and not allowed for RESUME',
   });
+
+export const confirmAdActionDtoSchema = z
+  .object({
+    amount: z.coerce.number().min(0),
+    currency: z.string().trim().min(3).max(16),
+  })
+  .strict();
 
 export const syncMetaAdsDtoSchema = z
   .object({
@@ -225,6 +258,8 @@ export class IntegrationsService {
   private readonly adsSyncInFlight = new Set<string>();
   private readonly adConnections: AdConnectionService;
 
+  private readonly adSpend: AdSpendService;
+
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
     private readonly env: AppEnv = getEnv(),
@@ -235,6 +270,7 @@ export class IntegrationsService {
     this.metaClient = new MetaGraphClient(env, fetchImpl);
     this.googleAdsClient = googleAdsClient ?? new GoogleAdsClient(env, fetchImpl);
     this.adConnections = new AdConnectionService(getPrisma, env, this.metaClient, this.googleAdsClient);
+    this.adSpend = new AdSpendService(getPrisma, this.adConnections, this.metaClient, this.googleAdsClient);
   }
 
   private requireCustomerId(actor: IntegrationActorContext): string {
@@ -741,6 +777,7 @@ export class IntegrationsService {
       campaigns,
       connections,
       attribution,
+      spendGuard: await this.adSpend.overview(customerId).catch(() => null),
       tokenPasteEnabled: this.env.ADS_TOKEN_PASTE_ENABLED,
     };
   }
@@ -982,6 +1019,19 @@ export class IntegrationsService {
       const syncedCampaigns: Array<Record<string, unknown>> = [];
       const errors: Array<{ platform: 'meta' | 'google'; message: string }> = [];
 
+      const reads: Partial<Record<AdPlatform, LiveRead>> = {};
+      const readLive = async (account: ResolvedAdAccount) => {
+        try {
+          const live = await this.adSpend.readAccount(customerId, account);
+          reads[account.platform] = { account: live };
+          return live;
+        } catch (err) {
+          reads[account.platform] = { error: err instanceof Error ? err.message : 'unknown error' };
+          return null;
+        }
+      };
+      const byId = (campaigns?: LiveCampaign[]) => new Map((campaigns ?? []).map((c) => [c.id, c]));
+
       if (meta) {
         const metaAdAccountId = meta.accountId;
         try {
@@ -994,13 +1044,22 @@ export class IntegrationsService {
               ? { since: options.startDate, until: options.endDate }
               : { datePreset: options?.datePreset || 'last_30d' }),
           });
+          const live = await readLive(meta);
+          const liveById = byId(live?.campaigns);
+          const currency = live?.currency ?? meta.currency;
           for (const c of metaCampaigns) {
             const insight = c.insights?.data?.[0];
             const impressions = Number(insight?.impressions ?? 0);
             const clicks = Number(insight?.clicks ?? 0);
             const spend = Number(insight?.spend ?? 0);
             const metaLeads = extractMetaLeadCount(insight?.actions);
-            const dailyBudget = c.daily_budget ? Number((Number(c.daily_budget) / 100).toFixed(2)) : 0;
+            const budget = liveById.get(c.id);
+            // Without a known currency the smallest unit cannot be converted, so show no amount
+            const dailyBudget = budget
+              ? Number(budget.daily.toFixed(2))
+              : currency
+                ? metaFromMinor(c.daily_budget, currency)
+                : 0;
             const cpl = metaLeads > 0 ? Number((spend / metaLeads).toFixed(2)) : 0;
             syncedCampaigns.push({
               id: c.id,
@@ -1009,6 +1068,7 @@ export class IntegrationsService {
               objective: 'LEAD_GENERATION',
               status: (c.effective_status || c.status) === 'ACTIVE' ? 'ACTIVE' : 'PAUSED',
               dailyBudget,
+              ...(budget ? { budgetType: budget.budgetType, switchedOn: budget.active } : {}),
               impressions,
               clicks,
               spend,
@@ -1050,6 +1110,7 @@ export class IntegrationsService {
             accessToken: await this.adConnections.accessToken(customerId, google),
           };
           const googleCampaigns = await this.googleAdsClient.searchCampaignMetrics(call);
+          const liveById = byId((await readLive(google))?.campaigns);
           for (const c of googleCampaigns) {
             syncedCampaigns.push({
               id: c.id,
@@ -1059,6 +1120,9 @@ export class IntegrationsService {
               status: c.status === 'Active' || c.status === 'ENABLED' || c.status === 'ACTIVE' ? 'ACTIVE' : 'PAUSED',
               dailyBudget: c.dailyBudget,
               ...(c.budgetResourceName ? { budgetResourceName: c.budgetResourceName } : {}),
+              ...(liveById.has(c.id)
+                ? { budgetType: liveById.get(c.id)!.budgetType, switchedOn: liveById.get(c.id)!.active }
+                : {}),
               impressions: c.impressions,
               clicks: c.clicks,
               spend: c.spent,
@@ -1108,6 +1172,21 @@ export class IntegrationsService {
           campaignsSnapshot: mergedCampaigns as Prisma.InputJsonValue,
         },
       });
+
+      // Catches changes made directly in Meta or Google. A failure here must not fail the sync.
+      for (const account of [meta, google]) {
+        if (!account) continue;
+        const failed = errors.find((e) => e.platform === account.platform);
+        try {
+          await this.adSpend.check(
+            customerId,
+            account.platform,
+            reads[account.platform] ?? (failed ? { error: failed.message } : undefined)
+          );
+        } catch (err) {
+          createLogger(this.env).warn({ err, customerId, platform: account.platform }, 'Ad spend cap check failed');
+        }
+      }
 
       const workspace = await this.getMetaAds(actor);
       return {
@@ -1314,77 +1393,37 @@ export class IntegrationsService {
     }
   }
 
+  private spendActor(actor: IntegrationActorContext) {
+    return { userId: actor.userId, role: actor.role, customerId: this.requireCustomerId(actor) };
+  }
+
+  /** Pause only. */
   async updateAdCampaign(
     campaignId: string,
     dto: z.infer<typeof updateAdCampaignDtoSchema>,
     actor: IntegrationActorContext
   ) {
-    const prisma = this.getPrisma();
-    const customerId = this.requireCustomerId(actor);
-    const ws = await prisma.metaAdsWorkspace.findUnique({ where: { customerId } });
-    const campaigns = this.normalizeCampaignsSnapshot(ws?.campaignsSnapshot);
-    const targetIdx = campaigns.findIndex((c) => String(c.id) === campaignId);
-    const targetCampaign = targetIdx >= 0 ? campaigns[targetIdx] : null;
-    const platform =
-      dto.platform ??
-      (targetCampaign?.platform === 'google' ? 'google' : 'meta');
+    await this.adSpend.pause(this.spendActor(actor), dto.platform, campaignId);
+    return this.getMetaAds(actor);
+  }
 
-    const account = await this.adConnections.resolve(customerId, platform);
-    if (!account) {
-      throw new BadRequestError(`${platform === 'meta' ? 'Meta' : 'Google'} Ads account is not connected`);
-    }
-    const accessToken = await this.adConnections.accessToken(customerId, account);
-    if (platform === 'meta') {
-      await this.metaClient.updateAdCampaign({
-        campaignId,
-        accessToken,
-        ...(dto.status ? { status: dto.status } : {}),
-        ...(dto.dailyBudget !== undefined ? { dailyBudgetCents: Math.round(dto.dailyBudget * 100) } : {}),
-      });
-    } else {
-      const call = {
-        googleCustomerId: account.accountId,
-        loginCustomerId: account.loginCustomerId,
-        accessToken,
-      };
-      if (dto.status) {
-        await this.googleAdsClient.updateCampaignStatus({
-          ...call,
-          campaignId,
-          status: dto.status === 'ACTIVE' ? 'ENABLED' : 'PAUSED',
-        });
-      }
-      if (dto.dailyBudget !== undefined) {
-        const budgetResourceName =
-          typeof targetCampaign?.budgetResourceName === 'string'
-            ? targetCampaign.budgetResourceName
-            : '';
-        if (!budgetResourceName) {
-          throw new BadRequestError(
-            'Google Ads CampaignBudget resource name is missing. Sync campaigns first before updating budget.'
-          );
-        }
-        await this.googleAdsClient.updateCampaignBudget({
-          ...call,
-          budgetResourceName,
-          dailyBudgetAmount: dto.dailyBudget,
-        });
-      }
-    }
+  async setAdSpendLimits(dto: z.infer<typeof setAdSpendLimitsDtoSchema>, actor: IntegrationActorContext) {
+    const spendActor = this.spendActor(actor);
+    await this.adSpend.setLimits(spendActor, dto);
+    await this.adSpend.check(spendActor.customerId, dto.platform);
+    return this.getMetaAds(actor);
+  }
 
-    if (targetIdx >= 0) {
-      campaigns[targetIdx] = {
-        ...campaigns[targetIdx],
-        ...(dto.status ? { status: dto.status } : {}),
-        ...(dto.dailyBudget !== undefined ? { dailyBudget: dto.dailyBudget } : {}),
-        updatedAt: new Date().toISOString(),
-      };
-      await prisma.metaAdsWorkspace.update({
-        where: { customerId },
-        data: { campaignsSnapshot: campaigns as Prisma.InputJsonValue },
-      });
-    }
+  async prepareAdAction(dto: z.infer<typeof prepareAdActionDtoSchema>, actor: IntegrationActorContext) {
+    return this.adSpend.prepare(this.spendActor(actor), dto);
+  }
 
+  async confirmAdAction(
+    operationId: string,
+    dto: z.infer<typeof confirmAdActionDtoSchema>,
+    actor: IntegrationActorContext
+  ) {
+    await this.adSpend.confirm(this.spendActor(actor), operationId, dto);
     return this.getMetaAds(actor);
   }
 

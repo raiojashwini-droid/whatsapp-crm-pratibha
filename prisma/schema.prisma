@@ -350,6 +350,8 @@ model Customer {
   adClicks         AdClick[]
   conversionEvents ConversionEvent[]
 
+  adSpendLimits AdSpendLimit[]
+  adOperations  AdOperation[]
   @@index([status, deletedAt])
   @@index([subscriptionExpiresAt])
 }
@@ -1710,4 +1712,69 @@ model MessageHold {
 
   @@index([status, expiresAt])
   @@index([messageId])
+}
+
+/// Server-side spend caps for one workspace and platform, in the ad account's currency.
+model AdSpendLimit {
+  id                  String     @id @default(uuid()) @db.Uuid
+  customerId          String     @db.Uuid
+  platform            AdPlatform
+  /// Caps apply only while this account and currency are still the connected ones.
+  accountId           String     @db.VarChar(64)
+  currency            String     @db.VarChar(16)
+  maxDailyPerCampaign Decimal    @db.Decimal(18, 2)
+  maxTotalDaily       Decimal    @db.Decimal(18, 2)
+  updatedByUserId     String     @db.Uuid
+  lastCheckAt         DateTime?
+  lastCheckError      String?
+  lastBreaches        Json?
+  createdAt           DateTime   @default(now())
+  updatedAt           DateTime   @updatedAt
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@unique([customerId, platform])
+}
+
+enum AdOperationKind {
+  CREATE
+  RESUME
+  SET_BUDGET
+  AUTO_PAUSE
+}
+
+enum AdOperationStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  FAILED
+  UNKNOWN
+  EXPIRED
+}
+
+/// One change that can raise spend (prepared, then confirmed once), or an automatic pause.
+model AdOperation {
+  id             String            @id @default(uuid()) @db.Uuid
+  customerId     String            @db.Uuid
+  platform       AdPlatform
+  accountId      String            @db.VarChar(64)
+  kind           AdOperationKind
+  status         AdOperationStatus @default(PENDING)
+  campaignId     String            @db.VarChar(64)
+  campaignName   String?           @db.VarChar(255)
+  /// Null for automatic actions.
+  userId         String?           @db.Uuid
+  currency       String            @db.VarChar(16)
+  timeZone       String?           @db.VarChar(64)
+  oldDailyBudget Decimal?          @db.Decimal(18, 2)
+  newDailyBudget Decimal?          @db.Decimal(18, 2)
+  error          String?
+  expiresAt      DateTime?
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([customerId, platform, status])
+  @@index([customerId, kind, campaignId])
 }

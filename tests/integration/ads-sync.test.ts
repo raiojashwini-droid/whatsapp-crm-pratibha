@@ -222,7 +222,7 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
         JSON.stringify({
           data: [
             {
-              id: 'meta-camp-1',
+              id: '700001',
               name: 'Meta Lead Gen Q4',
               status: 'ACTIVE',
               objective: 'OUTCOME_LEADS',
@@ -243,7 +243,7 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
         { status: 200 }
       );
     }
-    if (url.includes('/meta-camp-1') && method === 'POST') {
+    if (url.includes('/700001') && method === 'POST') {
       return new Response(JSON.stringify({ success: true }), { status: 200 });
     }
     if (url.includes('oauth2.googleapis.com/token')) {
@@ -274,7 +274,7 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
           results: [
             {
               campaign: {
-                id: 'gads-camp-1',
+                id: '800001',
                 name: 'Google Search Dental',
                 status: 'ENABLED',
               },
@@ -294,7 +294,7 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
       );
     }
     if (url.includes('/campaigns:mutate')) {
-      return new Response(JSON.stringify({ results: [{ resourceName: 'customers/4819021823/campaigns/gads-camp-1' }] }), { status: 200 });
+      return new Response(JSON.stringify({ results: [{ resourceName: 'customers/4819021823/campaigns/800001' }] }), { status: 200 });
     }
     if (url.includes('/campaignBudgets:mutate')) {
       return new Response(
@@ -320,7 +320,7 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
     slowMetaSync = false;
   });
 
-  it('connects Meta Ads, encrypts token, syncs campaigns + insights, and updates status/budget', async () => {
+  it('connects Meta Ads, encrypts token, syncs campaigns + insights, and pauses', async () => {
     const app = buildApp();
     const token = makeToken(ADMIN_A, CUST_A, ACTIVE_ROLES.CUSTOMER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN);
 
@@ -348,7 +348,7 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
     expect(syncRes.status).toBe(200);
     expect(syncRes.body.data.campaigns).toHaveLength(1);
     expect(syncRes.body.data.campaigns[0]).toMatchObject({
-      id: 'meta-camp-1',
+      id: '700001',
       platform: 'meta',
       status: 'ACTIVE',
       dailyBudget: 50,
@@ -357,15 +357,27 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
       clicks: 360,
     });
 
-    // Update campaign status & budget
-    const patchRes = await request(app)
-      .patch('/api/v1/meta-ads/campaigns/meta-camp-1')
+    // The direct route only pauses. Budgets and resume go through prepare and confirm.
+    const budgetRes = await request(app)
+      .patch('/api/v1/meta-ads/campaigns/700001')
       .set('Authorization', `Bearer ${token}`)
       .send({ platform: 'meta', status: 'PAUSED', dailyBudget: 75 });
+    expect(budgetRes.status).toBeGreaterThanOrEqual(400);
+    const resumeRes = await request(app)
+      .patch('/api/v1/meta-ads/campaigns/700001')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ platform: 'meta', status: 'ACTIVE' });
+    expect(resumeRes.status).toBeGreaterThanOrEqual(400);
+    expect(fetchCalls.filter((c) => c.method === 'POST' && c.url.includes('/700001'))).toHaveLength(0);
+
+    const patchRes = await request(app)
+      .patch('/api/v1/meta-ads/campaigns/700001')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ platform: 'meta', status: 'PAUSED' });
 
     expect(patchRes.status).toBe(200);
     expect(patchRes.body.data.campaigns[0].status).toBe('PAUSED');
-    expect(patchRes.body.data.campaigns[0].dailyBudget).toBe(75);
+    expect(patchRes.body.data.campaigns[0].dailyBudget).toBe(50);
   });
 
   it('keeps an earlier Google connection working on v26, refreshing without losing the webhook key', async () => {
@@ -404,7 +416,7 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
     expect(fetchCalls.some((c) => c.body?.includes('grant_type=refresh_token'))).toBe(true);
     expect(syncRes.body.data.campaigns).toHaveLength(1);
     expect(syncRes.body.data.campaigns[0]).toMatchObject({
-      id: 'gads-camp-1',
+      id: '800001',
       platform: 'google',
       status: 'ACTIVE',
       dailyBudget: 40,
@@ -422,17 +434,14 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
     expect(googleCalls.every((c) => c.url.includes('/v26/'))).toBe(true);
     expect(googleCalls.every((c) => !c.body?.includes('pageSize'))).toBe(true);
 
-    // Update Google Ads campaign status + CampaignBudget amount
     const gadsPatchRes = await request(app)
-      .patch('/api/v1/meta-ads/campaigns/gads-camp-1')
+      .patch('/api/v1/meta-ads/campaigns/800001')
       .set('Authorization', `Bearer ${token}`)
-      .send({ platform: 'google', status: 'PAUSED', dailyBudget: 65 });
+      .send({ platform: 'google', status: 'PAUSED' });
     expect(gadsPatchRes.status).toBe(200);
     expect(gadsPatchRes.body.data.campaigns[0].status).toBe('PAUSED');
-    expect(gadsPatchRes.body.data.campaigns[0].dailyBudget).toBe(65);
-    const budgetCall = fetchCalls.find((c) => c.url.includes('/campaignBudgets:mutate'));
-    expect(budgetCall).toBeTruthy();
-    expect(budgetCall?.body).toContain('65000000');
+    expect(fetchCalls.some((c) => c.url.includes('/campaigns:mutate'))).toBe(true);
+    expect(fetchCalls.some((c) => c.url.includes('/campaignBudgets:mutate'))).toBe(false);
   });
 
   it('keeps connection fields server-owned and requires accepting data sharing', async () => {
@@ -482,7 +491,7 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
         source: 'Meta Ads',
         phone: '+919876543210',
         phoneNormalized: '+919876543210',
-        externalCampaignId: 'meta-camp-1',
+        externalCampaignId: '700001',
         externalCampaignName: 'Meta Lead Gen Q4',
       },
       {
@@ -492,7 +501,7 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
         source: 'Google Ads',
         phone: '+919876543211',
         phoneNormalized: '+919876543211',
-        externalCampaignId: 'gads-camp-1',
+        externalCampaignId: '800001',
         externalCampaignName: 'Google Search Dental',
       }
     );
@@ -520,8 +529,8 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
       bookedAppointments: 1,
       conversionRate: 50,
       byCampaign: {
-        'meta-camp-1': { leadsCount: 1, repliedCount: 1, bookedCount: 1 },
-        'gads-camp-1': { leadsCount: 1, repliedCount: 0, bookedCount: 0 },
+        '700001': { leadsCount: 1, repliedCount: 1, bookedCount: 1 },
+        '800001': { leadsCount: 1, repliedCount: 0, bookedCount: 0 },
       },
     });
   });

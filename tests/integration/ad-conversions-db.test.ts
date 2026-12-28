@@ -166,6 +166,8 @@ describe.skipIf(!url)('ad conversions (real PostgreSQL)', () => {
     return { customerId: customer.id, channel, actor, phone, adMessage, lead, qualify, events };
   };
   const ago = (ms: number) => new Date(Date.now() - ms);
+  // A just-queued event is stamped by Prisma's clock, which can be a few ms ahead of Node's
+  const sendDue = () => ads.processDueConversionEvents(new Date(Date.now() + 1000));
 
   it('keeps every click, credits the latest one before the event, and sends only the click ID once', async () => {
     const w = await workspace();
@@ -183,8 +185,8 @@ describe.skipIf(!url)('ad conversions (real PostgreSQL)', () => {
     expect(queued[0]).toMatchObject({ eventName: 'QualifiedLead', adClick: { ctwaClid: 'click-latest' } });
 
     // Two senders running at once
-    await Promise.all([ads.processDueConversionEvents(), ads.processDueConversionEvents()]);
-    await ads.processDueConversionEvents();
+    await Promise.all([sendDue(), sendDue()]);
+    await sendDue();
 
     expect(sent).toHaveLength(1);
     expect(sent[0]!.url).toContain('/ds-1/events');
@@ -222,7 +224,7 @@ describe.skipIf(!url)('ad conversions (real PostgreSQL)', () => {
       );
     await book();
     await book();
-    await ads.processDueConversionEvents();
+    await sendDue();
 
     expect(sent.map((s) => s.body.data[0].event_name)).toEqual(['LeadSubmitted']);
   });
@@ -236,11 +238,11 @@ describe.skipIf(!url)('ad conversions (real PostgreSQL)', () => {
     expect(await w.events()).toHaveLength(0);
 
     await w.qualify();
-    await ads.processDueConversionEvents();
+    await sendDue();
     expect((await w.events())[0]!.status).toBe('Sent');
 
     await queueConversion(db, { customerId: w.customerId, leadIds: [leadId], eventName: 'LeadSubmitted', eventTime: ago(8 * DAY) });
-    await ads.processDueConversionEvents();
+    await sendDue();
     expect((await w.events())[1]).toMatchObject({ status: 'Failed', lastError: expect.stringContaining('7 days') });
     expect(sent).toHaveLength(1);
   });
@@ -267,7 +269,7 @@ describe.skipIf(!url)('ad conversions (real PostgreSQL)', () => {
     await switched.qualify();
     await ads.upsertMetaAds({ conversionFeedback: false }, switched.actor);
 
-    await ads.processDueConversionEvents();
+    await sendDue();
     expect((await stopped.events())[0]!.status).toBe('Skipped');
     expect((await switched.events())[0]!.status).toBe('Skipped');
     expect(sent).toHaveLength(0);
@@ -291,11 +293,11 @@ describe.skipIf(!url)('ad conversions (real PostgreSQL)', () => {
     await w.qualify();
     replies = [reply];
 
-    await ads.processDueConversionEvents();
+    await sendDue();
     expect((await w.events())[0]!.status).toBe(status);
 
     await db.conversionEvent.updateMany({ where: { customerId: w.customerId }, data: { nextAttemptAt: ago(1000) } });
-    await ads.processDueConversionEvents();
+    await sendDue();
     expect(sent).toHaveLength(status === 'Pending' ? 2 : 1);
     expect((await w.events())[0]!.status).toBe(status === 'Pending' ? 'Sent' : status);
   });
@@ -307,7 +309,7 @@ describe.skipIf(!url)('ad conversions (real PostgreSQL)', () => {
     replies = Array<Reply>(5).fill('rate-limited');
     for (let i = 0; i < 6; i += 1) {
       await db.conversionEvent.updateMany({ where: { customerId: w.customerId }, data: { nextAttemptAt: ago(1000) } });
-      await ads.processDueConversionEvents();
+      await sendDue();
     }
     expect(sent).toHaveLength(5);
 
@@ -323,7 +325,7 @@ describe.skipIf(!url)('ad conversions (real PostgreSQL)', () => {
         claimedAt: ago(DAY),
       },
     });
-    await ads.processDueConversionEvents();
+    await sendDue();
     expect(sent).toHaveLength(5);
 
     const seen = await ads.listConversionEvents(w.actor);

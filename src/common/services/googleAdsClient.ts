@@ -17,6 +17,7 @@ export interface GoogleAdsCampaignMetric {
   status: string;
   dailyBudget: number;
   budgetResourceName?: string;
+  sharedBudget?: boolean;
   spent: number;
   impressions: number;
   clicks: number;
@@ -27,6 +28,16 @@ export interface GoogleOAuthTokens {
   refresh_token?: string;
   expires_in?: number;
   scope?: string;
+}
+
+export interface GoogleAdsCampaign {
+  id: string;
+  name: string;
+  enabled: boolean;
+  dailyBudget: number;
+  budgetResourceName: string;
+  sharedBudget: boolean;
+  dailyPeriod: boolean;
 }
 
 export interface GoogleAdsAccount {
@@ -175,6 +186,8 @@ export class GoogleAdsClient {
       pageToken = data.nextPageToken;
       if (!pageToken) break;
     }
+    // Spend totals must not be computed from a partial list
+    if (pageToken) throw new GoogleAdsError('Too many results to read completely', 502);
     return rows;
   }
 
@@ -245,10 +258,49 @@ export class GoogleAdsClient {
     return { currency: account?.currencyCode, timeZone: account?.timeZone };
   }
 
-  async searchCampaignMetrics(context: GoogleAdsCallContext): Promise<GoogleAdsCampaignMetric[]> {
+  /**
+   * Every campaign that is not removed, with its budget. No date filter and no metrics, so
+   * campaigns without any activity are included.
+   */
+  async listCampaigns(context: GoogleAdsCallContext): Promise<GoogleAdsCampaign[]> {
     const rows = await this.search<{
       campaign?: { id?: string; name?: string; status?: string };
-      campaignBudget?: { resourceName?: string; amountMicros?: string | number };
+      campaignBudget?: {
+        resourceName?: string;
+        amountMicros?: string | number;
+        explicitlyShared?: boolean;
+        period?: string;
+      };
+    }>(
+      context,
+      "SELECT campaign.id, campaign.name, campaign.status, campaign_budget.resource_name, campaign_budget.amount_micros, campaign_budget.explicitly_shared, campaign_budget.period FROM campaign WHERE campaign.status != 'REMOVED'"
+    );
+    return rows.map((row) => ({
+      id: String(row.campaign?.id ?? ''),
+      name: row.campaign?.name || 'Google Ads Campaign',
+      enabled: row.campaign?.status === 'ENABLED',
+      dailyBudget: Number(row.campaignBudget?.amountMicros ?? 0) / 1_000_000,
+      budgetResourceName: row.campaignBudget?.resourceName ?? '',
+      sharedBudget: row.campaignBudget?.explicitlyShared === true,
+      // Anything but a daily budget cannot be compared with a daily cap
+      dailyPeriod: !row.campaignBudget?.period || row.campaignBudget.period === 'DAILY',
+    }));
+  }
+
+  /** Whether this account has a campaign with this numeric id. */
+  async hasCampaign(context: GoogleAdsCallContext, campaignId: string): Promise<boolean> {
+    if (!/^\d+$/.test(campaignId)) return false;
+    const rows = await this.search<{ campaign?: { id?: string } }>(
+      context,
+      `SELECT campaign.id FROM campaign WHERE campaign.id = ${campaignId}`
+    );
+    return rows.some((row) => String(row.campaign?.id ?? '') === campaignId);
+  }
+
+  async searchCampaignMetrics(context: GoogleAdsCallContext): Promise<GoogleAdsCampaignMetric[]> {
+    const campaigns = await this.listCampaigns(context);
+    const rows = await this.search<{
+      campaign?: { id?: string };
       metrics?: {
         costMicros?: string | number;
         impressions?: string | number;
@@ -256,19 +308,24 @@ export class GoogleAdsClient {
       };
     }>(
       context,
-      'SELECT campaign.id, campaign.name, campaign.status, campaign_budget.resource_name, campaign_budget.amount_micros, metrics.cost_micros, metrics.impressions, metrics.clicks FROM campaign WHERE segments.date DURING LAST_30_DAYS'
+      'SELECT campaign.id, metrics.cost_micros, metrics.impressions, metrics.clicks FROM campaign WHERE segments.date DURING LAST_30_DAYS'
     );
+    const metrics = new Map(rows.map((row) => [String(row.campaign?.id ?? ''), row.metrics]));
 
-    return rows.map((row) => ({
-      id: String(row.campaign?.id ?? ''),
-      name: row.campaign?.name || 'Google Ads Campaign',
-      status: row.campaign?.status === 'ENABLED' ? 'Active' : 'Paused',
-      dailyBudget: Number((Number(row.campaignBudget?.amountMicros ?? 0) / 1_000_000).toFixed(2)),
-      ...(row.campaignBudget?.resourceName ? { budgetResourceName: row.campaignBudget.resourceName } : {}),
-      spent: Number((Number(row.metrics?.costMicros ?? 0) / 1_000_000).toFixed(2)),
-      impressions: Number(row.metrics?.impressions ?? 0),
-      clicks: Number(row.metrics?.clicks ?? 0),
-    }));
+    return campaigns.map((c) => {
+      const m = metrics.get(c.id);
+      return {
+        id: c.id,
+        name: c.name,
+        status: c.enabled ? 'Active' : 'Paused',
+        dailyBudget: Number(c.dailyBudget.toFixed(2)),
+        ...(c.budgetResourceName ? { budgetResourceName: c.budgetResourceName } : {}),
+        sharedBudget: c.sharedBudget,
+        spent: Number((Number(m?.costMicros ?? 0) / 1_000_000).toFixed(2)),
+        impressions: Number(m?.impressions ?? 0),
+        clicks: Number(m?.clicks ?? 0),
+      };
+    });
   }
 
   async updateCampaignStatus(
