@@ -68,8 +68,19 @@ import {
   type TemplateSendResult,
   type TemplateValueMapping,
 } from '../templates/templateSend';
-import { contactKeyOf, interpolate, WorkflowEngine, type ExecuteParams, type SendOutcome, type StepContext } from './workflowEngine';
+import {
+  contactKeyOf,
+  graphOf,
+  interpolate,
+  isLiveWorkflow,
+  triggerEventOf,
+  WorkflowEngine, type ExecuteParams, type SendOutcome,
+  type StepContext,
+} from './workflowEngine';
 import type { TelegramDispatchService } from '../campaigns/telegramDispatch.service';
+
+const hasWorkflow = (conditions: unknown): boolean =>
+  Boolean(conditions && typeof conditions === 'object' && 'workflowGraph' in conditions);
 
 export interface AutomationActorContext {
   userId: string;
@@ -657,6 +668,8 @@ export class AutomationsService {
       templateId = null;
     }
 
+    conditions = this.workflowConditions(conditions, null, status);
+
     const created = await prisma.automation.create({
       data: {
         customerId,
@@ -728,6 +741,14 @@ export class AutomationsService {
     const recipeConditions = await this.prepareRecipeUpdate(existing, dto);
     if (recipeConditions) conditions = recipeConditions;
 
+    // Switching on a saved workflow writes its mark even when nothing else in it changed.
+    const switchingOn =
+      dto.conditions === undefined && dto.status === 'Active' && hasWorkflow(existing.conditions);
+    if (switchingOn) conditions = existing.conditions;
+    if (!recipeConditions) {
+      conditions = this.workflowConditions(conditions, existing.conditions, dto.status);
+    }
+
     const updated = await prisma.automation.update({
       where: { id },
       data: {
@@ -739,7 +760,7 @@ export class AutomationsService {
         ...(dto.quietHours !== undefined
           ? { quietHours: dto.quietHours as Prisma.InputJsonValue }
           : {}),
-        ...(dto.conditions !== undefined || recipeConditions
+        ...(dto.conditions !== undefined || recipeConditions || switchingOn
           ? { conditions: conditions as Prisma.InputJsonValue }
           : {}),
         ...(dto.audienceConfig !== undefined
@@ -758,7 +779,28 @@ export class AutomationsService {
           : {}),
       },
     });
+    if (dto.status && dto.status !== 'Active') {
+      await this.workflows.cancelForAutomation(id, 'Workflow paused').catch(() => {});
+    }
     return maskWorkflowSecrets(updated);
+  }
+
+  /**
+   * Only the server marks a workflow as switched on: saving it Active does. Workflows saved
+   * before they could start on their own have no mark, and stay off until re-enabled.
+   */
+  private workflowConditions(conditions: unknown, previous: unknown, status?: string): unknown {
+    const next = conditions as Record<string, unknown> | null | undefined;
+    if (!next || typeof next !== 'object' || !('workflowGraph' in next)) return conditions;
+    const { workflowLive: _live, webhookTokenHash: _token, ...rest } = next;
+    const old = (previous ?? {}) as Record<string, unknown>;
+    const live =
+      old.workflowLive ?? (status === 'Active' ? { since: new Date().toISOString() } : undefined);
+    return {
+      ...rest,
+      ...(live ? { workflowLive: live } : {}),
+      ...(old.webhookTokenHash ? { webhookTokenHash: old.webhookTokenHash } : {}),
+    };
   }
 
   async softDelete(id: string, actor: AutomationActorContext) {
@@ -768,6 +810,7 @@ export class AutomationsService {
       where: { id },
       data: { deletedAt: new Date() },
     });
+    await this.workflows.cancelForAutomation(id, 'Workflow deleted').catch(() => {});
   }
 
   /**
@@ -875,6 +918,7 @@ export class AutomationsService {
   get workflows(): WorkflowEngine {
     return (this.workflowEngine ??= new WorkflowEngine({
       getPrisma: () => this.getPrisma(),
+      canSend: Boolean(this.whatsappDispatch),
       send: (ctx) => this.sendWorkflowMessage(ctx),
       http: (ctx) =>
         this.runHttpNode({
@@ -1818,7 +1862,14 @@ export class AutomationsService {
       },
     });
 
-    const matching = activeRules.filter((rule) => this.matchesEvent(rule, input.eventType));
+    // Visual workflows run their own graph, and only once switched on.
+    const matching = activeRules.filter(
+      (rule) => !hasWorkflow(rule.conditions) && this.matchesEvent(rule, input.eventType)
+    );
+    const flows = activeRules.filter((rule) => {
+      const graph = isLiveWorkflow(rule) ? graphOf(rule.conditions) : null;
+      return Boolean(graph) && triggerEventOf(graph!) === input.eventType;
+    });
     let executed = 0;
     let skipped = 0;
     let failed = 0;
@@ -1852,8 +1903,28 @@ export class AutomationsService {
       } else failed += 1;
     }
 
+    for (const flow of flows) {
+      try {
+        const result = await this.workflows.start({
+          automation: flow,
+          eventType: input.eventType,
+          recipientName: input.recipientName,
+          recipientPhone: input.recipientPhone,
+          variables: input.variables,
+          recordKey: input.duplicateKey,
+          immediate: URGENT_TRANSACTIONAL_EVENTS.has(input.eventType),
+          now: input.now,
+        });
+        if (result.status === 'skipped') skipped += 1;
+        else if (result.status === 'failed') failed += 1;
+        else executed += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+
     return {
-      matchedRules: matching.length,
+      matchedRules: matching.length + flows.length,
       executed,
       skipped,
       failed,

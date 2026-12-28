@@ -27,7 +27,7 @@ const flow = (nodes: Row[], edges: Row[], extra: Row = {}) => ({
   variableMappings: null,
   quietHours: null,
   schedule: null,
-  conditions: { workflowGraph: { version: 1, nodes, edges } },
+  conditions: { workflowLive: { since: 'x' }, workflowGraph: { version: 1, nodes, edges } },
   ...extra,
 });
 
@@ -184,5 +184,97 @@ describe('send guards', () => {
     await world.service.workflows.processDue(minutes(31));
     expect(world.sends).not.toHaveBeenCalled();
     expect(run1(world)).toMatchObject({ status: 'Cancelled', activeKey: null });
+  });
+});
+
+const welcome = (eventType = 'lead.created', extra: Row = {}) =>
+  flow([node('t', 'trigger', { eventType }), say('a', 'Welcome {{name}}')], [edge('t', 'a')], extra);
+const fire = (world: World, eventType: string, key: string, at = NOON) =>
+  world.service.fireEventTrigger({
+    customerId: CUST,
+    eventType,
+    recipientName: 'Asha',
+    recipientPhone: PHONE,
+    duplicateKey: key,
+    now: at,
+  });
+const actor = { userId: 'u1', role: 'CUSTOMER_ADMIN' as const, tenantCustomerId: CUST };
+
+describe('real events start switched-on workflows', () => {
+  it.each(['lead.created', 'appointment.booked', 'payment.received'])(
+    '%s starts it once per record',
+    async (eventType) => {
+      const world = setup([welcome(eventType)]);
+      await fire(world, eventType, 'rec-1');
+      await fire(world, eventType, 'rec-1');
+      expect(world.bodies()).toEqual(['Welcome Asha']);
+      await fire(world, eventType, 'rec-2');
+      expect(world.sends).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  it('leaves a workflow saved Active before this off until it is re-enabled', async () => {
+    const old = welcome();
+    delete (old.conditions as Row).workflowLive;
+    // A saved type that used to match new leads must not send either.
+    const world = setup([{ ...old, type: 'custom' }]);
+    expect(await fire(world, 'lead.created', 'r1')).toMatchObject({ matchedRules: 0 });
+    expect(world.sends).not.toHaveBeenCalled();
+
+    const id = world.rows('automation')[0]!.id;
+    await world.service.update(id, { status: 'Active' }, actor);
+    await fire(world, 'lead.created', 'r2');
+    expect(world.sends).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a mark sent by a browser', async () => {
+    const world = setup([]);
+    const made = await world.service.create(
+      {
+        name: 'Draft',
+        type: 'visual_workflow',
+        triggerType: 'EXTERNAL_EVENT',
+        status: 'Draft',
+        conditions: welcome().conditions,
+      } as never,
+      actor
+    );
+    expect((made.conditions as Row).workflowLive).toBeUndefined();
+  });
+
+  it('pausing drops what was waiting', async () => {
+    const world = setup([delayed()]);
+    await fire(world, 'lead.created', 'r1');
+    await world.service.update(world.rows('automation')[0]!.id, { status: 'Paused' }, actor);
+    await world.service.workflows.processDue(minutes(31));
+    expect(world.sends).not.toHaveBeenCalled();
+    expect(run1(world)).toMatchObject({ status: 'Cancelled', activeKey: null });
+  });
+
+  it('skips and logs a contact already in a run, and stops loops', async () => {
+    const world = setup([delayed(), welcome('payment.due')]);
+    await fire(world, 'lead.created', 'r1');
+    await fire(world, 'payment.due', 'p1');
+    expect(world.sends).not.toHaveBeenCalled();
+    expect(world.rows('automationExecution').at(-1)!.reason).toMatch(/already in a workflow/);
+
+    const busy = setup([welcome()]);
+    for (let i = 0; i < 9; i += 1) await fire(busy, 'lead.created', `r${i}`, minutes(i));
+    expect(busy.sends).toHaveBeenCalledTimes(5);
+  });
+
+  it('leaves a run for the poller when the caller cannot send', async () => {
+    const world = setup([welcome()]);
+    const noSender = new AutomationsService(() => world.prisma);
+    await noSender.fireEventTrigger({
+      customerId: CUST,
+      eventType: 'lead.created',
+      recipientName: 'Asha',
+      recipientPhone: PHONE,
+      now: NOON,
+    });
+    expect(run1(world).status).toBe('Ready');
+    await world.service.workflows.processDue(minutes(1));
+    expect(world.bodies()).toEqual(['Welcome Asha']);
   });
 });

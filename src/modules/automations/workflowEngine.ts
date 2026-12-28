@@ -7,6 +7,19 @@ import type { Prisma, PrismaClient, WorkflowRun } from '@prisma/client';
 import { workflowGraphSchema, type WorkflowGraph, type WorkflowNode } from './automations.dto';
 
 export const MAX_RUN_STEPS = 30;
+/** Loop protection: automatic runs one contact can start in a day. */
+export const MAX_RUNS_PER_CONTACT_PER_DAY = 5;
+/** Events that can start a workflow on their own. */
+export const WORKFLOW_TRIGGER_EVENTS = [
+  'lead.created',
+  'inbound.message',
+  'appointment.booked',
+  'appointment.rescheduled',
+  'appointment.cancelled',
+  'payment.due',
+  'payment.received',
+  'webhook.inbound',
+] as const;
 /** A run left 'Running' this long was cut off by a restart or crash. It is ended, never repeated. */
 const STALE_RUN_MS = 10 * 60_000;
 
@@ -55,8 +68,31 @@ export interface SendOutcome {
   detail: string;
 }
 
+export interface StartParams {
+  automation: WorkflowAutomation;
+  eventType: string;
+  recipientName: string;
+  recipientPhone: string;
+  variables?: Record<string, string>;
+  /** Identifies the record that caused the event; it enters this workflow once. */
+  recordKey?: string;
+  immediate?: boolean;
+  now?: Date;
+}
+
+export interface StartResult {
+  status: 'started' | 'queued' | 'skipped' | 'failed';
+  reason: string;
+  sent: number;
+  waiting: boolean;
+  /** A later step of this run is still to come. */
+  pending: boolean;
+}
+
 export interface WorkflowHost {
   getPrisma(): PrismaClient;
+  /** False for an instance with no WhatsApp sender: its runs are left for the poller. */
+  canSend: boolean;
   send(ctx: StepContext): Promise<SendOutcome>;
   http(ctx: StepContext): Promise<{ ok: boolean; detail: string }>;
   /** When quiet hours end, or null if a message may go now. */
@@ -86,7 +122,13 @@ interface Walk {
   now: Date;
   /** A direct answer to a message just received, or an urgent event: quiet hours do not hold it. */
   immediate?: boolean;
+  sent?: number;
 }
+
+/** Switched on since workflows began starting on their own, and still Active. */
+export const isLiveWorkflow = (automation: { status?: string; conditions: unknown }) =>
+  automation.status === 'Active' &&
+  Boolean((automation.conditions as { workflowLive?: unknown } | null)?.workflowLive);
 
 export const contactKeyOf = (phone: string) => phone.replace(/\D/g, '');
 const activeKeyOf = (customerId: string, contactKey: string) => `${customerId}:${contactKey}`;
@@ -182,6 +224,115 @@ export class WorkflowEngine {
     return this.walk(walk, trigger);
   }
 
+  /** A real event reached a live workflow. */
+  async start(params: StartParams): Promise<StartResult> {
+    const now = params.now ?? new Date();
+    const { automation } = params;
+    const result = (status: StartResult['status'], reason: string): StartResult => ({
+      status,
+      reason,
+      sent: 0,
+      waiting: false,
+      pending: status === 'queued',
+    });
+    const graph = graphOf(automation.conditions);
+    if (!graph || !isLiveWorkflow(automation)) return result('skipped', 'Workflow is not switched on');
+    const contactKey = contactKeyOf(params.recipientPhone);
+    if (contactKey.length < 6) return result('skipped', 'No phone number');
+    const phone = `+${contactKey}`;
+    const vars: Record<string, string> = {
+      ...(params.variables ?? {}),
+      name: params.recipientName,
+      phone,
+    };
+    const walk: Walk = {
+      automation,
+      graph,
+      run: null,
+      vars,
+      recipientName: params.recipientName,
+      phone,
+      isTest: false,
+      now,
+      immediate: params.immediate,
+    };
+    const skip = async (reason: string) => {
+      await this.record(walk, 'Failed', reason, [], 'Skipped');
+      return result('skipped', reason);
+    };
+
+    const dedupeKey = `${automation.id}:${params.recordKey ?? `${contactKey}:${now.toISOString().slice(0, 10)}`}`.slice(0, 255);
+    if (await this.runs()!.findFirst({ where: { dedupeKey }, select: { id: true } })) {
+      return result('skipped', 'This record already entered the workflow');
+    }
+    const today = await this.runs()!.count({
+      where: {
+        customerId: automation.customerId,
+        contactKey,
+        manual: false,
+        createdAt: { gt: new Date(now.getTime() - 24 * 60 * 60_000) },
+      },
+    });
+    if (today >= MAX_RUNS_PER_CONTACT_PER_DAY) return skip('Skipped: too many workflow runs today');
+    await this.releaseIfStopped(automation.customerId, contactKey, now);
+
+    try {
+      walk.run = await this.createRun({
+        automation,
+        graph,
+        contactKey,
+        recipientName: params.recipientName,
+        eventType: params.eventType,
+        manual: false,
+        vars,
+        dedupeKey,
+        now,
+      });
+    } catch (err) {
+      if (!isUniqueError(err)) throw err;
+      return skip('Skipped: contact is already in a workflow');
+    }
+    if (!this.host.canSend) {
+      await this.save(walk, { status: 'Ready', resumeAt: now });
+      return result('queued', 'Queued');
+    }
+    const outcome = await this.walk(walk, graph.nodes.find((n) => n.type === 'trigger'));
+    const state = walk.run!.status;
+    return {
+      status: outcome.status === 'Success' ? 'started' : 'failed',
+      reason: outcome.reason ?? '',
+      sent: walk.sent ?? 0,
+      waiting: state === 'Waiting',
+      pending: state === 'Waiting' || state === 'Ready',
+    };
+  }
+
+  /** Ends a contact's live run if it may no longer continue, so it cannot block anything. */
+  private async releaseIfStopped(customerId: string, contactKey: string, now: Date) {
+    const row = await this.runs()!.findFirst({
+      where: { activeKey: activeKeyOf(customerId, contactKey) },
+    });
+    if (!row || row.status === 'Running') return;
+    const walk = await this.load(row, now);
+    const blocked = walk ? await this.blockReason(walk, true) : 'Workflow no longer exists';
+    if (blocked) await this.cancel(row.id, blocked);
+  }
+
+  private async cancel(id: string, reason: string) {
+    await this.runs()!.update({
+      where: { id },
+      data: { status: 'Cancelled', reason, activeKey: null, resumeAt: null, replying: false },
+    });
+  }
+
+  /** The workflow was paused or deleted: what it had queued is dropped. */
+  async cancelForAutomation(automationId: string, reason: string) {
+    await this.runs()?.updateMany({
+      where: { automationId, status: { in: ['Ready', 'Waiting'] } },
+      data: { status: 'Cancelled', reason, activeKey: null, resumeAt: null },
+    });
+  }
+
   private createRun(input: {
     automation: WorkflowAutomation;
     graph: WorkflowGraph;
@@ -237,7 +388,8 @@ export class WorkflowEngine {
     walk: Walk,
     status: 'Success' | 'Failed',
     reason: string,
-    stepResults: StepResult[]
+    stepResults: StepResult[],
+    stored: 'Success' | 'Failed' | 'Skipped' = status
   ) {
     const record = await this.host.getPrisma().automationExecution.create({
       data: {
@@ -245,7 +397,7 @@ export class WorkflowEngine {
         automationId: walk.automation.id,
         recipientName: walk.recipientName,
         recipientPhone: walk.phone,
-        status,
+        status: stored,
         reason: reason.slice(0, 255),
         isTest: walk.isTest,
       },
@@ -342,6 +494,7 @@ export class WorkflowEngine {
                 failure = sent.detail;
                 break;
               }
+              walk.sent = (walk.sent ?? 0) + 1;
             } else {
               add(current, 'skipped', 'Already sent for this run');
             }
@@ -406,7 +559,7 @@ export class WorkflowEngine {
   private pauseReason(walk: { run: WorkflowRun | null }, automation: WorkflowAutomation | null) {
     if (!automation || automation.deletedAt) return 'Workflow no longer exists';
     if (automation.status === 'Paused' || automation.status === 'Disabled') return 'Workflow paused';
-    if (!walk.run?.manual && automation.status === 'Draft') return 'Workflow paused';
+    if (!walk.run?.manual && !isLiveWorkflow(automation)) return 'Workflow paused';
     return null;
   }
 
@@ -492,17 +645,15 @@ export class WorkflowEngine {
 
   private async resume(row: WorkflowRun, now: Date) {
     const walk = await this.load(row, now);
-    const cancel = (reason: string) =>
-      this.runs()!.update({
-        where: { id: row.id },
-        data: { status: 'Cancelled', reason, activeKey: null, resumeAt: null },
-      });
+    const cancel = (reason: string) => this.cancel(row.id, reason);
     if (!walk) return cancel('Workflow no longer exists');
     // A delayed step of a workflow that was paused meanwhile is dropped, not sent later.
     const blocked = await this.blockReason(walk, true);
     if (blocked) return cancel(blocked);
     // Only lead follow-ups stop on reply; reply-driven and appointment flows carry on.
+    const afterStart = walk.graph.nodes.find((n) => n.id === row.nodeId)?.type !== 'trigger';
     if (
+      afterStart &&
       LEAD_FOLLOW_UP_TRIGGERS.has(row.eventType) &&
       (await this.repliedSince(row, row.lastReplyAt ?? row.createdAt))
     ) {
