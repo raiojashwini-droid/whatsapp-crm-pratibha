@@ -84,6 +84,8 @@ interface Walk {
   phone: string;
   isTest: boolean;
   now: Date;
+  /** A direct answer to a message just received, or an urgent event: quiet hours do not hold it. */
+  immediate?: boolean;
 }
 
 export const contactKeyOf = (phone: string) => phone.replace(/\D/g, '');
@@ -309,18 +311,48 @@ export class WorkflowEngine {
           }
           add(current, 'completed', `Delay step (${minutes} min)`);
         } else if (current.type === 'action') {
+          const blocked = walk.run ? await this.blockReason(walk) : null;
+          if (blocked) {
+            add(current, 'skipped', blocked);
+            failure = blocked;
+            break;
+          }
           if (walk.isTest) {
             const text = interpolate(String(current.config?.message || `Hello ${walk.recipientName}`), walk.vars);
             add(current, 'completed', `Test WhatsApp action prepared: "${text.slice(0, 80)}"`);
           } else {
-            const sent = await this.host.send(context(current));
-            add(current, sent.status === 'sent' ? 'completed' : 'failed', sent.detail);
-            if (sent.status !== 'sent') {
-              failure = sent.detail;
+            const quiet =
+              walk.run && !walk.immediate ? await this.host.quietUntil(walk.automation, walk.now) : null;
+            if (quiet) {
+              add(current, 'scheduled', `Quiet hours; sends after ${quiet.toISOString()}`);
+              await this.save(walk, {
+                status: 'Ready',
+                nodeId: current.id,
+                resumeAt: quiet,
+                steps: steps - 1,
+                replying: false,
+              });
+              paused = true;
               break;
+            }
+            if (await this.claimSend(walk.run, current.id)) {
+              const sent = await this.host.send(context(current));
+              add(current, sent.status === 'sent' ? 'completed' : 'failed', sent.detail);
+              if (sent.status !== 'sent') {
+                failure = sent.detail;
+                break;
+              }
+            } else {
+              add(current, 'skipped', 'Already sent for this run');
             }
           }
         } else if (current.type === 'http' || current.type === 'webhook') {
+          const blocked = walk.run ? await this.blockReason(walk) : null;
+          if (blocked) {
+            add(current, 'skipped', blocked);
+            failure = blocked;
+            break;
+          }
           const outcome = await this.host.http(context(current));
           add(current, outcome.ok ? 'completed' : 'failed', outcome.detail);
           if (!outcome.ok) {
@@ -344,6 +376,70 @@ export class WorkflowEngine {
       failure ?? `Workflow executed (${results.length} step(s))`,
       results
     );
+  }
+
+  /** One message per step per run, whatever retries or restarts happen. */
+  private async claimSend(run: WorkflowRun | null, nodeId: string): Promise<boolean> {
+    const sends = (this.host.getPrisma() as unknown as { workflowStepSend?: PrismaClient['workflowStepSend'] })
+      .workflowStepSend;
+    if (!run || !sends) return true;
+    try {
+      await sends.create({ data: { runId: run.id, nodeId } });
+      return true;
+    } catch (err) {
+      if (isUniqueError(err)) return false;
+      throw err;
+    }
+  }
+
+  private async conversationOf(run: WorkflowRun) {
+    return this.host.getPrisma().conversation?.findFirst?.({
+      where: {
+        customerId: run.customerId,
+        channel: 'WhatsApp',
+        externalContactId: { in: [run.contactKey, `+${run.contactKey}`] },
+      },
+      select: { id: true, optedOut: true, aiPaused: true, handoverStatus: true },
+    });
+  }
+
+  private pauseReason(walk: { run: WorkflowRun | null }, automation: WorkflowAutomation | null) {
+    if (!automation || automation.deletedAt) return 'Workflow no longer exists';
+    if (automation.status === 'Paused' || automation.status === 'Disabled') return 'Workflow paused';
+    if (!walk.run?.manual && automation.status === 'Draft') return 'Workflow paused';
+    return null;
+  }
+
+  /**
+   * Why a run must stop: the workflow was paused, the contact opted out, or a person took over.
+   * `withTakeover` also counts a conversation already handed to the team.
+   */
+  private async blockReason(walk: Walk, withTakeover = false): Promise<string | null> {
+    const run = walk.run!;
+    const fresh = (await this.host.getPrisma().automation.findFirst({
+      where: { id: run.automationId, customerId: run.customerId },
+    })) as WorkflowAutomation | null;
+    const paused = this.pauseReason(walk, fresh);
+    if (paused) return paused;
+    const conversation = await this.conversationOf(run);
+    if (!conversation) return null;
+    if (conversation.optedOut) return 'Contact has opted out (STOP)';
+    if (
+      withTakeover &&
+      (conversation.aiPaused || (conversation.handoverStatus ?? 'None') !== 'None')
+    ) {
+      return 'A person took over the chat';
+    }
+    const agentReply = await this.host.getPrisma().message?.findFirst?.({
+      where: {
+        conversationId: conversation.id,
+        senderUserId: { not: null },
+        messageType: { not: 'note' },
+        createdAt: { gt: run.createdAt },
+      },
+      select: { id: true },
+    });
+    return agentReply ? 'A team member replied' : null;
   }
 
   /** Called every minute: resumes due delays from the database. */
@@ -403,19 +499,14 @@ export class WorkflowEngine {
       });
     if (!walk) return cancel('Workflow no longer exists');
     // A delayed step of a workflow that was paused meanwhile is dropped, not sent later.
-    if (walk.automation.status === 'Paused' || walk.automation.status === 'Disabled') {
-      return cancel('Workflow paused');
-    }
+    const blocked = await this.blockReason(walk, true);
+    if (blocked) return cancel(blocked);
     // Only lead follow-ups stop on reply; reply-driven and appointment flows carry on.
     if (
       LEAD_FOLLOW_UP_TRIGGERS.has(row.eventType) &&
       (await this.repliedSince(row, row.lastReplyAt ?? row.createdAt))
     ) {
       return cancel('Contact replied');
-    }
-    const quiet = await this.host.quietUntil(walk.automation, now);
-    if (quiet) {
-      return this.runs()!.update({ where: { id: row.id }, data: { status: 'Ready', resumeAt: quiet } });
     }
     await this.walk(walk, walk.graph.nodes.find((n) => n.id === row.nodeId));
   }

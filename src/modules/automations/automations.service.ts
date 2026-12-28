@@ -68,7 +68,7 @@ import {
   type TemplateSendResult,
   type TemplateValueMapping,
 } from '../templates/templateSend';
-import { interpolate, WorkflowEngine, type ExecuteParams, type SendOutcome, type StepContext } from './workflowEngine';
+import { contactKeyOf, interpolate, WorkflowEngine, type ExecuteParams, type SendOutcome, type StepContext } from './workflowEngine';
 import type { TelegramDispatchService } from '../campaigns/telegramDispatch.service';
 
 export interface AutomationActorContext {
@@ -902,6 +902,16 @@ export class AutomationsService {
     return this.workflows.execute(params);
   }
 
+  private async withinReplyWindow(customerId: string, phone: string, now: Date): Promise<boolean> {
+    const digits = contactKeyOf(phone);
+    const conversation = await this.getPrisma().conversation?.findFirst?.({
+      where: { customerId, channel: 'WhatsApp', externalContactId: { in: [digits, `+${digits}`] } },
+      select: { lastInboundAt: true },
+    });
+    const last = conversation?.lastInboundAt;
+    return Boolean(last && now.getTime() - last.getTime() < 24 * 60 * 60_000);
+  }
+
   private async sendWorkflowMessage(ctx: StepContext): Promise<SendOutcome> {
     const prisma = this.getPrisma();
     const { automation, node, vars, recipientName, phone } = ctx;
@@ -912,7 +922,7 @@ export class AutomationsService {
       recipientPhone: phone,
     });
     if (!consent.allowed) return failed(consent.reason || 'Consent check blocked action');
-    if (!this.whatsappDispatch) return done;
+    if (!this.whatsappDispatch) return failed('WhatsApp sending is not available here');
 
     const templateId =
       typeof node.config?.templateId === 'string' && node.config.templateId
@@ -923,6 +933,10 @@ export class AutomationsService {
           where: { id: templateId, customerId: automation.customerId, deletedAt: null },
         })
       : null;
+    if (templateId && template?.status !== 'Approved') return failed('Template is not approved');
+    if (!template && !(await this.withinReplyWindow(automation.customerId, phone, ctx.now))) {
+      return failed('Outside the 24-hour window: an approved template is needed');
+    }
 
     const variableMappings = node.config?.variableMappings ?? automation.variableMappings;
     const templateVars: Record<string, string> = { ...vars, name: recipientName, phone };

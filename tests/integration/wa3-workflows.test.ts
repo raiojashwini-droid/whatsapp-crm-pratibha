@@ -109,3 +109,80 @@ describe('workflow runs survive a restart', () => {
     expect(world.rows('workflowRun')[0]).toMatchObject({ status: 'Failed', activeKey: null });
   });
 });
+
+const single = (config: Row) =>
+  flow([node('t', 'trigger'), node('a', 'action', config)], [edge('t', 'a')]);
+const run1 = (world: World) => world.rows('workflowRun')[0]!;
+
+describe('send guards', () => {
+  const blocked = async (world: World, reason: RegExp) => {
+    const result = await execute(world, world.rows('automation')[0]!.id);
+    expect(result.status).toBe('Failed');
+    expect(result.reason).toMatch(reason);
+    expect(world.sends).not.toHaveBeenCalled();
+    expect(run1(world)).toMatchObject({ activeKey: null });
+  };
+
+  it('needs opt-in', async () => {
+    const world = setup([single({ message: 'Hi' })]);
+    world.rows('contact')[0]!.consentStatus = 'Unknown';
+    await blocked(world, /consent/);
+  });
+
+  it('sends free text only inside the 24-hour window', async () => {
+    const world = setup([single({ message: 'Hi' })]);
+    world.rows('conversation')[0]!.lastInboundAt = minutes(-25 * 60);
+    await blocked(world, /24-hour/);
+  });
+
+  it('sends only an approved template, and never falls back to text', async () => {
+    for (const status of ['Pending', 'Rejected', 'Paused']) {
+      const world = setup([single({ templateId: 'tpl' })], {
+        whatsAppTemplate: [{ id: 'tpl', customerId: CUST, name: 'x', body: 'Hi', status }],
+      });
+      await blocked(world, /not approved/);
+    }
+    await blocked(setup([single({ templateId: 'gone' })]), /not approved/);
+  });
+
+  it('holds a delayed send until quiet hours end', async () => {
+    const world = setup([{ ...delayed(), quietHours: { enabled: true, startHour: 21, endHour: 9 } }]);
+    await execute(world, world.rows('automation')[0]!.id);
+    const night = new Date('2030-03-04T17:30:00.000Z'); // 23:00 in India
+    await world.service.workflows.processDue(night);
+    expect(world.sends).not.toHaveBeenCalled();
+    expect(run1(world).status).toBe('Ready');
+    expect(run1(world).resumeAt.getTime()).toBeGreaterThan(night.getTime());
+  });
+
+  it('sends each step once even if the run is repeated', async () => {
+    const world = setup([delayed()]);
+    await execute(world, world.rows('automation')[0]!.id);
+    await world.service.workflows.processDue(minutes(31));
+    Object.assign(run1(world), { status: 'Ready', resumeAt: minutes(31), nodeId: 'a' });
+    await world.service.workflows.processDue(minutes(32));
+    expect(world.sends).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['opt-out', (w: World) => (w.rows('conversation')[0]!.optedOut = true)],
+    ['handover', (w: World) => (w.rows('conversation')[0]!.handoverStatus = 'Pending')],
+    [
+      'manual agent reply',
+      (w: World) =>
+        w.rows('message').push({
+          conversationId: w.rows('conversation')[0]!.id,
+          senderUserId: 'u1',
+          messageType: 'text',
+          createdAt: minutes(5),
+        }),
+    ],
+  ])('cancels a delayed run on %s', async (_name, change) => {
+    const world = setup([delayed()]);
+    await execute(world, world.rows('automation')[0]!.id);
+    change(world);
+    await world.service.workflows.processDue(minutes(31));
+    expect(world.sends).not.toHaveBeenCalled();
+    expect(run1(world)).toMatchObject({ status: 'Cancelled', activeKey: null });
+  });
+});
