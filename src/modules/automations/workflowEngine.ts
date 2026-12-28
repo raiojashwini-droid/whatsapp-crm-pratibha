@@ -10,6 +10,8 @@ export const MAX_RUN_STEPS = 30;
 /** Loop protection: automatic runs one contact can start in a day. */
 export const MAX_RUNS_PER_CONTACT_PER_DAY = 5;
 export const DEFAULT_WAIT_MINUTES = 24 * 60;
+/** Waits before the second and third try of a call that failed for a temporary reason. */
+const HTTP_RETRY_MINUTES = [1, 5];
 export const MAX_WAIT_MINUTES = 7 * 24 * 60;
 /** How long a reply that is still being handled keeps the AI quiet. */
 const REPLY_HANDLING_MS = 2 * 60_000;
@@ -93,12 +95,21 @@ export interface StartResult {
   pending: boolean;
 }
 
+export interface HttpOutcome {
+  ok: boolean;
+  detail: string;
+  /** A temporary failure: no answer, 429 or a server error. */
+  retryable?: boolean;
+  /** Values from the answer, for later steps. */
+  values?: Record<string, string>;
+}
+
 export interface WorkflowHost {
   getPrisma(): PrismaClient;
   /** False for an instance with no WhatsApp sender: its runs are left for the poller. */
   canSend: boolean;
   send(ctx: StepContext): Promise<SendOutcome>;
-  http(ctx: StepContext): Promise<{ ok: boolean; detail: string }>;
+  http(ctx: StepContext): Promise<HttpOutcome>;
   /** When quiet hours end, or null if a message may go now. */
   quietUntil(automation: WorkflowAutomation, now: Date): Promise<Date | null>;
 }
@@ -682,6 +693,23 @@ export class WorkflowEngine {
             break;
           }
           const outcome = await this.host.http(context(current));
+          const tries = `__tries_${current.id}`;
+          const tried = Number(walk.vars[tries] ?? 0);
+          // A manual run shows its result at once, so it is not retried later.
+          if (!outcome.ok && outcome.retryable && walk.run && !walk.run.manual && tried < HTTP_RETRY_MINUTES.length) {
+            add(current, 'scheduled', `${outcome.detail}; retrying in ${HTTP_RETRY_MINUTES[tried]} min`);
+            walk.vars[tries] = String(tried + 1);
+            await this.save(walk, {
+              status: 'Ready',
+              nodeId: current.id,
+              resumeAt: new Date(walk.now.getTime() + HTTP_RETRY_MINUTES[tried]! * 60_000),
+              steps: steps - 1,
+              replying: false,
+            });
+            paused = true;
+            break;
+          }
+          Object.assign(walk.vars, outcome.values ?? {});
           add(current, outcome.ok ? 'completed' : 'failed', outcome.detail);
           if (!outcome.ok) {
             failure = outcome.detail;

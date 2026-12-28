@@ -68,6 +68,12 @@ export class AutomationsController {
     sendSuccess(res, execution, 201);
   };
 
+  createWebhookToken = async (req: Request, res: Response): Promise<void> => {
+    const actor = getAutomationActor(req);
+    const { id } = automationIdParamsSchema.parse(req.params);
+    sendSuccess(res, await this.automationsService.createWebhookToken(id, actor), 201);
+  };
+
   execute = async (req: Request, res: Response): Promise<void> => {
     const actor = getAutomationActor(req);
     const { id } = automationIdParamsSchema.parse(req.params);

@@ -77,11 +77,31 @@ import {
   WorkflowEngine, type ExecuteParams, type SendOutcome,
   type StepContext,
   type InboundReply,
+  type HttpOutcome,
 } from './workflowEngine';
+import { newWebhookToken, receiveWorkflowWebhook } from './inboundWebhook';
 import type { TelegramDispatchService } from '../campaigns/telegramDispatch.service';
 
 const hasWorkflow = (conditions: unknown): boolean =>
   Boolean(conditions && typeof conditions === 'object' && 'workflowGraph' in conditions);
+
+/** Top-level plain values of a JSON answer, as `response_<name>` for later steps. */
+function responseValues(status: number, body: Buffer): Record<string, string> {
+  const values: Record<string, string> = { response_status: String(status) };
+  try {
+    const parsed: unknown = JSON.parse(body.toString('utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [key, value] of Object.entries(parsed).slice(0, 20)) {
+        if (/^[A-Za-z0-9_]{1,40}$/.test(key) && ['string', 'number', 'boolean'].includes(typeof value)) {
+          values[`response_${key}`] = String(value).slice(0, 500);
+        }
+      }
+    }
+  } catch {
+    // Not JSON: only the status is available.
+  }
+  return values;
+}
 
 export interface AutomationActorContext {
   userId: string;
@@ -793,7 +813,7 @@ export class AutomationsService {
   private workflowConditions(conditions: unknown, previous: unknown, status?: string): unknown {
     const next = conditions as Record<string, unknown> | null | undefined;
     if (!next || typeof next !== 'object' || !('workflowGraph' in next)) return conditions;
-    const { workflowLive: _live, webhookTokenHash: _token, ...rest } = next;
+    const { workflowLive: _live, webhookTokenHash: _token, hasWebhookToken: _has, ...rest } = next;
     const old = (previous ?? {}) as Record<string, unknown>;
     const live =
       old.workflowLive ?? (status === 'Active' ? { since: new Date().toISOString() } : undefined);
@@ -802,6 +822,29 @@ export class AutomationsService {
       ...(live ? { workflowLive: live } : {}),
       ...(old.webhookTokenHash ? { webhookTokenHash: old.webhookTokenHash } : {}),
     };
+  }
+
+  /** A new secret for the workflow's incoming webhook. Any earlier one stops working. */
+  async createWebhookToken(id: string, actor: AutomationActorContext) {
+    const automation = await this.findScopedAutomation(id, actor);
+    if (!hasWorkflow(automation.conditions)) {
+      throw new BadRequestError('This automation does not contain a visual workflowGraph');
+    }
+    const { token, hash } = newWebhookToken();
+    await this.getPrisma().automation.update({
+      where: { id },
+      data: {
+        conditions: {
+          ...(automation.conditions as Prisma.JsonObject),
+          webhookTokenHash: hash,
+        },
+      },
+    });
+    return { token, path: `/webhooks/workflows/${id}` };
+  }
+
+  receiveWebhook(automationId: string, token: string, body: unknown) {
+    return receiveWorkflowWebhook(this.getPrisma(), this.workflows, { automationId, token, body });
   }
 
   async softDelete(id: string, actor: AutomationActorContext) {
@@ -825,7 +868,8 @@ export class AutomationsService {
     recipientName: string;
     phone: string;
     isTest: boolean;
-  }): Promise<{ ok: boolean; detail: string }> {
+    idempotencyKey?: string;
+  }): Promise<HttpOutcome> {
     const { node, vars } = params;
     const config = node.config || {};
     const restricted = { ok: false, detail: 'Invalid or restricted HTTP/Webhook URL' };
@@ -847,18 +891,25 @@ export class AutomationsService {
       return { ok: true, detail: `Test: ${target} not called` };
     }
 
+    const bodyTemplate = String(
+      config.bodyTemplate ||
+        JSON.stringify({
+          automationId: params.automationId,
+          name: params.recipientName,
+          phone: params.phone,
+        })
+    );
+    // Values that came from a contact or another system must not break the JSON they land in.
     const bodyRaw = interpolate(
-      String(
-        config.bodyTemplate ||
-          JSON.stringify({
-            automationId: params.automationId,
-            name: params.recipientName,
-            phone: params.phone,
-          })
-      ),
-      vars
+      bodyTemplate,
+      /^\s*[[{]/.test(bodyTemplate)
+        ? Object.fromEntries(
+            Object.entries(vars).map(([key, value]) => [key, JSON.stringify(String(value)).slice(1, -1)])
+          )
+        : vars
     );
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (params.idempotencyKey) headers['X-WCRM-Idempotency-Key'] = params.idempotencyKey;
 
     let secret = '';
     let authValue = '';
@@ -896,7 +947,7 @@ export class AutomationsService {
     }
 
     try {
-      const { status } = await safePublicRequest(url.toString(), {
+      const { status, body } = await safePublicRequest(url.toString(), {
         method,
         headers,
         body: method === 'GET' ? undefined : bodyRaw,
@@ -907,10 +958,16 @@ export class AutomationsService {
       if (status >= 300 && status < 400) {
         return { ok: false, detail: `Unsafe HTTP redirect (${status}) blocked: ${target}` };
       }
-      return { ok: status >= 200 && status < 300, detail: `${target} -> ${status}` };
+      const ok = status >= 200 && status < 300;
+      return {
+        ok,
+        detail: `${target} -> ${status}`,
+        retryable: status === 429 || status >= 500,
+        ...(ok ? { values: responseValues(status, body) } : {}),
+      };
     } catch (err) {
       if (err instanceof UnsafeUrlError) return restricted;
-      return { ok: false, detail: `${target} failed: no response` };
+      return { ok: false, detail: `${target} failed: no response`, retryable: true };
     }
   }
 
@@ -929,6 +986,7 @@ export class AutomationsService {
           recipientName: ctx.recipientName,
           phone: ctx.phone,
           isTest: ctx.isTest,
+          idempotencyKey: ctx.runId ? `${ctx.runId}:${ctx.node.id}` : undefined,
         }),
       quietUntil: async (automation, now) => {
         const { quietHours, timeZone } = await this.resolveQuietWindow(

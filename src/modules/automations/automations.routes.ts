@@ -34,6 +34,7 @@ export function createAutomationsRouter(options: CreateAutomationsRouterOptions 
   router.delete('/:id', asyncHandler(controller.remove));
   router.post('/:id/test', asyncHandler(controller.testRun));
   router.post('/:id/execute', asyncHandler(controller.execute));
+  router.post('/:id/webhook-token', asyncHandler(controller.createWebhookToken));
 
   return router;
 }

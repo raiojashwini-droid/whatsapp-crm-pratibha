@@ -151,7 +151,11 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): Route
   );
   router.use(
     '/webhooks',
-    createWebhooksRouter({ env: options.env, webhooksService: options.webhooksService })
+    createWebhooksRouter({
+      env: options.env,
+      webhooksService: options.webhooksService,
+      automationsService: options.automationsService,
+    })
   );
   router.use(
     '/notifications',
