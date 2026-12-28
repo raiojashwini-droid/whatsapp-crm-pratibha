@@ -66,6 +66,11 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** `unconfirmed`: Telegram may have delivered it, so it must not be sent again. */
+export type TelegramRuleSendResult =
+  | { ok: true }
+  | { ok: false; errorReason: string; unconfirmed?: boolean };
+
 export class TelegramDispatchService {
   private readonly claimLeaseMs: number;
   private readonly maxAttempts: number;
@@ -612,6 +617,103 @@ export class TelegramDispatchService {
     }
 
     await this.recalculateStats(prisma, campaign.id);
+  }
+
+  /** One automation message to a private chat, kept in the inbox like any other. */
+  async sendAutomationMessage(params: {
+    customerId: string;
+    chatId: string;
+    text: string;
+  }): Promise<TelegramRuleSendResult> {
+    const prisma = this.getPrisma();
+    const { customerId, chatId, text } = params;
+    const conv = await prisma.conversation.findFirst({
+      where: { customerId, channel: 'Telegram', externalContactId: chatId },
+      select: { id: true, channelAccountId: true, optedOut: true },
+    });
+    if (!conv || conv.optedOut) return { ok: false, errorReason: 'Telegram chat is not subscribed' };
+    const account = await prisma.channelAccount.findFirst({
+      where: {
+        ...(conv.channelAccountId ? { id: conv.channelAccountId } : {}),
+        customerId,
+        channelType: 'Telegram',
+        status: 'connected',
+      },
+      select: { id: true, botTokenEncrypted: true },
+    });
+    if (!account?.botTokenEncrypted) {
+      return { ok: false, errorReason: 'No connected Telegram bot for this workspace' };
+    }
+    const botToken = decryptSecret(account.botTokenEncrypted, this.env);
+    const redis =
+      this.injectedRedis !== undefined
+        ? this.injectedRedis
+        : (getRedisClient(this.env) as TelegramRateLimitRedis | null);
+
+    let messageId: number | undefined;
+    for (let attempt = 1; messageId === undefined; attempt += 1) {
+      if (redis) {
+        try {
+          await this.acquireDistributedRateLimitSlot(await this.resolveRedisClient(), account.id, chatId);
+        } catch (err) {
+          // A full window means wait for another try; a Redis fault must not stop messages.
+          if (err instanceof Error && /wait exceeded/.test(err.message)) {
+            return { ok: false, errorReason: 'Telegram rate limit reached' };
+          }
+          this.logger.warn('Telegram rate limiter unavailable; sending without it');
+        }
+      }
+      try {
+        messageId = (await this.telegramClient.sendMessage(botToken, chatId, text)).messageId;
+      } catch (err) {
+        const known = err instanceof TelegramBotError && err.telegramErrorCode !== undefined;
+        const code = err instanceof TelegramBotError ? err.telegramErrorCode : undefined;
+        if (code === 429) {
+          const waitSec = (err as TelegramBotError).retryAfterSec ?? 1;
+          if (attempt < this.maxAttempts && waitSec <= 30) {
+            const waitMs = waitSec * 1000;
+            await redis?.set(`tg:rl:cooldown:${account.id}`, '1', 'PX', waitMs).catch(() => {});
+            await sleep(this.env.NODE_ENV === 'test' ? 5 : waitMs);
+            continue;
+          }
+          return { ok: false, errorReason: 'Telegram rate limit reached' };
+        }
+        if (code === 403) {
+          await this.markSubscriberBlocked(prisma, customerId, chatId, 'Blocked the bot');
+          return { ok: false, errorReason: 'The contact blocked the Telegram bot' };
+        }
+        if (known && code! < 500) {
+          return { ok: false, errorReason: 'Telegram refused the message' };
+        }
+        return { ok: false, errorReason: 'Telegram delivery not confirmed', unconfirmed: true };
+      }
+    }
+
+    // Delivered. A failure to record it must never cause a second send.
+    try {
+      const now = new Date();
+      const message = await prisma.message.create({
+        data: {
+          customerId,
+          conversationId: conv.id,
+          senderType: 'Agent',
+          origin: 'CRM_API',
+          messageType: 'text',
+          body: text,
+          status: 'sent',
+          externalMessageId: `tg-out:${account.id}:${messageId}`,
+          providerTimestamp: now,
+        },
+      });
+      await prisma.conversation.update({
+        where: { id: conv.id },
+        data: { lastMessageAt: now, lastMessagePreview: text.slice(0, 255) },
+      });
+      realtimeEmitter.emitToTenant(customerId, 'conversation:message', message);
+    } catch {
+      this.logger.error('Telegram automation message delivered but not recorded');
+    }
+    return { ok: true };
   }
 
   async dispatchQueuedMessage(messageId: string): Promise<void> {

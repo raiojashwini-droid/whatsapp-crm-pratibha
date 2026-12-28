@@ -370,9 +370,16 @@ interface LinkedContact {
   channel: string;
   leadId: string | null;
   telegramChatId: string | null;
+  phone: string;
 }
 
-const LINKED_CONTACT_SELECT = { id: true, channel: true, leadId: true, telegramChatId: true } as const;
+const LINKED_CONTACT_SELECT = {
+  id: true,
+  channel: true,
+  leadId: true,
+  telegramChatId: true,
+  phone: true,
+} as const;
 
 export class WebhooksService {
   private async findLinkedContact(customerId: string, chatId: string): Promise<LinkedContact | null> {
@@ -441,7 +448,11 @@ export class WebhooksService {
 
   private onInboundMessage?: (payload: InboundMessageHookPayload) => Promise<void>;
   private onInboundTelegramMessage?: (payload: InboundTelegramMessageHookPayload) => Promise<void>;
-  private onInboundReply?: (payload: { customerId: string; phone: string }) => Promise<void>;
+  private onInboundReply?: (payload: {
+    customerId: string;
+    phone: string;
+    channel?: 'Telegram';
+  }) => Promise<void>;
   private onMetaLeadGen?: (payload: MetaLeadGenHookPayload) => Promise<void>;
   private onInstagramComment?: (payload: InstagramCommentHookPayload) => Promise<void>;
   private onInstagramMessage?: (payload: InstagramMessageHookPayload) => Promise<void>;
@@ -469,7 +480,7 @@ export class WebhooksService {
   }
 
   setInboundReplyHandler(
-    handler: (payload: { customerId: string; phone: string }) => Promise<void>
+    handler: NonNullable<WebhooksService['onInboundReply']>
   ): void {
     this.onInboundReply = handler;
   }
@@ -2292,6 +2303,15 @@ export class WebhooksService {
                 },
                 select: { id: true },
               });
+
+          const replyPhone = linked?.phone ?? (existingContact ? tgPhone : null);
+          if (this.onInboundReply && replyPhone && !chatId.startsWith('-')) {
+            await this.onInboundReply({
+              customerId: channelAccount.customerId,
+              phone: replyPhone,
+              channel: 'Telegram',
+            }).catch(() => {});
+          }
 
           if (linked) {
             await prisma.contact.update({

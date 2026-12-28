@@ -49,8 +49,10 @@ const aiAgentService = new AiAgentService(
   undefined,
   whatsappDispatch
 );
-const automationsService = new AutomationsService(getPrismaClient, whatsappDispatch);
 const telegramDispatch = new TelegramDispatchService(getPrismaClient, env);
+const automationsService = new AutomationsService(getPrismaClient, whatsappDispatch, {
+  telegram: telegramDispatch,
+});
 const campaignsService = new CampaignsService(getPrismaClient, whatsappDispatch, {
   telegramDispatch,
 });

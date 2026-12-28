@@ -66,6 +66,7 @@ import {
   type TemplateSendResult,
   type TemplateValueMapping,
 } from '../templates/templateSend';
+import type { TelegramDispatchService } from '../campaigns/telegramDispatch.service';
 
 export interface AutomationActorContext {
   userId: string;
@@ -451,6 +452,10 @@ const MAX_SEND_ATTEMPTS = 3;
 const SEND_RETRY_GAP_MS = 60 * 60 * 1000;
 /** Left on an attempt whose outcome was never recorded; it is not retried, so it cannot send twice. */
 const SEND_STARTED = 'Send started, result not recorded';
+const TELEGRAM_UNCONFIRMED = 'Telegram delivery not confirmed; not retried';
+
+const isTelegramRule = (rule: { conditions?: unknown }) =>
+  (rule.conditions as { channel?: unknown } | null | undefined)?.channel === 'Telegram';
 
 /** A template of a money reminder may only use these; "custom" is fixed text. */
 const DATED_VARIABLES: Partial<Record<Recipe['kind'], string[]>> = {
@@ -510,6 +515,7 @@ export class AutomationsService {
     private readonly options: {
       env?: AppEnv;
       transport?: PageTransport;
+      telegram?: Pick<TelegramDispatchService, 'sendAutomationMessage'>;
       lookup?: HostLookup;
     } = {}
   ) {}
@@ -598,6 +604,7 @@ export class AutomationsService {
       workflowGraphSchema.parse((dto.conditions as { workflowGraph: unknown }).workflowGraph);
     }
 
+    this.assertChannel(dto.conditions);
     let conditions: unknown = protectWorkflowSecrets(dto.conditions, null, this.options.env);
     let status = dto.status;
     let type = dto.type;
@@ -673,6 +680,7 @@ export class AutomationsService {
       workflowGraphSchema.parse((dto.conditions as { workflowGraph: unknown }).workflowGraph);
     }
 
+    this.assertChannel(dto.conditions);
     let conditions: unknown = protectWorkflowSecrets(
       dto.conditions,
       existing.conditions,
@@ -1623,6 +1631,11 @@ export class AutomationsService {
       return { status: 'Skipped', reason: 'Quiet hours active', deferredFor };
     }
 
+    // Telegram has its own opt-in and text; WhatsApp consent and templates do not apply.
+    if (isTelegramRule(automation)) {
+      return this.sendTelegramRule(automation, params, now, effectiveTz, polled);
+    }
+
     const consent = await this.checkRecipientConsent(prisma, {
       customerId: params.customerId,
       recipientPhone: params.recipientPhone,
@@ -1761,6 +1774,151 @@ export class AutomationsService {
     return { status: execStatus, reason: execReason };
   }
 
+  /** The private chat this recipient opted in with, or why there is none. */
+  private async findTelegramChat(
+    customerId: string,
+    phone: string,
+    contactId?: string
+  ): Promise<{ chatId: string } | { reason: string }> {
+    const prisma = this.getPrisma();
+    const contacts = await prisma.contact.findMany({
+      where: {
+        customerId,
+        deletedAt: null,
+        ...(contactId
+          ? { id: contactId }
+          : { phone: { in: phone.startsWith('tg:') ? [phone] : normalizePhoneVariants(phone) } }),
+      },
+      select: { phone: true, channel: true, telegramChatId: true, consentStatus: true },
+    });
+    const chats = new Set<string>();
+    for (const contact of contacts) {
+      // A contact made by the bot itself carries its chat id as the phone.
+      const own = contact.channel === 'Telegram' ? /^tg:(\d+)$/.exec(contact.phone)?.[1] : undefined;
+      if (own && contact.consentStatus === 'Opted_Out') continue;
+      const chatId = contact.telegramChatId ?? own;
+      if (chatId && /^\d+$/.test(chatId)) chats.add(chatId);
+    }
+    const [chatId, other] = [...chats];
+    if (!chatId) return { reason: 'Skipped: not linked to Telegram' };
+    if (other) return { reason: 'Skipped: more than one Telegram chat matches this number' };
+    const conversation = await prisma.conversation.findFirst({
+      where: { customerId, channel: 'Telegram', externalContactId: chatId },
+      select: { optedOut: true },
+    });
+    if (!conversation) return { reason: 'Skipped: not linked to Telegram' };
+    if (conversation.optedOut) return { reason: 'Skipped: opted out on Telegram' };
+    return { chatId };
+  }
+
+  private async sendTelegramRule(
+    automation: { id: string; name: string; conditions: unknown },
+    params: {
+      customerId: string;
+      recipientName: string;
+      recipientPhone: string;
+      duplicateKey?: string;
+      variables?: Record<string, string>;
+      contactId?: string;
+    },
+    now: Date,
+    timeZone: string,
+    polled: boolean
+  ): Promise<{ status: 'Success' | 'Failed' | 'Skipped'; reason: string }> {
+    const prisma = this.getPrisma();
+    const record = {
+      customerId: params.customerId,
+      automationId: automation.id,
+      recipientName: params.recipientName,
+      recipientPhone: params.recipientPhone,
+    };
+    const skip = async (reason: string) => {
+      await this.recordSkip(
+        { ...record, reason },
+        polled ? this.dailyLogKey(params.duplicateKey!, 'consent', now, timeZone) : null
+      );
+      return { status: 'Skipped' as const, reason };
+    };
+
+    if (params.duplicateKey) {
+      const unsure = await prisma.automationExecution.findFirst({
+        where: {
+          customerId: params.customerId,
+          automationId: automation.id,
+          duplicateKey: params.duplicateKey,
+          reason: { in: [SEND_STARTED, TELEGRAM_UNCONFIRMED] },
+        },
+        select: { id: true },
+      });
+      if (unsure) return { status: 'Skipped', reason: 'Duplicate trigger prevented' };
+    }
+
+    const chat = await this.findTelegramChat(
+      params.customerId,
+      params.recipientPhone,
+      params.contactId
+    );
+    if ('reason' in chat) return skip(chat.reason);
+
+    const vars: Record<string, string> = {
+      name: params.recipientName,
+      phone: params.recipientPhone,
+      ...(params.variables ?? {}),
+    };
+    let missing = false;
+    const source = String((automation.conditions as { telegramText?: unknown }).telegramText ?? '');
+    const text = source.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, key: string) => {
+      if (!vars[key]?.trim()) missing = true;
+      return vars[key] ?? '';
+    });
+    if (missing || !text.trim()) return skip('Skipped: a message value is missing');
+
+    // Written before sending, so a crash can never lead to a second message.
+    const attempt = await prisma.automationExecution.create({
+      data: {
+        ...record,
+        duplicateKey: params.duplicateKey ?? null,
+        status: 'Failed',
+        reason: SEND_STARTED,
+        executedAt: now,
+      },
+    });
+    const result = this.options.telegram
+      ? await this.options.telegram
+          .sendAutomationMessage({ customerId: params.customerId, chatId: chat.chatId, text })
+          .catch(() => ({ ok: false as const, errorReason: '', unconfirmed: true }))
+      : { ok: false as const, errorReason: 'Telegram sending is unavailable' };
+
+    const status = result.ok ? ('Success' as const) : ('Failed' as const);
+    const reason = result.ok
+      ? 'Telegram message dispatched'
+      : 'unconfirmed' in result && result.unconfirmed
+        ? TELEGRAM_UNCONFIRMED
+        : result.errorReason.slice(0, 255);
+    await prisma.automationExecution.update({
+      where: { id: attempt.id },
+      data: { status, reason },
+    });
+    return { status, reason };
+  }
+
+  /** Only for saves that send conditions; rules without a channel stay on WhatsApp. */
+  private assertChannel(conditions: unknown): void {
+    const value = conditions as
+      | { channel?: unknown; telegramText?: unknown; recipe?: unknown; workflowGraph?: unknown }
+      | null
+      | undefined;
+    if (value?.channel === undefined || value.channel === 'WhatsApp') return;
+    if (value.channel !== 'Telegram') throw new BadRequestError('Channel must be WhatsApp or Telegram');
+    if (value.recipe || value.workflowGraph) {
+      throw new BadRequestError('Telegram is not available for this kind of automation yet');
+    }
+    const text = typeof value.telegramText === 'string' ? value.telegramText.trim() : '';
+    if (!text || text.length > 4096) {
+      throw new BadRequestError('Enter the Telegram message (up to 4096 characters)');
+    }
+  }
+
   private dailyLogKey(key: string, kind: string, now: Date, timeZone: string): string {
     const { year, month, day } = getLocalPartsInTimeZone(now, timeZone);
     return `${key}:${kind}:${year}-${month}-${day}`;
@@ -1872,6 +2030,8 @@ export class AutomationsService {
   async cancelPendingFollowUpsForLead(params: {
     customerId: string;
     phone: string;
+    /** A Telegram reply stops only the follow-ups that go out on Telegram. */
+    channel?: 'Telegram';
   }): Promise<number> {
     const prisma = this.getPrisma();
     if (
@@ -1904,10 +2064,18 @@ export class AutomationsService {
       }
     }
 
+    let ruleIds: string[] | undefined;
+    if (params.channel === 'Telegram') {
+      const rules = await prisma.automation.findMany({ where: { customerId: params.customerId } });
+      ruleIds = rules.filter(isTelegramRule).map((rule) => rule.id);
+      if (ruleIds.length === 0) return 0;
+    }
+
     const res = await prisma.scheduledAutomationJob.updateMany({
       where: {
         customerId: params.customerId,
         status: 'Pending',
+        ...(ruleIds ? { automationId: { in: ruleIds } } : {}),
         eventType: { in: Array.from(FOLLOW_UP_EVENT_TYPES) },
         OR: [
           { recipientPhone: { in: variants } },
