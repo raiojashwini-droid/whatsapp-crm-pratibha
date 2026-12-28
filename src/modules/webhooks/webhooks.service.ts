@@ -92,7 +92,7 @@ interface MetaWhatsAppRawMessage {
   sticker?: { id?: string; mime_type?: string };
   location?: { latitude?: number; longitude?: number; name?: string; address?: string };
   reaction?: { message_id?: string; emoji?: string };
-  interactive?: { type?: string; button_reply?: { title?: string }; list_reply?: { title?: string } };
+  interactive?: { type?: string; button_reply?: { id?: string; title?: string }; list_reply?: { id?: string; title?: string } };
   contacts?: Array<{ name?: { formatted_name?: string } }>;
   referral?: {
     source_url?: string;
@@ -460,6 +460,13 @@ export class WebhooksService {
 
   private onInboundMessage?: (payload: InboundMessageHookPayload) => Promise<void>;
   private onInboundTelegramMessage?: (payload: InboundTelegramMessageHookPayload) => Promise<void>;
+  private onInboundWorkflow?: (payload: {
+    customerId: string;
+    phone: string;
+    text: string;
+    buttonPayload?: string;
+    optOut?: boolean;
+  }) => Promise<boolean>;
   private onInboundReply?: (payload: {
     customerId: string;
     phone: string;
@@ -496,6 +503,11 @@ export class WebhooksService {
 
   setTelegramCommandHandler(handler: (request: TelegramCommandRequest) => Promise<void>): void {
     this.onTelegramCommand = handler;
+  }
+
+  /** Resolves true when a workflow answers the message, so the AI is not asked to. */
+  setInboundWorkflowHandler(handler: NonNullable<WebhooksService['onInboundWorkflow']>): void {
+    this.onInboundWorkflow = handler;
   }
 
   setInboundReplyHandler(
@@ -1478,6 +1490,19 @@ export class WebhooksService {
               );
             }
 
+            const button = msg.interactive?.button_reply ?? msg.interactive?.list_reply;
+            const replyText = msg.text?.body ?? msg.button?.text ?? button?.title;
+            const workflowHeld =
+              this.onInboundWorkflow && fromPhone && replyText
+                ? this.onInboundWorkflow({
+                    customerId: channelAccount.customerId,
+                    phone: fromPhone,
+                    text: replyText,
+                    buttonPayload: msg.button?.payload ?? button?.id,
+                    optOut: isOptOut,
+                  }).catch(() => false)
+                : null;
+
             if (this.onInboundReply && !isOptOut && fromPhone) {
               await this.onInboundReply({
                 customerId: channelAccount.customerId,
@@ -1494,15 +1519,18 @@ export class WebhooksService {
               msg.type === 'text' &&
               Boolean(msg.text?.body)
             ) {
-              this.onInboundMessage({
-                customerId: channelAccount.customerId,
-                conversationId: conversation.id,
-                fromPhone: contactId,
-                bodyText,
-                messageType: msg.type,
-                aiPaused: Boolean((conversation as { aiPaused?: boolean }).aiPaused),
-                optedOut: Boolean((conversation as { optedOut?: boolean }).optedOut),
-              }).catch(() => {});
+              const askAi = () =>
+                void this.onInboundMessage!({
+                  customerId: channelAccount.customerId,
+                  conversationId: conversation.id,
+                  fromPhone: contactId,
+                  bodyText,
+                  messageType: 'text',
+                  aiPaused: Boolean((conversation as { aiPaused?: boolean }).aiPaused),
+                  optedOut: Boolean((conversation as { optedOut?: boolean }).optedOut),
+                }).catch(() => {});
+              if (workflowHeld) void workflowHeld.then((held) => (held ? undefined : askAi()));
+              else askAi();
             }
 
             processedMessages += 1;

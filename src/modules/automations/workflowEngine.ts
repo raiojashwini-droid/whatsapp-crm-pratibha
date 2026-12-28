@@ -9,6 +9,10 @@ import { workflowGraphSchema, type WorkflowGraph, type WorkflowNode } from './au
 export const MAX_RUN_STEPS = 30;
 /** Loop protection: automatic runs one contact can start in a day. */
 export const MAX_RUNS_PER_CONTACT_PER_DAY = 5;
+export const DEFAULT_WAIT_MINUTES = 24 * 60;
+export const MAX_WAIT_MINUTES = 7 * 24 * 60;
+/** How long a reply that is still being handled keeps the AI quiet. */
+const REPLY_HANDLING_MS = 2 * 60_000;
 /** Events that can start a workflow on their own. */
 export const WORKFLOW_TRIGGER_EVENTS = [
   'lead.created',
@@ -123,6 +127,24 @@ interface Walk {
   /** A direct answer to a message just received, or an urgent event: quiet hours do not hold it. */
   immediate?: boolean;
   sent?: number;
+  /** A branch matched nothing and had nowhere else to go. */
+  unmatched?: boolean;
+}
+
+export interface InboundReply {
+  customerId: string;
+  phone: string;
+  text: string;
+  buttonPayload?: string;
+  optOut?: boolean;
+  now?: Date;
+}
+
+export function waitMinutesOf(node: WorkflowNode): number {
+  const minutes = Math.round(Number(node.config?.timeoutMinutes));
+  return Number.isFinite(minutes) && minutes > 0
+    ? Math.min(minutes, MAX_WAIT_MINUTES)
+    : DEFAULT_WAIT_MINUTES;
 }
 
 /** Switched on since workflows began starting on their own, and still Active. */
@@ -167,9 +189,14 @@ export function keywordsOf(node: WorkflowNode): string[] {
 }
 
 function matchesKeywords(node: WorkflowNode, vars: Record<string, string>): boolean {
-  const candidate = (vars.buttonPayload || vars.replyText || '').trim().toLowerCase();
-  if (!candidate) return false;
-  return keywordsOf(node).some((kw) => candidate === kw || candidate.includes(kw));
+  const candidates = [vars.buttonPayload, vars.replyText]
+    .map((value) => (value ?? '').trim().toLowerCase())
+    .filter(Boolean);
+  return keywordsOf(node).some((keyword) => {
+    const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const whole = new RegExp(`(^|[^\\p{L}\\p{M}\\p{N}])${escaped}($|[^\\p{L}\\p{M}\\p{N}])`, 'u');
+    return candidates.some((candidate) => whole.test(candidate));
+  });
 }
 
 export class WorkflowEngine {
@@ -305,6 +332,124 @@ export class WorkflowEngine {
       waiting: state === 'Waiting',
       pending: state === 'Waiting' || state === 'Ready',
     };
+  }
+
+  /**
+   * A message from a contact. True means a workflow is answering it, so the AI must not.
+   * Any doubt or error releases the message to the AI.
+   */
+  async handleReply(input: InboundReply): Promise<boolean> {
+    try {
+      const runs = this.runs();
+      if (!runs) return false;
+      const now = input.now ?? new Date();
+      const contactKey = contactKeyOf(input.phone);
+      const row = await runs.findFirst({
+        where: { activeKey: activeKeyOf(input.customerId, contactKey) },
+      });
+      if (!row) return input.optOut ? false : await this.startOnMessage(input, contactKey, now);
+      if (row.status === 'Running') {
+        return row.replying && now.getTime() - row.updatedAt.getTime() < REPLY_HANDLING_MS;
+      }
+      if (input.optOut) {
+        await this.cancel(row.id, 'Contact has opted out (STOP)');
+        return false;
+      }
+      // Not waiting, or too late: the timeout path belongs to the poller.
+      if (row.status !== 'Waiting' || !row.resumeAt || row.resumeAt <= now) return false;
+      return await this.takeReply(row, input, now);
+    } catch {
+      return false;
+    }
+  }
+
+  private async takeReply(row: WorkflowRun, input: InboundReply, now: Date): Promise<boolean> {
+    const walk = await this.load(row, now);
+    const blocked = walk ? await this.blockReason(walk, true) : 'Workflow no longer exists';
+    if (!walk || blocked) {
+      await this.cancel(row.id, blocked ?? 'Workflow no longer exists');
+      return false;
+    }
+    const claimed = await this.runs()!.updateMany({
+      where: { id: row.id, status: 'Waiting' },
+      data: { status: 'Running', replying: true, lastReplyAt: now },
+    });
+    if (claimed.count !== 1) return false;
+    walk.run = { ...row, status: 'Running', replying: true, lastReplyAt: now };
+    walk.immediate = true;
+    walk.vars.replyText = input.text;
+    walk.vars.buttonPayload = input.buttonPayload ?? '';
+
+    const node = walk.graph.nodes.find((n) => n.id === row.nodeId);
+    const condition =
+      !node || keywordsOf(node).length === 0
+        ? 'default'
+        : matchesKeywords(node, walk.vars)
+          ? 'matched'
+          : 'fallback';
+    const edge =
+      walk.graph.edges.find((e) => e.source === row.nodeId && e.condition === condition) ??
+      (condition === 'fallback'
+        ? undefined
+        : walk.graph.edges.find((e) => e.source === row.nodeId && e.condition === 'default'));
+    if (!edge && condition === 'fallback') {
+      await this.end(walk, 'Cancelled', 'Reply did not match; left to the AI or the team');
+      return false;
+    }
+    try {
+      const outcome = await this.walk(walk, walk.graph.nodes.find((n) => n.id === edge?.target));
+      return (walk.sent ?? 0) > 0 || (outcome.status === 'Success' && !walk.unmatched);
+    } catch {
+      await this.end(walk, 'Failed', 'Stopped by an error').catch(() => {});
+      return (walk.sent ?? 0) > 0;
+    }
+  }
+
+  /** A workflow that starts on any message runs at most once a day for a contact. */
+  private async startOnMessage(input: InboundReply, contactKey: string, now: Date): Promise<boolean> {
+    const prisma = this.host.getPrisma();
+    const rows = (await prisma.automation.findMany({
+      where: { customerId: input.customerId, status: 'Active', deletedAt: null },
+    })) as WorkflowAutomation[];
+    const flows = rows.filter((row) => {
+      const graph = isLiveWorkflow(row) ? graphOf(row.conditions) : null;
+      return Boolean(graph) && triggerEventOf(graph!) === 'inbound.message';
+    });
+    if (flows.length === 0) return false;
+    const conversation = await prisma.conversation.findFirst({
+      where: {
+        customerId: input.customerId,
+        channel: 'WhatsApp',
+        externalContactId: { in: [contactKey, `+${contactKey}`] },
+      },
+      select: { aiPaused: true, handoverStatus: true, optedOut: true },
+    });
+    if (
+      conversation &&
+      (conversation.optedOut || conversation.aiPaused || (conversation.handoverStatus ?? 'None') !== 'None')
+    ) {
+      return false;
+    }
+    const contact = await prisma.contact
+      ?.findFirst?.({
+        where: { customerId: input.customerId, phone: { in: [contactKey, `+${contactKey}`] }, deletedAt: null },
+        select: { name: true },
+      })
+      .catch(() => null);
+    for (const flow of flows) {
+      const result = await this.start({
+        automation: flow,
+        eventType: 'inbound.message',
+        recipientName: contact?.name || 'Customer',
+        recipientPhone: contactKey,
+        variables: { replyText: input.text, buttonPayload: input.buttonPayload ?? '' },
+        recordKey: `inbound:${contactKey}:${now.toISOString().slice(0, 10)}`,
+        immediate: true,
+        now,
+      });
+      if (result.status !== 'skipped') return result.sent > 0;
+    }
+    return false;
   }
 
   /** Ends a contact's live run if it may no longer continue, so it cannot block anything. */
@@ -462,6 +607,36 @@ export class WorkflowEngine {
             break;
           }
           add(current, 'completed', `Delay step (${minutes} min)`);
+        } else if (current.type === 'wait') {
+          const minutes = waitMinutesOf(current);
+          if (walk.run) {
+            const blocked = await this.blockReason(walk, true);
+            if (blocked) {
+              add(current, 'skipped', blocked);
+              failure = blocked;
+              break;
+            }
+            add(current, 'scheduled', `Waiting up to ${minutes} min for a reply`);
+            await this.save(walk, {
+              status: 'Waiting',
+              nodeId: current.id,
+              resumeAt: new Date(walk.now.getTime() + minutes * 60_000),
+              steps,
+              replying: false,
+            });
+            paused = true;
+            break;
+          }
+          // A test run takes the reply typed into the test, or the timeout path without one.
+          const replied = Boolean(walk.vars.replyText || walk.vars.buttonPayload);
+          condition = !replied
+            ? 'timeout'
+            : keywordsOf(current).length === 0
+              ? 'default'
+              : matchesKeywords(current, walk.vars)
+                ? 'matched'
+                : 'fallback';
+          add(current, 'completed', replied ? 'Reply received (test)' : 'No reply (test): timeout path');
         } else if (current.type === 'action') {
           const blocked = walk.run ? await this.blockReason(walk) : null;
           if (blocked) {
@@ -514,7 +689,12 @@ export class WorkflowEngine {
           }
         }
 
-        const next = edgeFrom(current.id, condition) ?? edgeFrom(current.id, 'default');
+        const next: WorkflowGraph['edges'][number] | undefined =
+          edgeFrom(current.id, condition) ??
+          (condition === 'timeout' || (current.type === 'wait' && condition === 'fallback')
+            ? undefined
+            : edgeFrom(current.id, 'default'));
+        if (!next && condition === 'fallback') walk.unmatched = true;
         current = next ? nodes.get(next.target) : undefined;
       }
     } catch (err) {
@@ -604,7 +784,7 @@ export class WorkflowEngine {
       data: { status: 'Failed', reason: 'Interrupted; not repeated', activeKey: null, replying: false },
     });
     const due = await runs.findMany({
-      where: { status: 'Ready', resumeAt: { lte: now } },
+      where: { status: { in: ['Ready', 'Waiting'] }, resumeAt: { lte: now } },
       orderBy: { resumeAt: 'asc' },
       take: 100,
     });
@@ -615,7 +795,7 @@ export class WorkflowEngine {
         data: { status: 'Running' },
       });
       if (claimed.count !== 1) continue;
-      await this.resume({ ...row, status: 'Running' }, now).catch(async () => {
+      await this.resume(row, now).catch(async () => {
         await runs.updateMany({
           where: { id: row.id },
           data: { status: 'Failed', reason: 'Stopped by an error', activeKey: null },
@@ -644,13 +824,20 @@ export class WorkflowEngine {
   }
 
   private async resume(row: WorkflowRun, now: Date) {
-    const walk = await this.load(row, now);
+    const walk = await this.load({ ...row, status: 'Running' }, now);
     const cancel = (reason: string) => this.cancel(row.id, reason);
     if (!walk) return cancel('Workflow no longer exists');
     // A delayed step of a workflow that was paused meanwhile is dropped, not sent later.
     const blocked = await this.blockReason(walk, true);
     if (blocked) return cancel(blocked);
     // Only lead follow-ups stop on reply; reply-driven and appointment flows carry on.
+    if (row.status === 'Waiting') {
+      const edge = walk.graph.edges.find((e) => e.source === row.nodeId && e.condition === 'timeout');
+      if (!edge) return this.end(walk, 'Done', 'No reply in time');
+      walk.vars.replyText = '';
+      walk.vars.buttonPayload = '';
+      return this.walk(walk, walk.graph.nodes.find((n) => n.id === edge.target));
+    }
     const afterStart = walk.graph.nodes.find((n) => n.id === row.nodeId)?.type !== 'trigger';
     if (
       afterStart &&

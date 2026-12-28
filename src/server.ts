@@ -93,6 +93,10 @@ webhooksService.setTelegramCommandHandler(
   createTelegramCommandHandler(getPrismaClient, telegramDispatch)
 );
 
+webhooksService.setInboundWorkflowHandler((payload) =>
+  automationsService.handleWorkflowReply(payload)
+);
+
 webhooksService.setInboundReplyHandler(async (payload) => {
   await automationsService.cancelPendingFollowUpsForLead(payload);
 });

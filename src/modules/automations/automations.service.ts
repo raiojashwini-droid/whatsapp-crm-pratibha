@@ -76,6 +76,7 @@ import {
   triggerEventOf,
   WorkflowEngine, type ExecuteParams, type SendOutcome,
   type StepContext,
+  type InboundReply,
 } from './workflowEngine';
 import type { TelegramDispatchService } from '../campaigns/telegramDispatch.service';
 
@@ -940,6 +941,11 @@ export class AutomationsService {
           : null;
       },
     }));
+  }
+
+  /** True when a workflow is answering this message, so nothing else should. */
+  handleWorkflowReply(input: InboundReply): Promise<boolean> {
+    return this.workflows.handleReply(input);
   }
 
   executeWorkflowGraph(params: ExecuteParams) {
