@@ -2,6 +2,7 @@ import type { AppointmentStatus, InvoiceStatus, MembershipStatus, PrismaClient }
 import { getPrismaClient } from '../../config/database';
 import { normalizePhoneE164 } from '../ingest/ingest.service';
 import { externalContactItemSchema, type ExternalContactItem } from './externalContacts.dto';
+import { mergeSyncedPayment } from './mergeSyncedPayment';
 
 export interface ExternalContactErrorDetail {
   index: number;
@@ -422,7 +423,16 @@ export class ExternalContactsService {
                   customerId: context.customerId,
                   OR: [{ externalId: pay.externalId }, { invoiceNumber }],
                 },
-                select: { id: true, externalId: true, invoiceNumber: true },
+                select: {
+                  id: true,
+                  externalId: true,
+                  invoiceNumber: true,
+                  status: true,
+                  totalAmount: true,
+                  paidAmount: true,
+                  outstandingAmount: true,
+                  currency: true,
+                },
                 take: 2,
               });
 
@@ -452,11 +462,18 @@ export class ExternalContactsService {
               };
 
               if (existingPay) {
+                const amounts = mergeSyncedPayment(existingPay, {
+                  status: mappedStatus,
+                  totalAmount: pay.amount,
+                  paidAmount,
+                  outstandingAmount,
+                  currency: pay.currency,
+                });
                 await tx.paymentInvoice.update({
                   where: { id: existingPay.id },
-                  data: payPayload,
+                  data: { ...payPayload, ...amounts },
                 });
-                if (mappedStatus === 'Paid') paidInvoiceIds.push(existingPay.id);
+                if (amounts.status === 'Paid') paidInvoiceIds.push(existingPay.id);
               } else {
                 await tx.paymentInvoice.create({
                   data: {
