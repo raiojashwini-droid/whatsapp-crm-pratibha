@@ -30,6 +30,9 @@ export function mergeSyncedPayment(existing: Stored, incoming: SyncedAmounts): S
     return { ...kept, outstandingAmount: incoming.totalAmount };
   }
 
+  // A client pull may say how much is paid; more than is recorded here is simply newer.
+  if (incoming.paidAmount > paid && status !== 'Paid') return incoming;
+
   const oldTotal = Number(existing.totalAmount);
   const unchanged = Math.abs(incoming.totalAmount - oldTotal) <= 0.01;
   // Marked paid by hand, without the amounts, is left as it is.

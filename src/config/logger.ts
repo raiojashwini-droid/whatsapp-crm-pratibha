@@ -5,6 +5,7 @@ import type { AppEnv } from './env';
 const REDACT_PATHS = [
   'req.headers.authorization',
   'req.headers.cookie',
+  'req.headers["x-workflow-token"]',
   'res.headers["set-cookie"]',
   'req.query["hub.verify_token"]',
   'req.query.code',

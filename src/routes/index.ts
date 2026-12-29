@@ -54,6 +54,7 @@ import {
   createMetaAdsRouter,
 } from '../modules/integrations/integrations.routes';
 import type { IntegrationsService } from '../modules/integrations/integrations.service';
+import type { ClientPullService } from '../modules/integrations/clientPull.service';
 import {
   createGoogleBusinessRouter,
   createGooglePlacesRouter,
@@ -94,6 +95,7 @@ export interface CreateApiV1RouterOptions {
   reportsService?: ReportsService;
   aiAgentService?: AiAgentService;
   integrationsService?: IntegrationsService;
+  clientPullService?: ClientPullService;
   googleService?: GoogleService;
   ingestService?: IngestService;
   externalContactsService?: ExternalContactsService;
@@ -149,7 +151,11 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): Route
   );
   router.use(
     '/webhooks',
-    createWebhooksRouter({ env: options.env, webhooksService: options.webhooksService })
+    createWebhooksRouter({
+      env: options.env,
+      webhooksService: options.webhooksService,
+      automationsService: options.automationsService,
+    })
   );
   router.use(
     '/notifications',
@@ -228,6 +234,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): Route
     createExternalIntegrationsRouter({
       env: options.env,
       integrationsService: options.integrationsService,
+      clientPullService: options.clientPullService,
       ingestService: options.ingestService,
     })
   );

@@ -54,6 +54,7 @@ export const workflowNodeTypeEnum = z.enum([
   'branch',
   'http',
   'webhook',
+  'wait',
 ]);
 
 export const workflowNodeSchema = z.object({
@@ -73,7 +74,7 @@ export const workflowEdgeSchema = z.object({
   id: z.string().trim().min(1).max(64),
   source: z.string().trim().min(1).max(64),
   target: z.string().trim().min(1).max(64),
-  condition: z.enum(['default', 'true', 'false', 'matched', 'fallback']).default('default'),
+  condition: z.enum(['default', 'true', 'false', 'matched', 'fallback', 'timeout']).default('default'),
 });
 
 export const workflowGraphSchema = z

@@ -27,6 +27,7 @@ import { enqueueMetaWebhookEventJob } from '../../queues';
 import { realtimeEmitter } from '../../realtime/socket';
 import { upsertSharedLeadSafe } from '../leads/sharedLead.utils';
 import { upsertMetaTemplatesForCustomer } from '../templates/templates.service';
+import { pauseAutomationsUsingTemplate } from '../automations/templatePause';
 
 export interface InboundMessageHookPayload {
   customerId: string;
@@ -92,7 +93,7 @@ interface MetaWhatsAppRawMessage {
   sticker?: { id?: string; mime_type?: string };
   location?: { latitude?: number; longitude?: number; name?: string; address?: string };
   reaction?: { message_id?: string; emoji?: string };
-  interactive?: { type?: string; button_reply?: { title?: string }; list_reply?: { title?: string } };
+  interactive?: { type?: string; button_reply?: { id?: string; title?: string }; list_reply?: { id?: string; title?: string } };
   contacts?: Array<{ name?: { formatted_name?: string } }>;
   referral?: {
     source_url?: string;
@@ -460,6 +461,13 @@ export class WebhooksService {
 
   private onInboundMessage?: (payload: InboundMessageHookPayload) => Promise<void>;
   private onInboundTelegramMessage?: (payload: InboundTelegramMessageHookPayload) => Promise<void>;
+  private onInboundWorkflow?: (payload: {
+    customerId: string;
+    phone: string;
+    text: string;
+    buttonPayload?: string;
+    optOut?: boolean;
+  }) => Promise<boolean>;
   private onInboundReply?: (payload: {
     customerId: string;
     phone: string;
@@ -496,6 +504,11 @@ export class WebhooksService {
 
   setTelegramCommandHandler(handler: (request: TelegramCommandRequest) => Promise<void>): void {
     this.onTelegramCommand = handler;
+  }
+
+  /** Resolves true when a workflow answers the message, so the AI is not asked to. */
+  setInboundWorkflowHandler(handler: NonNullable<WebhooksService['onInboundWorkflow']>): void {
+    this.onInboundWorkflow = handler;
   }
 
   setInboundReplyHandler(
@@ -1490,6 +1503,19 @@ export class WebhooksService {
               );
             }
 
+            const button = msg.interactive?.button_reply ?? msg.interactive?.list_reply;
+            const replyText = msg.text?.body ?? msg.button?.text ?? button?.title;
+            const workflowHeld =
+              this.onInboundWorkflow && fromPhone && replyText
+                ? this.onInboundWorkflow({
+                    customerId: channelAccount.customerId,
+                    phone: fromPhone,
+                    text: replyText,
+                    buttonPayload: msg.button?.payload ?? button?.id,
+                    optOut: isOptOut,
+                  }).catch(() => false)
+                : null;
+
             if (this.onInboundReply && !isOptOut && fromPhone) {
               await this.onInboundReply({
                 customerId: channelAccount.customerId,
@@ -1506,15 +1532,18 @@ export class WebhooksService {
               msg.type === 'text' &&
               Boolean(msg.text?.body)
             ) {
-              this.onInboundMessage({
-                customerId: channelAccount.customerId,
-                conversationId: conversation.id,
-                fromPhone: contactId,
-                bodyText,
-                messageType: msg.type,
-                aiPaused: Boolean((conversation as { aiPaused?: boolean }).aiPaused),
-                optedOut: Boolean((conversation as { optedOut?: boolean }).optedOut),
-              }).catch(() => {});
+              const askAi = () =>
+                void this.onInboundMessage!({
+                  customerId: channelAccount.customerId,
+                  conversationId: conversation.id,
+                  fromPhone: contactId,
+                  bodyText,
+                  messageType: 'text',
+                  aiPaused: Boolean((conversation as { aiPaused?: boolean }).aiPaused),
+                  optedOut: Boolean((conversation as { optedOut?: boolean }).optedOut),
+                }).catch(() => {});
+              if (workflowHeld) void workflowHeld.then((held) => (held ? undefined : askAi()));
+              else askAi();
             }
 
             processedMessages += 1;
@@ -1791,38 +1820,6 @@ export class WebhooksService {
     return null;
   }
 
-  private async pauseAutomationsForTemplate(
-    prisma: PrismaClient,
-    customerId: string,
-    templateId: string
-  ): Promise<number> {
-    if (
-      typeof (prisma as unknown as { automation?: { updateMany?: unknown } }).automation
-        ?.updateMany !== 'function'
-    ) {
-      return 0;
-    }
-    const res = await prisma.automation.updateMany({
-      where: {
-        customerId,
-        templateId,
-        status: 'Active',
-        deletedAt: null,
-      },
-      data: {
-        status: 'Paused',
-      },
-    });
-    if (res.count > 0) {
-      realtimeEmitter.emitToTenant(customerId, 'automation:updated', {
-        templateId,
-        status: 'Paused',
-        pausedCount: res.count,
-      });
-    }
-    return res.count;
-  }
-
   private async notifyTemplateAdmin(
     prisma: PrismaClient,
     customerId: string,
@@ -1989,7 +1986,16 @@ export class WebhooksService {
       });
 
       const pausedCount = mapped.shouldPauseAutomations
-        ? await this.pauseAutomationsForTemplate(prisma, account.customerId, template.id)
+        ? await pauseAutomationsUsingTemplate(
+            prisma,
+            account.customerId,
+            template,
+            eventName === 'PAUSED'
+              ? 'was paused by Meta'
+              : eventName === 'REJECTED'
+                ? 'was rejected by Meta'
+                : 'was disabled or removed by Meta'
+          )
         : 0;
 
       if (mapped.shouldPauseAutomations) {
@@ -2039,7 +2045,12 @@ export class WebhooksService {
     });
 
     const pausedCount = categoryChanged
-      ? await this.pauseAutomationsForTemplate(prisma, account.customerId, template.id)
+      ? await pauseAutomationsUsingTemplate(
+          prisma,
+          account.customerId,
+          template,
+          `was recategorised by Meta from ${prevCategory} to ${nextCategory}`
+        )
       : 0;
 
     if (categoryChanged) {

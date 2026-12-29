@@ -68,6 +68,8 @@ function createMockPrisma() {
         campaignRecipients.push(...data);
         return { count: data.length };
       },
+      count: async ({ where }: { where: { campaignId: string } }) =>
+        campaignRecipients.filter((r) => r.campaignId === where.campaignId).length,
     },
     audienceGroup: {
       findMany: async () => audienceGroups.map((g) => ({ ...g, _count: { contacts: audienceContacts.length } })),

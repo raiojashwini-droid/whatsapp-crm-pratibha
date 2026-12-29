@@ -11,7 +11,7 @@ const matches = (row: Row, where: Row) =>
     value && typeof value === 'object' ? true : row[key] === value
   );
 
-function setup(send: () => Promise<Row>, options: { consent?: string; optedOut?: boolean; jobs?: Row[] } = {}) {
+function setup(send: () => Promise<Row>, options: { consent?: string; optedOut?: boolean; jobs?: Row[] } = {}, dateOfBirth = new Date('1990-03-10T00:00:00Z')) {
   const executions: Row[] = [];
   const jobs: Row[] = options.jobs ?? [];
   const rule = { id: 'r1', customerId: 'c1', name: 'Wish', type: 'birthday', status: 'Active', template: null };
@@ -20,7 +20,7 @@ function setup(send: () => Promise<Row>, options: { consent?: string; optedOut?:
     customerId: 'c1',
     name: 'Asha',
     phone: '+919876500001',
-    dateOfBirth: new Date('1990-03-10T00:00:00Z'),
+    dateOfBirth,
     consentStatus: options.consent ?? 'Opted_In',
   };
   const prisma = {
@@ -82,6 +82,26 @@ describe('automation poller retries', () => {
     expect(sendDirectMessage).toHaveBeenCalledTimes(3);
     expect(count(executions, 'Failed')).toBe(3);
     expect(executions).toHaveLength(3);
+  });
+
+  it('does not send a permanently refused message again', async () => {
+    const { service, executions, sendDirectMessage } = setup(async () => ({
+      ok: false,
+      retryable: false,
+      errorReason: 'Recipient is not on WhatsApp',
+    }));
+    await poll(service, '10:00', 300);
+    expect(sendDirectMessage).toHaveBeenCalledTimes(1);
+    expect(executions[0]!.reason).toBe('Recipient is not on WhatsApp (not retried)');
+  });
+
+  it('wishes a 29 February birthday on 28 February in a common year only', async () => {
+    const { service, sendDirectMessage } = setup(ok, {}, new Date('1992-02-29T00:00:00Z'));
+    const at = (day: string) => service.processDueScheduledJobs(new Date(`${day}T10:00:00+05:30`));
+    await at('2028-02-28');
+    expect(sendDirectMessage).not.toHaveBeenCalled();
+    await at('2027-02-28');
+    expect(sendDirectMessage).toHaveBeenCalledTimes(1);
   });
 
   it('counts a thrown send as a failed attempt', async () => {

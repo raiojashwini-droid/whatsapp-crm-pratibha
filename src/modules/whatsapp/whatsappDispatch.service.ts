@@ -48,6 +48,8 @@ export interface SendDirectWhatsAppResult {
   walletDeducted?: number;
   /** Held until delivery is confirmed; not yet debited. */
   walletHeld?: number;
+  /** False when sending the same message again cannot succeed without someone fixing the cause. */
+  retryable?: boolean;
 }
 
 export interface DispatchQueuedOptions {
@@ -365,6 +367,7 @@ export class WhatsAppDispatchService {
     if (!normalizedPhone) {
       return {
         ok: false,
+        retryable: false,
         messageId: '',
         errorReason: 'Invalid recipient phone number',
       };
@@ -458,6 +461,7 @@ export class WhatsAppDispatchService {
       });
       return {
         ok: false,
+        retryable: false,
         messageId: msgRecord.id,
         errorReason: 'Contact has opted out (STOP)',
       };
@@ -470,7 +474,7 @@ export class WhatsAppDispatchService {
         where: { id: msgRecord.id },
         data: { status: 'failed', errorReason: reason },
       });
-      return { ok: false, messageId: msgRecord.id, errorReason: reason };
+      return { ok: false, retryable: false, messageId: msgRecord.id, errorReason: reason };
     }
 
     const admission = await this.quotaService.reserve(params.customerId, msgRecord.id);
@@ -485,6 +489,7 @@ export class WhatsAppDispatchService {
       });
       return {
         ok: false,
+        retryable: false,
         messageId: msgRecord.id,
         errorReason: reason,
         ...(admission.reason === 'QUOTA_EXHAUSTED' ? { errorCode: 'QUOTA_EXHAUSTED' as const } : {}),
@@ -513,6 +518,7 @@ export class WhatsAppDispatchService {
       });
       return {
         ok: false,
+        retryable: false,
         messageId: msgRecord.id,
         errorReason: reason,
         errorCode:
@@ -619,6 +625,7 @@ export class WhatsAppDispatchService {
     realtimeEmitter.emitToTenant(params.customerId, 'conversation:message', failed);
     return {
       ok: false,
+      retryable: isRetryableMetaError(lastErr),
       messageId: msgRecord.id,
       errorReason: reason,
       walletDeducted: 0,

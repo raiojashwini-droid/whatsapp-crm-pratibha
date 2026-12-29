@@ -37,6 +37,7 @@ import {
   type Recipe,
   type RecipeStep,
 } from './recipes';
+import { importCutoff, type ImportRecordType } from './importMarks';
 import {
   checkInvoice,
   checkPlan,
@@ -67,7 +68,40 @@ import {
   type TemplateSendResult,
   type TemplateValueMapping,
 } from '../templates/templateSend';
+import {
+  contactKeyOf,
+  graphOf,
+  interpolate,
+  isLiveWorkflow,
+  triggerEventOf,
+  WorkflowEngine, type ExecuteParams, type SendOutcome,
+  type StepContext,
+  type InboundReply,
+  type HttpOutcome,
+} from './workflowEngine';
+import { newWebhookToken, receiveWorkflowWebhook } from './inboundWebhook';
 import type { TelegramDispatchService } from '../campaigns/telegramDispatch.service';
+
+const hasWorkflow = (conditions: unknown): boolean =>
+  Boolean(conditions && typeof conditions === 'object' && 'workflowGraph' in conditions);
+
+/** Top-level plain values of a JSON answer, as `response_<name>` for later steps. */
+function responseValues(status: number, body: Buffer): Record<string, string> {
+  const values: Record<string, string> = { response_status: String(status) };
+  try {
+    const parsed: unknown = JSON.parse(body.toString('utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [key, value] of Object.entries(parsed).slice(0, 20)) {
+        if (/^[A-Za-z0-9_]{1,40}$/.test(key) && ['string', 'number', 'boolean'].includes(typeof value)) {
+          values[`response_${key}`] = String(value).slice(0, 500);
+        }
+      }
+    }
+  } catch {
+    // Not JSON: only the status is available.
+  }
+  return values;
+}
 
 export interface AutomationActorContext {
   userId: string;
@@ -453,6 +487,10 @@ const MAX_SEND_ATTEMPTS = 3;
 const SEND_RETRY_GAP_MS = 60 * 60 * 1000;
 /** Left on an attempt whose outcome was never recorded; it is not retried, so it cannot send twice. */
 const SEND_STARTED = 'Send started, result not recorded';
+/** Ends the logged reason of a permanent failure, which the minute poller must not send again. */
+const NOT_RETRIED = ' (not retried)';
+const loggedFailure = (reason: string, permanent: boolean): string =>
+  permanent ? reason.slice(0, 255 - NOT_RETRIED.length) + NOT_RETRIED : reason.slice(0, 255);
 const TELEGRAM_UNCONFIRMED = 'Telegram delivery not confirmed; not retried';
 
 const isTelegramRule = (rule: { conditions?: unknown }) =>
@@ -481,9 +519,26 @@ const TELEGRAM_CONTACTS: Prisma.ContactWhereInput = {
 
 type CustomRecipe = Extract<Recipe, { kind: 'custom' }>;
 
+/** Which record a custom reminder is about, for the client-pull cutoff. */
+function importMarkOf(
+  field: { source: string; key: string },
+  record: { id: string; contactId?: string | null }
+): Candidate['mark'] {
+  if (field.source !== 'own') {
+    if (field.key === 'invoice_due') return { type: 'invoice', id: record.id, dated: true };
+    if (field.key === 'appointment_date') return { type: 'appointment', id: record.id, dated: true };
+    if (field.key === 'plan_expiry') return { type: 'membership', id: record.id, dated: true };
+    if (field.key === 'plan_start') return { type: 'membership', id: record.id, dated: false };
+  }
+  // Birthdays, "customer since" and own dates belong to the contact and return every year.
+  return { type: 'contact', id: record.contactId ?? record.id, dated: false };
+}
+
 interface Candidate {
   id: string;
   date: Date;
+  /** The record a client pull may have marked; `dated` when its date passing makes it past due. */
+  mark: { type: ImportRecordType; id: string; dated: boolean };
   step: RecipeStep;
   check: () => Promise<RecordCheck>;
 }
@@ -634,6 +689,8 @@ export class AutomationsService {
       templateId = null;
     }
 
+    conditions = this.workflowConditions(conditions, null, status);
+
     const created = await prisma.automation.create({
       data: {
         customerId,
@@ -705,6 +762,14 @@ export class AutomationsService {
     const recipeConditions = await this.prepareRecipeUpdate(existing, dto);
     if (recipeConditions) conditions = recipeConditions;
 
+    // Switching on a saved workflow writes its mark even when nothing else in it changed.
+    const switchingOn =
+      dto.conditions === undefined && dto.status === 'Active' && hasWorkflow(existing.conditions);
+    if (switchingOn) conditions = existing.conditions;
+    if (!recipeConditions) {
+      conditions = this.workflowConditions(conditions, existing.conditions, dto.status);
+    }
+
     const updated = await prisma.automation.update({
       where: { id },
       data: {
@@ -716,7 +781,7 @@ export class AutomationsService {
         ...(dto.quietHours !== undefined
           ? { quietHours: dto.quietHours as Prisma.InputJsonValue }
           : {}),
-        ...(dto.conditions !== undefined || recipeConditions
+        ...(dto.conditions !== undefined || recipeConditions || switchingOn
           ? { conditions: conditions as Prisma.InputJsonValue }
           : {}),
         ...(dto.audienceConfig !== undefined
@@ -729,9 +794,57 @@ export class AutomationsService {
           ? { schedule: dto.schedule as Prisma.InputJsonValue }
           : {}),
         ...(dto.status !== undefined ? { status: dto.status } : {}),
+        // The reason for a template pause goes once the user switches the rule on again.
+        ...(dto.status === 'Active' && (existing.stats as Prisma.JsonObject | null)?.pauseReason
+          ? { stats: { ...(existing.stats as Prisma.JsonObject), pauseReason: null } }
+          : {}),
       },
     });
+    if (dto.status && dto.status !== 'Active') {
+      await this.workflows.cancelForAutomation(id, 'Workflow paused').catch(() => {});
+    }
     return maskWorkflowSecrets(updated);
+  }
+
+  /**
+   * Only the server marks a workflow as switched on: saving it Active does. Workflows saved
+   * before they could start on their own have no mark, and stay off until re-enabled.
+   */
+  private workflowConditions(conditions: unknown, previous: unknown, status?: string): unknown {
+    const next = conditions as Record<string, unknown> | null | undefined;
+    if (!next || typeof next !== 'object' || !('workflowGraph' in next)) return conditions;
+    const { workflowLive: _live, webhookTokenHash: _token, hasWebhookToken: _has, ...rest } = next;
+    const old = (previous ?? {}) as Record<string, unknown>;
+    const live =
+      old.workflowLive ?? (status === 'Active' ? { since: new Date().toISOString() } : undefined);
+    return {
+      ...rest,
+      ...(live ? { workflowLive: live } : {}),
+      ...(old.webhookTokenHash ? { webhookTokenHash: old.webhookTokenHash } : {}),
+    };
+  }
+
+  /** A new secret for the workflow's incoming webhook. Any earlier one stops working. */
+  async createWebhookToken(id: string, actor: AutomationActorContext) {
+    const automation = await this.findScopedAutomation(id, actor);
+    if (!hasWorkflow(automation.conditions)) {
+      throw new BadRequestError('This automation does not contain a visual workflowGraph');
+    }
+    const { token, hash } = newWebhookToken();
+    await this.getPrisma().automation.update({
+      where: { id },
+      data: {
+        conditions: {
+          ...(automation.conditions as Prisma.JsonObject),
+          webhookTokenHash: hash,
+        },
+      },
+    });
+    return { token, path: `/webhooks/workflows/${id}` };
+  }
+
+  receiveWebhook(automationId: string, token: string, body: unknown) {
+    return receiveWorkflowWebhook(this.getPrisma(), this.workflows, { automationId, token, body });
   }
 
   async softDelete(id: string, actor: AutomationActorContext) {
@@ -741,40 +854,7 @@ export class AutomationsService {
       where: { id },
       data: { deletedAt: new Date() },
     });
-  }
-
-  private interpolateTemplate(text: string, vars: Record<string, string>): string {
-    return text.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, key: string) => vars[key] ?? '');
-  }
-
-  private evaluateFilterNode(node: WorkflowNode, vars: Record<string, string>): boolean {
-    const cfg = node.config || {};
-    const field = String(cfg.field || 'phone');
-    const operator = String(cfg.operator || 'exists');
-    const expected = String(cfg.value || '');
-    const actual = vars[field] ?? '';
-
-    if (operator === 'equals') return actual.toLowerCase() === expected.toLowerCase();
-    if (operator === 'not_equals') return actual.toLowerCase() !== expected.toLowerCase();
-    if (operator === 'contains') return actual.toLowerCase().includes(expected.toLowerCase());
-    return actual.trim().length > 0;
-  }
-
-  private evaluateBranchNode(
-    node: WorkflowNode,
-    replyText: string,
-    buttonPayload: string
-  ): boolean {
-    const cfg = node.config || {};
-    const rawKeywords = Array.isArray(cfg.keywords)
-      ? cfg.keywords.map((k) => String(k).trim().toLowerCase()).filter(Boolean)
-      : String(cfg.keywords || '')
-          .split(',')
-          .map((k) => k.trim().toLowerCase())
-          .filter(Boolean);
-    const candidate = (buttonPayload || replyText || '').trim().toLowerCase();
-    if (!candidate || rawKeywords.length === 0) return false;
-    return rawKeywords.some((kw) => candidate === kw || candidate.includes(kw));
+    await this.workflows.cancelForAutomation(id, 'Workflow deleted').catch(() => {});
   }
 
   /**
@@ -788,7 +868,8 @@ export class AutomationsService {
     recipientName: string;
     phone: string;
     isTest: boolean;
-  }): Promise<{ ok: boolean; detail: string }> {
+    idempotencyKey?: string;
+  }): Promise<HttpOutcome> {
     const { node, vars } = params;
     const config = node.config || {};
     const restricted = { ok: false, detail: 'Invalid or restricted HTTP/Webhook URL' };
@@ -810,18 +891,25 @@ export class AutomationsService {
       return { ok: true, detail: `Test: ${target} not called` };
     }
 
-    const bodyRaw = this.interpolateTemplate(
-      String(
-        config.bodyTemplate ||
-          JSON.stringify({
-            automationId: params.automationId,
-            name: params.recipientName,
-            phone: params.phone,
-          })
-      ),
-      vars
+    const bodyTemplate = String(
+      config.bodyTemplate ||
+        JSON.stringify({
+          automationId: params.automationId,
+          name: params.recipientName,
+          phone: params.phone,
+        })
+    );
+    // Values that came from a contact or another system must not break the JSON they land in.
+    const bodyRaw = interpolate(
+      bodyTemplate,
+      /^\s*[[{]/.test(bodyTemplate)
+        ? Object.fromEntries(
+            Object.entries(vars).map(([key, value]) => [key, JSON.stringify(String(value)).slice(1, -1)])
+          )
+        : vars
     );
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (params.idempotencyKey) headers['X-WCRM-Idempotency-Key'] = params.idempotencyKey;
 
     let secret = '';
     let authValue = '';
@@ -859,7 +947,7 @@ export class AutomationsService {
     }
 
     try {
-      const { status } = await safePublicRequest(url.toString(), {
+      const { status, body } = await safePublicRequest(url.toString(), {
         method,
         headers,
         body: method === 'GET' ? undefined : bodyRaw,
@@ -870,285 +958,119 @@ export class AutomationsService {
       if (status >= 300 && status < 400) {
         return { ok: false, detail: `Unsafe HTTP redirect (${status}) blocked: ${target}` };
       }
-      return { ok: status >= 200 && status < 300, detail: `${target} -> ${status}` };
+      const ok = status >= 200 && status < 300;
+      return {
+        ok,
+        detail: `${target} -> ${status}`,
+        retryable: status === 429 || status >= 500,
+        ...(ok ? { values: responseValues(status, body) } : {}),
+      };
     } catch (err) {
       if (err instanceof UnsafeUrlError) return restricted;
-      return { ok: false, detail: `${target} failed: no response` };
+      return { ok: false, detail: `${target} failed: no response`, retryable: true };
     }
   }
 
-  async executeWorkflowGraph(params: {
-    automation: {
-      id: string;
-      customerId: string;
-      name: string;
-      templateId: string | null;
-      conditions: unknown;
-      variableMappings?: unknown;
-    };
-    graph: WorkflowGraph;
-    recipientName: string;
-    recipientPhone: string;
-    replyText?: string;
-    buttonPayload?: string;
-    variables?: Record<string, string>;
-    sequenceStartedAt?: string;
-    startNodeId?: string;
-    isTest: boolean;
-  }) {
+  private workflowEngine?: WorkflowEngine;
+
+  get workflows(): WorkflowEngine {
+    return (this.workflowEngine ??= new WorkflowEngine({
+      getPrisma: () => this.getPrisma(),
+      canSend: Boolean(this.whatsappDispatch),
+      send: (ctx) => this.sendWorkflowMessage(ctx),
+      http: (ctx) =>
+        this.runHttpNode({
+          node: ctx.node,
+          vars: ctx.vars,
+          automationId: ctx.automation.id,
+          recipientName: ctx.recipientName,
+          phone: ctx.phone,
+          isTest: ctx.isTest,
+          idempotencyKey: ctx.runId ? `${ctx.runId}:${ctx.node.id}` : undefined,
+        }),
+      quietUntil: async (automation, now) => {
+        const { quietHours, timeZone } = await this.resolveQuietWindow(
+          this.getPrisma(),
+          automation.customerId,
+          automation
+        );
+        return isWithinQuietHours(quietHours, now, timeZone)
+          ? computeNextQuietHoursEndUtc(quietHours, now, timeZone)
+          : null;
+      },
+    }));
+  }
+
+  /** True when a workflow is answering this message, so nothing else should. */
+  handleWorkflowReply(input: InboundReply): Promise<boolean> {
+    return this.workflows.handleReply(input);
+  }
+
+  executeWorkflowGraph(params: ExecuteParams) {
+    return this.workflows.execute(params);
+  }
+
+  private async withinReplyWindow(customerId: string, phone: string, now: Date): Promise<boolean> {
+    const digits = contactKeyOf(phone);
+    const conversation = await this.getPrisma().conversation?.findFirst?.({
+      where: { customerId, channel: 'WhatsApp', externalContactId: { in: [digits, `+${digits}`] } },
+      select: { lastInboundAt: true },
+    });
+    const last = conversation?.lastInboundAt;
+    return Boolean(last && now.getTime() - last.getTime() < 24 * 60 * 60_000);
+  }
+
+  private async sendWorkflowMessage(ctx: StepContext): Promise<SendOutcome> {
     const prisma = this.getPrisma();
-    const normalizedPhone = normalizePhoneE164(params.recipientPhone) || params.recipientPhone;
-    const vars: Record<string, string> = {
-      name: params.recipientName,
-      phone: normalizedPhone,
-      replyText: params.replyText ?? '',
-      buttonPayload: params.buttonPayload ?? '',
-      ...(params.variables ?? {}),
-    };
+    const { automation, node, vars, recipientName, phone } = ctx;
+    const done: SendOutcome = { status: 'sent', detail: `WhatsApp message dispatched to ${phone}` };
+    const failed = (detail: string): SendOutcome => ({ status: 'failed', detail });
+    const consent = await this.checkRecipientConsent(prisma, {
+      customerId: automation.customerId,
+      recipientPhone: phone,
+    });
+    if (!consent.allowed) return failed(consent.reason || 'Consent check blocked action');
+    if (!this.whatsappDispatch) return failed('WhatsApp sending is not available here');
 
-    const nodeMap = new Map(params.graph.nodes.map((n) => [n.id, n]));
-    let current: WorkflowNode | undefined = params.startNodeId
-      ? nodeMap.get(params.startNodeId)
-      : params.graph.nodes.find((n) => n.type === 'trigger');
-    const stepResults: Array<{
-      nodeId: string;
-      type: string;
-      label: string;
-      status: 'completed' | 'scheduled' | 'skipped' | 'failed';
-      detail: string;
-    }> = [];
-
-    let steps = 0;
-    let overallStatus: 'Success' | 'Failed' = 'Success';
-    let failureReason: string | null = null;
-
-    while (current && steps < 30) {
-      steps += 1;
-      let nextCondition: 'default' | 'true' | 'false' | 'matched' | 'fallback' = 'default';
-
-      if (current.type === 'trigger') {
-        stepResults.push({
-          nodeId: current.id,
-          type: current.type,
-          label: current.label,
-          status: 'completed',
-          detail: `Triggered for ${params.recipientName} (${normalizedPhone})`,
-        });
-      } else if (current.type === 'filter') {
-        const passed = this.evaluateFilterNode(current, vars);
-        nextCondition = passed ? 'true' : 'false';
-        stepResults.push({
-          nodeId: current.id,
-          type: current.type,
-          label: current.label,
-          status: 'completed',
-          detail: `Condition evaluated to ${passed}`,
-        });
-      } else if (current.type === 'branch') {
-        const matched = this.evaluateBranchNode(
-          current,
-          vars.replyText ?? '',
-          vars.buttonPayload ?? ''
-        );
-        nextCondition = matched ? 'matched' : 'fallback';
-        stepResults.push({
-          nodeId: current.id,
-          type: current.type,
-          label: current.label,
-          status: 'completed',
-          detail: matched ? 'Reply/button branch matched' : 'Routed to fallback branch',
-        });
-      } else if (current.type === 'delay') {
-        const delayMinutes = Number(current.config?.delayMinutes ?? 0);
-        const nextEdge =
-          params.graph.edges.find(
-            (e) => e.source === current!.id && e.condition === 'default'
-          ) ?? params.graph.edges.find((e) => e.source === current!.id);
-
-        if (!params.isTest && delayMinutes > 0 && nextEdge) {
-          await enqueueAutomationJob(
-            {
-              customerId: params.automation.customerId,
-              automationId: params.automation.id,
-              recipientPhone: normalizedPhone,
-              recipientName: params.recipientName,
-              workflowResumeNodeId: nextEdge.target,
-              sequenceStartedAt: params.sequenceStartedAt ?? new Date().toISOString(),
-              replyText: params.replyText,
-              buttonPayload: params.buttonPayload,
-              variables: params.variables,
-              isTest: false,
-            },
-            { delayMs: Math.round(delayMinutes * 60_000) }
-          );
-          stepResults.push({
-            nodeId: current.id,
-            type: current.type,
-            label: current.label,
-            status: 'scheduled',
-            detail: `Delayed ${delayMinutes} min; queued async resumption at ${nextEdge.target}`,
-          });
-          break;
-        }
-
-        stepResults.push({
-          nodeId: current.id,
-          type: current.type,
-          label: current.label,
-          status: 'completed',
-          detail: `Delay step (${delayMinutes} min)`,
-        });
-      } else if (current.type === 'action') {
-        const messageText = this.interpolateTemplate(
-          String(current.config?.message || `Hello ${params.recipientName}`),
-          vars
-        );
-        if (params.isTest) {
-          stepResults.push({
-            nodeId: current.id,
-            type: current.type,
-            label: current.label,
-            status: 'completed',
-            detail: `Test WhatsApp action prepared: "${messageText.slice(0, 80)}"`,
-          });
-        } else {
-          const consent = await this.checkRecipientConsent(prisma, {
-            customerId: params.automation.customerId,
-            recipientPhone: normalizedPhone,
-          });
-          if (!consent.allowed) {
-            overallStatus = 'Failed';
-            failureReason = consent.reason || 'Consent check blocked action';
-            stepResults.push({
-              nodeId: current.id,
-              type: current.type,
-              label: current.label,
-              status: 'failed',
-              detail: failureReason,
-            });
-            break;
-          }
-          if (this.whatsappDispatch) {
-            const templateId =
-              typeof current.config?.templateId === 'string' && current.config.templateId
-                ? current.config.templateId
-                : params.automation.templateId;
-            const template = templateId
-              ? await prisma.whatsAppTemplate.findFirst({
-                  where: { id: templateId, customerId: params.automation.customerId, deletedAt: null },
-                })
-              : null;
-
-            const variableMappings =
-              current.config?.variableMappings ?? params.automation.variableMappings;
-            const templateVars: Record<string, string> = {
-              name: params.recipientName,
-              phone: normalizedPhone,
-              ...Object.fromEntries(Object.entries(vars).map(([k, v]) => [k, String(v ?? '')])),
-            };
-            const bodyParameters = template
-              ? this.resolveTemplateParameters({
-                  variableMappings,
-                  templateBody: template.body,
-                  vars: templateVars,
-                })
-              : [];
-            const built: TemplateSendResult = template
-              ? this.buildTemplateComponents({
-                  template,
-                  bodyParameters,
-                  variableMappings,
-                  vars: templateVars,
-                })
-              : { ok: true, components: undefined };
-
-            const dispatchRes = !built.ok ? built : await this.whatsappDispatch.sendDirectMessage({
-              customerId: params.automation.customerId,
-              phone: normalizedPhone,
-              contactName: params.recipientName,
-              type: template ? 'template' : 'text',
-              body: template
-                ? renderTemplateText(
-                    template.body,
-                    Object.fromEntries(bodyParameters.map((v, i) => [String(i + 1), v]))
-                  )
-                : messageText,
-              templateName: template?.name,
-              templateLanguage: template?.language,
-              templateComponents: built.components,
-              pricingCategory: template?.category ?? 'Utility',
-              note: `Workflow: ${params.automation.name}`,
-            });
-            if (!dispatchRes.ok) {
-              overallStatus = 'Failed';
-              failureReason = dispatchRes.errorReason || 'WhatsApp dispatch failed';
-              stepResults.push({
-                nodeId: current.id,
-                type: current.type,
-                label: current.label,
-                status: 'failed',
-                detail: failureReason,
-              });
-              break;
-            }
-          }
-          stepResults.push({
-            nodeId: current.id,
-            type: current.type,
-            label: current.label,
-            status: 'completed',
-            detail: `WhatsApp message dispatched to ${normalizedPhone}`,
-          });
-        }
-      } else if (current.type === 'http' || current.type === 'webhook') {
-        const outcome = await this.runHttpNode({
-          node: current,
-          vars,
-          automationId: params.automation.id,
-          recipientName: params.recipientName,
-          phone: normalizedPhone,
-          isTest: params.isTest,
-        });
-        stepResults.push({
-          nodeId: current.id,
-          type: current.type,
-          label: current.label,
-          status: outcome.ok ? 'completed' : 'failed',
-          detail: outcome.detail,
-        });
-        if (!outcome.ok) {
-          overallStatus = 'Failed';
-          failureReason = outcome.detail;
-          break;
-        }
-      }
-
-      const nextEdge =
-        params.graph.edges.find(
-          (e) => e.source === current!.id && e.condition === nextCondition
-        ) ??
-        params.graph.edges.find(
-          (e) => e.source === current!.id && e.condition === 'default'
-        );
-      current = nextEdge ? nodeMap.get(nextEdge.target) : undefined;
+    const templateId =
+      typeof node.config?.templateId === 'string' && node.config.templateId
+        ? node.config.templateId
+        : automation.templateId;
+    const template = templateId
+      ? await prisma.whatsAppTemplate.findFirst({
+          where: { id: templateId, customerId: automation.customerId, deletedAt: null },
+        })
+      : null;
+    if (templateId && template?.status !== 'Approved') return failed('Template is not approved');
+    if (!template && !(await this.withinReplyWindow(automation.customerId, phone, ctx.now))) {
+      return failed('Outside the 24-hour window: an approved template is needed');
     }
 
-    const execRecord = await prisma.automationExecution.create({
-      data: {
-        customerId: params.automation.customerId,
-        automationId: params.automation.id,
-        recipientName: params.recipientName,
-        recipientPhone: normalizedPhone,
-        status: overallStatus,
-        reason: failureReason ?? `Workflow executed (${stepResults.length} step(s))`,
-        isTest: params.isTest,
-      },
-    });
+    const variableMappings = node.config?.variableMappings ?? automation.variableMappings;
+    const templateVars: Record<string, string> = { ...vars, name: recipientName, phone };
+    const bodyParameters = template
+      ? this.resolveTemplateParameters({ variableMappings, templateBody: template.body, vars: templateVars })
+      : [];
+    const built: TemplateSendResult = template
+      ? this.buildTemplateComponents({ template, bodyParameters, variableMappings, vars: templateVars })
+      : { ok: true, components: undefined };
+    if (!built.ok) return failed(built.errorReason || 'WhatsApp dispatch failed');
 
-    return {
-      ...execRecord,
-      stepResults,
-    };
+    const sent = await this.whatsappDispatch.sendDirectMessage({
+      customerId: automation.customerId,
+      phone,
+      contactName: recipientName,
+      type: template ? 'template' : 'text',
+      body: template
+        ? renderTemplateText(template.body, Object.fromEntries(bodyParameters.map((v, i) => [String(i + 1), v])))
+        : interpolate(String(node.config?.message || `Hello ${recipientName}`), vars),
+      templateName: template?.name,
+      templateLanguage: template?.language,
+      templateComponents: built.components,
+      pricingCategory: template?.category ?? 'Utility',
+      note: `Workflow: ${automation.name}`,
+    });
+    return sent.ok ? done : failed(sent.errorReason || 'WhatsApp dispatch failed');
   }
 
   async executeWorkflow(id: string, dto: ExecuteWorkflowDto, actor: AutomationActorContext) {
@@ -1165,7 +1087,7 @@ export class AutomationsService {
     }
 
     const graph = workflowGraphSchema.parse(rawGraph);
-    return this.executeWorkflowGraph({
+    return this.workflows.execute({
       automation,
       graph,
       recipientName: dto.recipientName,
@@ -1190,7 +1112,7 @@ export class AutomationsService {
 
     if (rawGraph) {
       const graph = workflowGraphSchema.parse(rawGraph);
-      return this.executeWorkflowGraph({
+      return this.workflows.execute({
         automation,
         graph,
         recipientName: dto.recipientName,
@@ -1231,7 +1153,7 @@ export class AutomationsService {
     return aliases.includes(rule.type);
   }
 
-  private async resolveTenantTimeZone(
+  async resolveTenantTimeZone(
     prisma: PrismaClient,
     customerId: string,
     preferredTz?: string | null
@@ -1518,7 +1440,12 @@ export class AutomationsService {
       const retryAfter = (params.now ?? new Date()).getTime() - retryGap;
       if (
         failures.length >= MAX_SEND_ATTEMPTS ||
-        failures.some((f) => f.reason === SEND_STARTED || f.executedAt.getTime() > retryAfter)
+        failures.some(
+          (f) =>
+            f.reason === SEND_STARTED ||
+            f.reason?.endsWith(NOT_RETRIED) ||
+            f.executedAt.getTime() > retryAfter
+        )
       ) {
         return { status: 'Skipped', reason: 'Retry limit reached or waiting to retry' };
       }
@@ -1775,7 +1702,9 @@ export class AutomationsService {
 
       if (!res.ok) {
         execStatus = 'Failed';
-        execReason = (res.errorReason || 'WhatsApp dispatch failed').slice(0, 255);
+        // A template that cannot be filled (!built.ok) fails the same way every time.
+        const permanent = !built.ok || ('retryable' in res && res.retryable === false);
+        execReason = loggedFailure(res.errorReason || 'WhatsApp dispatch failed', polled && permanent);
       } else if ('messageId' in res && res.messageId) {
         await this.options.writeBack?.link(params.customerId, res.messageId, {
           appointmentId: params.appointmentId,
@@ -1920,7 +1849,7 @@ export class AutomationsService {
       ? 'Telegram message dispatched'
       : 'unconfirmed' in result && result.unconfirmed
         ? TELEGRAM_UNCONFIRMED
-        : result.errorReason.slice(0, 255);
+        : loggedFailure(result.errorReason, polled && 'retryable' in result && result.retryable === false);
     await prisma.automationExecution.update({
       where: { id: attempt.id },
       data: { status, reason },
@@ -1997,7 +1926,14 @@ export class AutomationsService {
       },
     });
 
-    const matching = activeRules.filter((rule) => this.matchesEvent(rule, input.eventType));
+    // Visual workflows run their own graph, and only once switched on.
+    const matching = activeRules.filter(
+      (rule) => !hasWorkflow(rule.conditions) && this.matchesEvent(rule, input.eventType)
+    );
+    const flows = activeRules.filter((rule) => {
+      const graph = isLiveWorkflow(rule) ? graphOf(rule.conditions) : null;
+      return Boolean(graph) && triggerEventOf(graph!) === input.eventType;
+    });
     let executed = 0;
     let skipped = 0;
     let failed = 0;
@@ -2031,8 +1967,28 @@ export class AutomationsService {
       } else failed += 1;
     }
 
+    for (const flow of flows) {
+      try {
+        const result = await this.workflows.start({
+          automation: flow,
+          eventType: input.eventType,
+          recipientName: input.recipientName,
+          recipientPhone: input.recipientPhone,
+          variables: input.variables,
+          recordKey: input.duplicateKey,
+          immediate: URGENT_TRANSACTIONAL_EVENTS.has(input.eventType),
+          now: input.now,
+        });
+        if (result.status === 'skipped') skipped += 1;
+        else if (result.status === 'failed') failed += 1;
+        else executed += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+
     return {
-      matchedRules: matching.length,
+      matchedRules: matching.length + flows.length,
       executed,
       skipped,
       failed,
@@ -2299,6 +2255,72 @@ export class AutomationsService {
     return { cancelledPrevious };
   }
 
+  /** Queued messages follow an invoice's balance: stopped when nothing is owed. Sends nothing. */
+  async syncQueuedPaymentJobs(params: {
+    customerId: string;
+    invoiceId: string;
+    currency: string;
+    outstanding: number;
+  }): Promise<void> {
+    const prisma = this.getPrisma();
+    if (
+      typeof (prisma as unknown as { scheduledAutomationJob?: unknown }).scheduledAutomationJob !==
+      'object'
+    ) {
+      return;
+    }
+    const queued = {
+      customerId: params.customerId,
+      invoiceId: params.invoiceId,
+      status: 'Pending',
+    };
+    if (params.outstanding <= 0) {
+      await prisma.scheduledAutomationJob.updateMany({
+        where: queued,
+        data: { status: 'Cancelled', cancelReason: 'Payment received' },
+      });
+      return;
+    }
+    // Part payment: reminders stay queued and quote the balance, not the old amount.
+    const jobs = await prisma.scheduledAutomationJob.findMany({ where: queued });
+    for (const job of jobs) {
+      const payload = (job.payload ?? {}) as Prisma.JsonObject;
+      if (job.eventType === 'payment.received' || !payload.amount) continue;
+      await prisma.scheduledAutomationJob.update({
+        where: { id: job.id },
+        data: {
+          payload: { ...payload, amount: `${params.currency} ${params.outstanding.toFixed(2)}` },
+        },
+      });
+    }
+  }
+
+  /**
+   * An appointment as a client pull left it: reminders are queued, moved or cancelled to match.
+   * No booking, reschedule or cancellation message is sent.
+   */
+  async syncImportedAppointment(
+    appointment: AppointmentReminderTarget,
+    moved: boolean,
+    now: Date
+  ): Promise<void> {
+    const { customerId, id } = appointment;
+    if (['Cancelled', 'Completed', 'Missed'].includes(String(appointment.status))) {
+      await this.cancelAppointmentReminders(customerId, id, `Appointment ${String(appointment.status).toLowerCase()}`);
+      return;
+    }
+    if (moved) {
+      await this.cancelAppointmentReminders(customerId, id, 'Appointment rescheduled');
+    } else {
+      const queued = await this.getPrisma().scheduledAutomationJob.findFirst({
+        where: { customerId, appointmentId: id },
+        select: { id: true },
+      });
+      if (queued) return;
+    }
+    await this.scheduleAppointmentReminders(appointment, { now });
+  }
+
   async handlePaymentEvent(params: {
     customerId: string;
     invoiceId: string;
@@ -2309,25 +2331,13 @@ export class AutomationsService {
     amount: number;
     currency: string;
     dueDate: Date;
+    /** Balance still owed after this event. Queued reminders stop only when it is zero. */
+    outstanding: number;
   }): Promise<void> {
     const prisma = this.getPrisma();
 
-    if (
-      params.eventType === 'payment.received' &&
-      typeof (prisma as unknown as { scheduledAutomationJob?: unknown }).scheduledAutomationJob ===
-        'object'
-    ) {
-      await prisma.scheduledAutomationJob.updateMany({
-        where: {
-          customerId: params.customerId,
-          invoiceId: params.invoiceId,
-          status: 'Pending',
-        },
-        data: {
-          status: 'Cancelled',
-          cancelReason: 'Payment received',
-        },
-      });
+    if (params.eventType === 'payment.received') {
+      await this.syncQueuedPaymentJobs(params);
     }
 
     await this.fireEventTrigger({
@@ -2348,58 +2358,8 @@ export class AutomationsService {
 
   async runAutomationJob(data: AutomationRunJobData): Promise<void> {
     const prisma = this.getPrisma();
-    if (data.workflowResumeNodeId) {
-      const automation = await prisma.automation.findFirst({
-        where: { id: data.automationId, customerId: data.customerId, deletedAt: null },
-      });
-      if (
-        automation &&
-        automation.conditions &&
-        typeof automation.conditions === 'object' &&
-        'workflowGraph' in automation.conditions
-      ) {
-        if (!data.isTest) {
-          const { quietHours, timeZone } = await this.resolveQuietWindow(
-            prisma,
-            data.customerId,
-            automation
-          );
-          const now = new Date();
-          if (isWithinQuietHours(quietHours, now, timeZone)) {
-            const resumeAt = computeNextQuietHoursEndUtc(quietHours, now, timeZone);
-            await enqueueAutomationJob(data, {
-              delayMs: Math.max(1000, resumeAt.getTime() - now.getTime()),
-            });
-            return;
-          }
-        }
-        const graph = workflowGraphSchema.parse(
-          (automation.conditions as { workflowGraph: unknown }).workflowGraph
-        );
-        // Only lead follow-ups stop on reply; reply-driven and appointment flows carry on.
-        const trigger = graph.nodes.find((n) => n.type === 'trigger');
-        if (
-          data.sequenceStartedAt &&
-          FOLLOW_UP_EVENT_TYPES.has(String(trigger?.config?.eventType ?? '')) &&
-          (await this.hasRepliedSince(data.customerId, data.recipientPhone, data.sequenceStartedAt))
-        ) {
-          return;
-        }
-        await this.executeWorkflowGraph({
-          sequenceStartedAt: data.sequenceStartedAt,
-          automation,
-          graph,
-          recipientName: data.recipientName,
-          recipientPhone: data.recipientPhone,
-          replyText: data.replyText,
-          buttonPayload: data.buttonPayload,
-          variables: data.variables,
-          startNodeId: data.workflowResumeNodeId,
-          isTest: Boolean(data.isTest),
-        });
-        return;
-      }
-    }
+    // Workflow delays now resume from the database. A job queued before that change is dropped.
+    if (data.workflowResumeNodeId) return;
 
     const res = await this.executeAutomationForRecipient({
       automationId: data.automationId,
@@ -2436,6 +2396,8 @@ export class AutomationsService {
     if (this.dueJobsRunning) return { processedJobs: 0, birthdaysTriggered: 0 };
     this.dueJobsRunning = true;
     try {
+      // A workflow problem must not stop reminders or birthdays.
+      await this.workflows.processDue(now).catch(() => 0);
       return await this.runDueScheduledJobs(now);
     } finally {
       this.dueJobsRunning = false;
@@ -2785,9 +2747,10 @@ export class AutomationsService {
           }
           const localNow = getLocalPartsInTimeZone(now, tenantTz);
           const dob = new Date(contact.dateOfBirth);
-          if (dob.getUTCMonth() + 1 !== localNow.month || dob.getUTCDate() !== localNow.day) {
+          if (!isBirthdayOn(dob, localNow)) {
             continue;
           }
+          if (await this.importedToday(contact.customerId, contact.id, localNow, tenantTz)) continue;
 
           const res = await this.fireEventTrigger({
             customerId: contact.customerId,
@@ -2969,7 +2932,8 @@ export class AutomationsService {
           }),
         async (contact) => {
           const dob = contact.dateOfBirth;
-          if (!dob || dob.getUTCMonth() + 1 !== today.month || dob.getUTCDate() !== today.day) return;
+          if (!dob || !isBirthdayOn(dob, today)) return;
+          if (await this.importedToday(rule.customerId, contact.id, today, zone)) return;
           await this.executeAutomationForRecipient({
             automationId: rule.id,
             customerId: rule.customerId,
@@ -3024,6 +2988,19 @@ export class AutomationsService {
         // One broken recipe must not stop the others; it is tried again on the next tick.
       }
     }
+  }
+
+  /** An old birthday rule has no send time, so a birthday on the day of import counts as past. */
+  private async importedToday(
+    customerId: string,
+    contactId: string,
+    today: { year: number; month: number; day: number },
+    timeZone: string
+  ): Promise<boolean> {
+    const cutoff = await importCutoff(this.getPrisma(), customerId, 'contact', contactId);
+    if (!cutoff) return false;
+    const local = getLocalPartsInTimeZone(cutoff, timeZone);
+    return local.year === today.year && local.month === today.month && local.day === today.day;
   }
 
   private isOldRuleFor(
@@ -3128,6 +3105,7 @@ export class AutomationsService {
           candidates.push({
             id: invoice.id,
             date: invoice.dueDate,
+            mark: { type: 'invoice', id: invoice.id, dated: true },
             step,
             check: () => this.checkFeeRecord(rule.customerId, invoice.id, offsetDays, target, needsOptIn),
           });
@@ -3140,13 +3118,14 @@ export class AutomationsService {
           candidates.push({
             id: plan.id,
             date: plan.expiryDate!,
+            mark: { type: 'membership', id: plan.id, dated: true },
             step,
             check: () => this.checkPlanRecord(rule.customerId, plan.id, target, needsOptIn),
           });
         }
       }
     }
-    await this.sendOnePerContact(context, candidates, window.dateKey);
+    await this.sendOnePerContact(context, candidates, window);
   }
 
   /** Today's workspace date once the send time has come, or null when nothing should go now. */
@@ -3163,6 +3142,8 @@ export class AutomationsService {
 
     const sinceLocal = getLocalPartsInTimeZone(since, timeZone);
     return {
+      due,
+      timeZone,
       todayDay: Date.UTC(today.year, today.month - 1, today.day),
       sinceDay: Date.UTC(sinceLocal.year, sinceLocal.month - 1, sinceLocal.day),
       dateKey: `${today.year}-${today.month}-${today.day}`,
@@ -3172,7 +3153,7 @@ export class AutomationsService {
   private async sendOnePerContact(
     context: RecipeContext,
     candidates: Candidate[],
-    dateKey: string
+    { dateKey, due, timeZone }: { dateKey: string; due: Date; timeZone: string }
   ): Promise<void> {
     const { rule, now } = context;
     // Oldest date first, so the most pressing record is the one that gets the day's message.
@@ -3181,6 +3162,13 @@ export class AutomationsService {
     const messaged = new Set<string>();
     for (const candidate of candidates) {
       try {
+        const { type, id, dated } = candidate.mark;
+        const cutoff = await importCutoff(this.getPrisma(), rule.customerId, type, id);
+        if (cutoff) {
+          const local = getLocalPartsInTimeZone(cutoff, timeZone);
+          const cutoffDay = Date.UTC(local.year, local.month - 1, local.day);
+          if (due < cutoff || (dated && dayOf(candidate.date) < cutoffDay)) continue;
+        }
         const found = await candidate.check();
         const phone = found.phone.replace(/\D/g, '');
         const skip = (reason: string) =>
@@ -3249,12 +3237,13 @@ export class AutomationsService {
         candidates.push({
           id: record.id,
           date,
+          mark: importMarkOf(recipe.dateField, record),
           step,
           check: () => this.checkCustomRecord(context, recipe, record.id, target, dateKey),
         });
       }
     });
-    await this.sendOnePerContact(context, candidates, dateKey);
+    await this.sendOnePerContact(context, candidates, window);
   }
 
   /** Every record holding the recipe's date, or just one of them when an id is given. */
@@ -3461,6 +3450,8 @@ export class AutomationsService {
         }),
       async (contact) => {
         if (!contact.dateOfBirth || !isBirthdayOn(new Date(contact.dateOfBirth), today)) return;
+        const cutoff = await importCutoff(this.getPrisma(), rule.customerId, 'contact', contact.id);
+        if (cutoff && due < cutoff) return;
         await this.executeAutomationForRecipient({
           automationId: rule.id,
           customerId: rule.customerId,
@@ -3503,12 +3494,14 @@ export class AutomationsService {
           zone
         );
         if (!at || at <= now) return;
+        const cutoff = await importCutoff(prisma, rule.customerId, 'appointment', appointment.id);
 
         for (const step of steps) {
           let key = `${rule.id}:recipe.${step.name}:${appointment.id}`;
           if (step.name === 'confirmation') {
             const bookedAt = appointment.createdAt;
-            if (bookedAt < since || now.getTime() - bookedAt.getTime() > CONFIRMATION_WINDOW_MS) {
+            // A pulled appointment was booked in the client's software, so it gets no confirmation.
+            if (cutoff || bookedAt < since || now.getTime() - bookedAt.getTime() > CONFIRMATION_WINDOW_MS) {
               continue;
             }
           } else {
@@ -3525,7 +3518,7 @@ export class AutomationsService {
                         PRE_QUIET_MARGIN_MS
                     );
             }
-            if (now < due || now > deadline || due < since) continue;
+            if (now < due || now > deadline || due < since || (cutoff && due < cutoff)) continue;
             key += `:${at.toISOString()}`;
           }
 

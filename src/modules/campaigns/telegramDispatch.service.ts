@@ -70,7 +70,7 @@ function sleep(ms: number): Promise<void> {
 /** `unconfirmed`: Telegram may have delivered it, so it must not be sent again. */
 export type TelegramRuleSendResult =
   | { ok: true }
-  | { ok: false; errorReason: string; unconfirmed?: boolean };
+  | { ok: false; errorReason: string; unconfirmed?: boolean; retryable?: boolean };
 
 export class TelegramDispatchService {
   private readonly claimLeaseMs: number;
@@ -646,7 +646,7 @@ export class TelegramDispatchService {
       where: { customerId, channel: 'Telegram', externalContactId: chatId },
       select: { id: true, channelAccountId: true, optedOut: true },
     });
-    if (!conv || conv.optedOut) return { ok: false, errorReason: 'Telegram chat is not subscribed' };
+    if (!conv || conv.optedOut) return { ok: false, retryable: false, errorReason: 'Telegram chat is not subscribed' };
     const account = await prisma.channelAccount.findFirst({
       where: {
         ...(conv.channelAccountId ? { id: conv.channelAccountId } : {}),
@@ -657,7 +657,7 @@ export class TelegramDispatchService {
       select: { id: true, botTokenEncrypted: true },
     });
     if (!account?.botTokenEncrypted) {
-      return { ok: false, errorReason: 'No connected Telegram bot for this workspace' };
+      return { ok: false, retryable: false, errorReason: 'No connected Telegram bot for this workspace' };
     }
     const botToken = decryptSecret(account.botTokenEncrypted, this.env);
     const redis =
@@ -698,10 +698,10 @@ export class TelegramDispatchService {
         }
         if (code === 403) {
           await this.markSubscriberBlocked(prisma, customerId, chatId, 'Blocked the bot');
-          return { ok: false, errorReason: 'The contact blocked the Telegram bot' };
+          return { ok: false, retryable: false, errorReason: 'The contact blocked the Telegram bot' };
         }
         if (known && code! < 500) {
-          return { ok: false, errorReason: 'Telegram refused the message' };
+          return { ok: false, retryable: false, errorReason: 'Telegram refused the message' };
         }
         return { ok: false, errorReason: 'Telegram delivery not confirmed', unconfirmed: true };
       }

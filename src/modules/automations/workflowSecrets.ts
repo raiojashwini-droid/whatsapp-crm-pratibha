@@ -82,8 +82,16 @@ export function protectWorkflowSecrets<T>(incoming: T, existing: unknown, env?: 
 
 /** Copy of an automation that is safe to return from the API. */
 export function maskWorkflowSecrets<T extends { conditions?: unknown }>(automation: T): T {
-  if (httpNodes(automation?.conditions).length === 0) return automation;
+  const hasToken = Boolean(
+    (automation?.conditions as { webhookTokenHash?: unknown } | null | undefined)?.webhookTokenHash
+  );
+  if (httpNodes(automation?.conditions).length === 0 && !hasToken) return automation;
   const copy = { ...automation, conditions: structuredClone(automation.conditions) };
+  if (hasToken) {
+    const conditions = copy.conditions as Record<string, unknown>;
+    delete conditions.webhookTokenHash;
+    conditions.hasWebhookToken = true;
+  }
   for (const node of httpNodes(copy.conditions)) {
     for (const key of SECRET_KEYS) {
       if (node.config?.[key]) node.config[key] = SECRET_MASK;

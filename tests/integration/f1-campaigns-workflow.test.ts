@@ -11,7 +11,7 @@ import { resetInMemoryRateLimiters } from '../../src/middleware/rateLimit';
 import { AutomationsService } from '../../src/modules/automations/automations.service';
 import { CampaignsService } from '../../src/modules/campaigns/campaigns.service';
 import type { WhatsAppDispatchService } from '../../src/modules/whatsapp/whatsappDispatch.service';
-import * as queues from '../../src/queues';
+import { memoryPrisma } from '../helpers/memoryPrisma';
 
 const testEnv = parseEnv({
   NODE_ENV: 'test',
@@ -129,6 +129,14 @@ function createF1MockPrisma() {
     },
     scheduledAutomationJob: {
       findFirst: async () => null,
+    },
+    workflowRun: memoryPrisma().prisma.workflowRun,
+    workflowStepSend: memoryPrisma().prisma.workflowStepSend,
+    conversation: {
+      // Messaged us just now, so free text is allowed.
+      // No reply since the run began.
+      findFirst: async ({ where }: { where: { lastInboundAt?: unknown } }) =>
+        where.lastInboundAt ? null : { id: 'conv1', optedOut: false, lastInboundAt: new Date() },
     },
   };
 
@@ -304,11 +312,10 @@ describe('Module F1: WA-4 Broadcasts & WA-6 Visual Workflow Builder', () => {
     expect(limited.status).toBe(429);
   });
 
-  it('WA-6: queues async delay node via BullMQ, resumes workflow from next node, and blocks SSRF DNS rebinding & redirects', async () => {
+  it('WA-6: saves a delay in the database, resumes workflow from next node, and blocks SSRF DNS rebinding & redirects', async () => {
     const dnsSpy = vi.spyOn(dns, 'lookup').mockResolvedValue([
       { address: '93.184.216.34', family: 4 },
     ] as never);
-    const enqueueSpy = vi.spyOn(queues, 'enqueueAutomationJob').mockResolvedValue({ queued: true, delayed: true });
 
     const workflowGraph = {
       version: 1,
@@ -343,7 +350,7 @@ describe('Module F1: WA-4 Broadcasts & WA-6 Visual Workflow Builder', () => {
     expect(createRes.status).toBe(201);
     const autoId = createRes.body.data.id as string;
 
-    // 1. Live execution pauses at delay node and enqueues BullMQ delayed resume job
+    // 1. Live execution pauses at the delay node and saves the run
     const execRes = await request(app)
       .post(`/api/v1/automations/${autoId}/execute`)
       .set('Authorization', `Bearer ${adminToken}`)
@@ -358,25 +365,12 @@ describe('Module F1: WA-4 Broadcasts & WA-6 Visual Workflow Builder', () => {
     expect(execRes.body.data.status).toBe('Success');
     expect(execRes.body.data.stepResults).toHaveLength(3);
     expect(execRes.body.data.stepResults[2].status).toBe('scheduled');
-    expect(enqueueSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        automationId: autoId,
-        workflowResumeNodeId: 'n-branch',
-      }),
-      { delayMs: 300_000 }
-    );
     expect(mockDispatch.sendDirectMessage).not.toHaveBeenCalled();
 
-    // 2. Worker resumes from n-branch and completes action + webhook
-    await automationsService.runAutomationJob({
-      customerId: UUID_CUST_1,
-      automationId: autoId,
-      recipientName: 'VIP User 1',
-      recipientPhone: '+919876500001',
-      replyText: 'Yes, please confirm',
-      workflowResumeNodeId: 'n-branch',
-      isTest: false,
-    });
+    // 2. The minute poller resumes it once the delay is over, not before
+    await automationsService.workflows.processDue(new Date(Date.now() + 60_000));
+    expect(mockDispatch.sendDirectMessage).not.toHaveBeenCalled();
+    await automationsService.workflows.processDue(new Date(Date.now() + 360_000));
     expect(mockDispatch.sendDirectMessage).toHaveBeenCalledTimes(1);
     expect(transport).toHaveBeenCalledTimes(1);
 

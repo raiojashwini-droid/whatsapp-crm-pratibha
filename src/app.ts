@@ -21,6 +21,7 @@ import type { GoogleService } from './modules/google/google.service';
 import type { IngestService } from './modules/ingest/ingest.service';
 import type { ExternalContactsService } from './modules/external-contacts/externalContacts.service';
 import type { IntegrationsService } from './modules/integrations/integrations.service';
+import type { ClientPullService } from './modules/integrations/clientPull.service';
 import type { LeadsService } from './modules/leads/leads.service';
 import type { NotificationsService } from './modules/notifications/notifications.service';
 import type { PaymentsService } from './modules/payments/payments.service';
@@ -59,6 +60,7 @@ export interface CreateAppOptions {
   reportsService?: ReportsService;
   aiAgentService?: AiAgentService;
   integrationsService?: IntegrationsService;
+  clientPullService?: ClientPullService;
   googleService?: GoogleService;
   ingestService?: IngestService;
   externalContactsService?: ExternalContactsService;
@@ -144,6 +146,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
       reportsService: options.reportsService,
       aiAgentService: options.aiAgentService,
       integrationsService: options.integrationsService,
+      clientPullService: options.clientPullService,
       googleService: options.googleService,
       ingestService: options.ingestService,
       externalContactsService: options.externalContactsService,
