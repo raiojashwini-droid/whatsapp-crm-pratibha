@@ -20,7 +20,7 @@ import type {
   WalletWebhookDto,
 } from './wallet.dto';
 import { createLogger } from '../../config/logger';
-import { HISTORY_FILTER, ledgerEntryType } from './ledgerEntry';
+import { HISTORY_FILTER, REFUND_PAYOUT_METHOD, ledgerEntryType } from './ledgerEntry';
 import { rearmLowBalanceAlert } from './walletAlerts';
 import { currencyOf, resolveRate } from '../rates/rateCard';
 import { currencySymbol, formatMoney } from '../../common/constants/currency';
@@ -196,6 +196,7 @@ export class WalletService {
     let totalRecharged = 0;
     let totalRefunds = 0;
     let totalDeductions = 0;
+    let totalRefundedOut = 0;
     let billedMessages = 0;
     let completedTopupsCount = 0;
     const categoryTotals = new Map<string, { quantity: number; totalCost: number }>();
@@ -209,12 +210,15 @@ export class WalletService {
           category: true,
           quantity: true,
           amount: true,
+          paymentMethod: true,
         },
       });
       for (const row of ledgerRows) {
         const amt = Number(row.amount ?? 0);
         const qty = Number(row.quantity ?? 1);
-        if (row.type === 'Recharge') {
+        if (row.paymentMethod === REFUND_PAYOUT_METHOD) {
+          totalRefundedOut += row.type === 'Credit' ? -amt : amt;
+        } else if (row.type === 'Recharge') {
           totalRecharged += amt;
           completedTopupsCount += 1;
         } else if (row.type === 'Credit') {
@@ -245,6 +249,7 @@ export class WalletService {
       totalRecharged: Number(totalRecharged.toFixed(4)),
       totalRefunds: Number(totalRefunds.toFixed(4)),
       totalDeductions: Number(totalDeductions.toFixed(4)),
+      totalRefundedOut: Number(totalRefundedOut.toFixed(4)),
       billedMessages,
       completedTopupsCount,
       monthlySpend: Number(customer.monthlySpend),
@@ -420,12 +425,15 @@ export class WalletService {
     let totalRecharged = 0;
     let totalDeductions = 0;
     let totalRefunds = 0;
+    let totalRefundedOut = 0;
 
     const entries = inRangeRows.map((row) => {
       const amount = Number(row.amount);
       const balanceAfter = Number(row.balanceAfter);
       if (row.status === 'Success') {
-        if (row.type === 'Recharge') totalRecharged += amount;
+        if (row.paymentMethod === REFUND_PAYOUT_METHOD) {
+          totalRefundedOut += row.type === 'Credit' ? -amount : amount;
+        } else if (row.type === 'Recharge') totalRecharged += amount;
         else if (row.type === 'Credit') totalRefunds += amount;
         else if (row.type === 'Deduction' || row.type === 'Debit') totalDeductions += amount;
       }
@@ -455,6 +463,7 @@ export class WalletService {
       totalRecharged: Number(totalRecharged.toFixed(4)),
       totalDeductions: Number(totalDeductions.toFixed(4)),
       totalRefunds: Number(totalRefunds.toFixed(4)),
+      totalRefundedOut: Number(totalRefundedOut.toFixed(4)),
       closingBalance: Number(closingBalance.toFixed(4)),
       transactionCount: entries.length,
     };
@@ -473,6 +482,7 @@ export class WalletService {
         [`Total Recharged (${currency})`, summary.totalRecharged.toFixed(2)],
         [`Total Deductions (${currency})`, summary.totalDeductions.toFixed(2)],
         [`Total Refunds/Credits (${currency})`, summary.totalRefunds.toFixed(2)],
+        [`Refunded to Payment Method (${currency})`, summary.totalRefundedOut.toFixed(2)],
         [`Closing Balance (${currency})`, summary.closingBalance.toFixed(2)],
         [],
         [

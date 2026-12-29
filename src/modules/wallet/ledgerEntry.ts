@@ -1,5 +1,8 @@
 import type { LedgerEntryType, Prisma, WalletTransactionType } from '@prisma/client';
 
+/** Ledger rows that move money back to the customer's card, or return it when that failed. */
+export const REFUND_PAYOUT_METHOD = 'Razorpay Refund';
+
 /**
  * The WL-2 entry type of a ledger row. Rows written before `entryType` existed have NULL and are
  * read from their old columns. Status is never consulted: an old pending recharge (status 'Held')

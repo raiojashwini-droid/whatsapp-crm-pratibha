@@ -5,6 +5,7 @@ import { getEnv, type AppEnv } from '../../config/env';
 import { createLogger } from '../../config/logger';
 import { round2 } from '../invoices/gst';
 import { TaxDocumentService } from '../invoices/taxDocument.service';
+import { REFUND_PAYOUT_METHOD } from '../wallet/ledgerEntry';
 import { rearmLowBalanceAlert } from '../wallet/walletAlerts';
 
 export interface RefundActor {
@@ -197,7 +198,7 @@ export class RefundService {
             amount: portion.toFixed(4),
             balanceAfter: running.toFixed(4),
             status: 'Success',
-            paymentMethod: 'Razorpay Refund',
+            paymentMethod: REFUND_PAYOUT_METHOD,
             gatewayReference: `refund_item_${item.id}`,
             note: `Refund to original payment ${source.paymentId}`,
           },
@@ -331,7 +332,7 @@ export class RefundService {
           amount: item.walletAmount,
           balanceAfter: next.toFixed(4),
           status: 'Success',
-          paymentMethod: 'Razorpay Refund',
+          paymentMethod: REFUND_PAYOUT_METHOD,
           gatewayReference: `refund_item_${itemId}_reversal`,
           note: 'Refund failed: amount returned to the wallet',
         },

@@ -122,6 +122,10 @@ describe.skipIf(!url)('wallet refunds (real PostgreSQL)', () => {
     expect(calls.map((c) => c.amount)).toEqual([5900, 3540]); // 50 and 30 rupees plus 18%
     expect(new Set(calls.map((c) => c.key)).size).toBe(2);
     expect(await balance(id)).toBe(70);
+    // Money sent back to the card is not usage.
+    expect(await wallet.getWalletSummary(id)).toMatchObject({ totalDeductions: 0, totalRefundedOut: 80 });
+    const statement = await wallet.getStatement(id, { format: 'json' });
+    expect(statement.summary).toMatchObject({ totalDeductions: 0, totalRefunds: 0, totalRefundedOut: 80, closingBalance: 70 });
     expect((await refunds.overview(id)).refundable).toBe(70);
     expect((await db.refundRequest.findUniqueOrThrow({ where: { id: request.id } })).status).toBe('Completed');
     const notes = await db.taxDocument.findMany({ where: { customerId: id, type: 'CREDIT_NOTE' } });

@@ -42,6 +42,7 @@ export class BillingService {
         orderBy: { createdAt: 'desc' },
         include: {
           customer: { select: { id: true, companyName: true } },
+          taxDocument: { select: { id: true, number: true } },
         },
       }),
     ]);
@@ -95,8 +96,9 @@ export class BillingService {
           description: p.description,
         }))
       ),
-      recentTransactions: recentTransactions.map((tx) => ({
+      recentTransactions: recentTransactions.map(({ taxDocument, ...tx }) => ({
         ...tx,
+        ...(taxDocument ? { invoiceNumber: taxDocument.number, taxDocumentId: taxDocument.id } : {}),
         unitPrice: tx.unitPrice !== null ? Number(tx.unitPrice) : null,
         amount: Number(tx.amount),
         balanceAfter: Number(tx.balanceAfter),
