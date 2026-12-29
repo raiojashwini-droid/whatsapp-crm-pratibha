@@ -146,6 +146,32 @@ describe.skipIf(!url)('rate card (real PostgreSQL)', () => {
     ).rejects.toThrow(/USD/);
   });
 
+  it('charges a USD client their own rate once it starts, and other USD clients the standard one', async () => {
+    const service = new RateCardService(getDb, env);
+    const wallet = new WalletService(getDb, env);
+    const own = await workspace();
+    const other = await workspace();
+    await db.customer.updateMany({ where: { id: { in: [own, other] } }, data: { currency: 'USD' } });
+    await db.rateCardVersion.deleteMany({ where: { category: 'Utility', currency: 'USD' } });
+    await db.messagePricing.upsert({ where: { category: 'Utility' }, update: {}, create: { category: 'Utility', unitPrice: 0.5, description: 'Utility' } });
+    await service.publish({ category: 'Utility', currency: 'USD', metaCost: 0.01, margin: 0.003 }, actor);
+    await service.publish(
+      { category: 'Utility', currency: 'USD', customerId: own, metaCost: 0.01, margin: 0.001, effectiveFrom: day(20) },
+      actor
+    );
+    const charge = (customerId: string) =>
+      wallet.deductForMessage({ customerId, category: 'Utility', idempotencyKey: `usd-custom:${crypto.randomUUID()}` });
+    expect(await charge(own)).toMatchObject({ ok: true, unitPrice: 0.013 });
+    // Move the custom rate's start into the past instead of waiting out the notice period.
+    await db.rateCardVersion.updateMany({ where: { customerId: own }, data: { effectiveFrom: new Date(Date.now() - 1000) } });
+    expect(await charge(own)).toMatchObject({ ok: true, unitPrice: 0.011 });
+    expect(await charge(other)).toMatchObject({ ok: true, unitPrice: 0.013 });
+    // A category with no USD rate is reported as not set, not as free.
+    await db.rateCardVersion.deleteMany({ where: { category: 'Utility', currency: 'USD' } });
+    const summary = await wallet.getWalletSummary(other);
+    expect(summary.pricing.find((p) => p.category === 'Utility')?.unitPrice).toBeNull();
+  });
+
   it('cancels only a rate that has not started, and never charges for AI', async () => {
     const service = new RateCardService(getDb, env);
     const client = await workspace();

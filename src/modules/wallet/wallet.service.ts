@@ -181,7 +181,7 @@ export class WalletService {
     const pricing = await Promise.all(
       pricingRows.map(async (p) => ({
         ...p,
-        unitPrice: (await resolveRate(prisma, { category: p.category, customerId }))?.price ?? 0,
+        unitPrice: (await resolveRate(prisma, { category: p.category, customerId }))?.price ?? null, // null: no rate set
       }))
     );
     const upcomingRates = await this.upcomingRates(customerId);
@@ -267,7 +267,7 @@ export class WalletService {
         const catStat = categoryTotals.get(p.category) ?? { quantity: 0, totalCost: 0 };
         return {
           category: p.category,
-          unitPrice: Number(p.unitPrice),
+          unitPrice: p.unitPrice === null ? null : Number(p.unitPrice),
           description: p.description,
           quantity: catStat.quantity,
           totalCost: Number(catStat.totalCost.toFixed(4)),
