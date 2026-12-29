@@ -105,8 +105,11 @@ export class AdConnectionService {
       client_id: config.clientId,
       redirect_uri: config.redirectUri,
       state,
-      // ads_management is needed to pause campaigns and change budgets
-      scope: 'ads_read,ads_management',
+      // ads_management is needed to pause campaigns and change budgets. The Page permissions
+      // are only for creating campaigns: everything else works if they are not granted.
+      scope: 'ads_read,ads_management,pages_show_list,pages_read_engagement,pages_manage_ads',
+      // Asks again for a permission declined earlier
+      auth_type: 'rerequest',
       response_type: 'code',
     });
     const version = this.env.META_GRAPH_API_VERSION || DEFAULT_META_GRAPH_API_VERSION;

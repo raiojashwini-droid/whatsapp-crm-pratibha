@@ -20,6 +20,7 @@ import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError, UnauthorizedError } from '../../common/errors/AppError';
 import { AdConnectionService, EXPIRY_WARNING_DAYS, type AdPlatform, type ResolvedAdAccount } from './adConnections';
 import { metaFromMinor } from './adMoney';
+import { AdCreateService, type CreateAdCampaignInput } from './adCreate';
 import { AdSpendService, type LiveCampaign, type LiveRead } from './adSpend';
 import { ConversionSender, listConversionEvents, resolveClickCampaigns } from './conversions';
 import { GoogleAdsClient, GoogleAdsError } from '../../common/services/googleAdsClient';
@@ -259,6 +260,7 @@ export class IntegrationsService {
   private readonly adConnections: AdConnectionService;
 
   private readonly adSpend: AdSpendService;
+  private readonly adCreate: AdCreateService;
 
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
@@ -271,6 +273,7 @@ export class IntegrationsService {
     this.googleAdsClient = googleAdsClient ?? new GoogleAdsClient(env, fetchImpl);
     this.adConnections = new AdConnectionService(getPrisma, env, this.metaClient, this.googleAdsClient);
     this.adSpend = new AdSpendService(getPrisma, this.adConnections, this.metaClient, this.googleAdsClient);
+    this.adCreate = new AdCreateService(getPrisma, this.adConnections, this.metaClient, this.adSpend);
   }
 
   private requireCustomerId(actor: IntegrationActorContext): string {
@@ -1425,6 +1428,21 @@ export class IntegrationsService {
   ) {
     await this.adSpend.confirm(this.spendActor(actor), operationId, dto);
     return this.getMetaAds(actor);
+  }
+
+  async getAdCreateOptions(actor: IntegrationActorContext) {
+    return this.adCreate.options(this.spendActor(actor));
+  }
+
+  async createAdCampaign(dto: CreateAdCampaignInput, actor: IntegrationActorContext) {
+    const result = await this.adCreate.create(this.spendActor(actor), dto);
+    // Lists the new campaign. The campaign exists even if this read fails.
+    await this.syncAdsCampaigns(actor).catch(() => null);
+    return result;
+  }
+
+  async resolveAdCampaignCreation(operationId: string, actor: IntegrationActorContext) {
+    return this.adCreate.resolve(this.spendActor(actor), operationId);
   }
 
   async listConversionEvents(actor: IntegrationActorContext) {
