@@ -163,9 +163,6 @@ export class WalletService {
           reservedBalance: true,
           monthlySpend: true,
           monthlyQuota: true,
-          autoRechargeEnabled: true,
-          autoRechargeThreshold: true,
-          autoRechargeAmount: true,
           monthlySpendCap: true,
           autoPauseOnZero: true,
           lowBalanceThreshold: true,
@@ -254,9 +251,6 @@ export class WalletService {
       monthlyQuota: Number((customer as { monthlyQuota?: number }).monthlyQuota ?? 1000),
       messagesSent,
       quota,
-      autoRechargeEnabled: customer.autoRechargeEnabled,
-      autoRechargeThreshold: Number(customer.autoRechargeThreshold),
-      autoRechargeAmount: Number(customer.autoRechargeAmount),
       monthlySpendCap: Number(customer.monthlySpendCap),
       autoPauseOnZero: customer.autoPauseOnZero,
       lowBalanceThreshold:
@@ -556,15 +550,6 @@ export class WalletService {
       await tx.customer.update({
         where: { id: customerId },
         data: {
-          ...(dto.autoRechargeEnabled !== undefined
-            ? { autoRechargeEnabled: dto.autoRechargeEnabled }
-            : {}),
-          ...(dto.autoRechargeThreshold !== undefined
-            ? { autoRechargeThreshold: dto.autoRechargeThreshold.toFixed(4) }
-            : {}),
-          ...(dto.autoRechargeAmount !== undefined
-            ? { autoRechargeAmount: dto.autoRechargeAmount.toFixed(4) }
-            : {}),
           ...(dto.monthlySpendCap !== undefined
             ? { monthlySpendCap: dto.monthlySpendCap.toFixed(4) }
             : {}),

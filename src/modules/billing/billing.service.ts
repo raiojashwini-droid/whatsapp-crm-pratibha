@@ -30,7 +30,6 @@ export class BillingService {
           reservedBalance: true,
           monthlySpend: true,
           monthlySpendCap: true,
-          autoRechargeEnabled: true,
         },
         orderBy: { createdAt: 'desc' },
       }),

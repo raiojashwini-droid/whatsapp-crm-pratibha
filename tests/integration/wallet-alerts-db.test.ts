@@ -11,6 +11,7 @@ vi.mock('argon2', () => ({ default: {} }));
 import { MetaGraphError } from '../../src/common/services/metaGraphClient';
 import { parseEnv } from '../../src/config/env';
 import { WhatsAppAlertService } from '../../src/modules/notifications/whatsappAlerts';
+import { updateWalletAutomationDtoSchema } from '../../src/modules/wallet/wallet.dto';
 import { WalletService } from '../../src/modules/wallet/wallet.service';
 
 const url = process.env.TEST_DATABASE_URL;
@@ -115,5 +116,13 @@ describe.skipIf(!url)('wallet payment alerts (real PostgreSQL)', () => {
     expect((await row()).status).toBe('Failed');
     await sender.sendPending(new Date(Date.now() + 60 * 60_000));
     expect(meta.sendWhatsAppMessage).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('no auto-recharge', () => {
+  it('refuses the removed settings', () => {
+    for (const key of ['autoRechargeEnabled', 'autoRechargeThreshold', 'autoRechargeAmount']) {
+      expect(updateWalletAutomationDtoSchema.safeParse({ [key]: 1 }).success).toBe(false);
+    }
   });
 });

@@ -49,9 +49,6 @@ export const walletStatementQuerySchema = z.object({
 
 export const updateWalletAutomationDtoSchema = z
   .object({
-    autoRechargeEnabled: z.boolean().optional(),
-    autoRechargeThreshold: z.coerce.number().min(0).max(100000).optional(),
-    autoRechargeAmount: z.coerce.number().min(1).max(100000).optional(),
     monthlySpendCap: z.coerce.number().min(0).max(1000000).optional(),
     autoPauseOnZero: z.boolean().optional(),
     // null turns the low-balance alert off
