@@ -12,7 +12,7 @@ import {
 import { hashPassword, verifyPassword } from '../../common/utils/password';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
-import { isSubscriptionExpired } from '../subscriptions/subscription.utils';
+import { isSubscriptionBlocked } from '../subscriptions/subscription.utils';
 import type { ChangePasswordDto, LoginDto, UpdateProfileDto } from './auth.dto';
 
 export const REFRESH_TOKEN_COOKIE_NAME = 'refresh_token';
@@ -130,7 +130,7 @@ export class AuthService {
       if (!user.customer || user.customer.deletedAt || user.customer.status !== 'Active') {
         throw new ForbiddenError('Workspace is inactive or suspended');
       }
-      if (isSubscriptionExpired(user.customer.subscriptionExpiresAt)) {
+      if (isSubscriptionBlocked(user.customer.subscriptionExpiresAt)) {
         throw new SubscriptionExpiredError();
       }
     }

@@ -311,6 +311,7 @@ model Customer {
   conversations         Conversation[]
   messages              Message[]
   walletAlerts          WalletAlert[]
+  subscriptionPayments  SubscriptionPayment[]
   rateCardVersions      RateCardVersion[]
   whatsappTemplates     WhatsAppTemplate[]
   audienceGroups        AudienceGroup[]
@@ -1059,6 +1060,44 @@ model RateCardVersion {
   customer Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
 
   @@index([category, currency, customerId, effectiveFrom])
+}
+
+model Coupon {
+  id         String    @id @default(uuid()) @db.Uuid
+  code       String    @unique @db.VarChar(32)
+  type       String    @db.VarChar(8) // PERCENT or FIXED
+  value      Decimal   @db.Decimal(12, 2)
+  currency   String?   @db.VarChar(3) // FIXED only
+  expiresAt  DateTime?
+  usageLimit Int?
+  usedCount  Int       @default(0)
+  active     Boolean   @default(true)
+  createdAt  DateTime  @default(now())
+
+  payments SubscriptionPayment[]
+}
+
+/// A subscription payment received outside the platform and recorded by the Super Admin.
+model SubscriptionPayment {
+  id               String   @id @default(uuid()) @db.Uuid
+  customerId       String   @db.Uuid
+  months           Int
+  currency         String   @db.VarChar(3)
+  unitPrice        Decimal  @db.Decimal(12, 2)
+  grossAmount      Decimal  @db.Decimal(12, 2)
+  discountAmount   Decimal  @db.Decimal(12, 2)
+  netAmount        Decimal  @db.Decimal(12, 2)
+  couponId         String?  @db.Uuid
+  couponCode       String?  @db.VarChar(32)
+  method           String   @db.VarChar(64)
+  reference        String   @db.VarChar(128)
+  recordedByUserId String?  @db.Uuid
+  createdAt        DateTime @default(now())
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  coupon   Coupon?  @relation(fields: [couponId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@unique([customerId, reference])
 }
 
 model MessagePricing {

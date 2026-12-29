@@ -6,6 +6,8 @@ import { getEnv, type AppEnv } from '../../config/env';
 import { createAuthenticateJwt } from '../../middleware/authenticateJwt';
 import { requireRoles } from '../../middleware/requireRoles';
 import { BillingController } from './billing.controller';
+import { addSubscriptionAdminRoutes } from '../subscriptions/subscriptionBilling.routes';
+import { SubscriptionBillingService } from '../subscriptions/subscriptionBilling.service';
 import { RateCardController } from '../rates/rateCard.controller';
 import { RateCardService } from '../rates/rateCard.service';
 import { BillingService } from './billing.service';
@@ -30,6 +32,7 @@ export function createBillingRouter(options: CreateBillingRouterOptions = {}): R
   router.get('/rate-card', asyncHandler(rates.overview));
   router.post('/rate-card', asyncHandler(rates.publish));
   router.delete('/rate-card/:id', asyncHandler(rates.cancel));
+  addSubscriptionAdminRoutes(router, new SubscriptionBillingService(getPrismaClient));
   router.get('/payment-followups', asyncHandler(controller.listFollowUps));
   router.post('/payment-followups/:id/resolve', asyncHandler(controller.resolveFollowUp));
 

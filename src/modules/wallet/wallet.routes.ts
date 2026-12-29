@@ -7,6 +7,8 @@ import { createAuthenticateJwt } from '../../middleware/authenticateJwt';
 import { enforceTenantScope } from '../../middleware/enforceTenantScope';
 import { requireDashboardTiers } from '../../middleware/requireRoles';
 import { WalletController } from './wallet.controller';
+import { addSubscriptionWorkspaceRoutes } from '../subscriptions/subscriptionBilling.routes';
+import { SubscriptionBillingService } from '../subscriptions/subscriptionBilling.service';
 import { WalletService } from './wallet.service';
 
 export interface CreateWalletRouterOptions {
@@ -32,6 +34,7 @@ export function createWalletRouter(options: CreateWalletRouterOptions = {}): Rou
     enforceTenantScope()
   );
 
+  addSubscriptionWorkspaceRoutes(router, new SubscriptionBillingService(getPrismaClient));
   router.get('/', asyncHandler(controller.getWallet));
   router.get('/transactions', asyncHandler(controller.listTransactions));
   router.get('/statement', asyncHandler(controller.getStatement));

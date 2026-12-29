@@ -42,6 +42,11 @@ export const envSchema = z.object({
     .transform((val) => val === true || val === 'true'),
   // Days of notice before a price change starts.
   RATE_CARD_NOTICE_DAYS: z.coerce.number().int().min(0).max(90).default(15),
+  // Off until the client asks for it: an expired subscription then blocks nothing.
+  SUBSCRIPTION_ENFORCEMENT_ENABLED: z
+    .union([z.boolean(), z.enum(['true', 'false'])])
+    .default('false')
+    .transform((val) => val === true || val === 'true'),
   WALLET_HOLD_EXPIRY_DAYS: z.coerce.number().int().min(1).max(90).default(30),
   // Email is off until SMTP_HOST and SMTP_FROM are both set.
   SMTP_HOST: z.string().trim().min(1).optional(),

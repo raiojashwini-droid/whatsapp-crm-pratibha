@@ -1,3 +1,5 @@
+import { getEnv } from '../../config/env';
+
 /**
  * Subscription date logic. All calculations are done in UTC calendar terms so results do not
  * depend on the server's local timezone. The backend always derives the expiry date; clients
@@ -65,4 +67,12 @@ export function buildSubscriptionFields(
     subscriptionExpiresAt: expiresAt,
     subscriptionStatus: isSubscriptionExpired(expiresAt, now) ? 'Expired' : 'Active',
   };
+}
+
+/** Whether an expired subscription should block the workspace. */
+export function isSubscriptionBlocked(
+  expiresAt: Date | string | null | undefined,
+  now: Date = new Date()
+): boolean {
+  return getEnv().SUBSCRIPTION_ENFORCEMENT_ENABLED && isSubscriptionExpired(expiresAt, now);
 }
