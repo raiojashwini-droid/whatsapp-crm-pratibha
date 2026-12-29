@@ -1,7 +1,7 @@
 import type { Prisma, PrismaClient, TaxDocument } from '@prisma/client';
 import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
 import { getPrismaClient } from '../../config/database';
-import { financialYear, readGstSettings, round2, saveGstSettings, splitTax, type GstSettings, type TaxSnapshot } from './gst';
+import { financialYear, readGstSettings, round2, saveGstSettings, splitTax, stateLabel, type GstSettings, type TaxSnapshot } from './gst';
 import { renderPdf, type PdfLine } from './pdf';
 
 export interface BillingDetails {
@@ -243,11 +243,12 @@ export function documentLines(doc: TaxDocument): PdfLine[] {
     { text: s.seller.name, bold: true, size: 12, gap: 16 },
     { text: `GSTIN: ${s.seller.gstin}` },
     { text: s.seller.address },
+    { text: `State: ${stateLabel(s.seller.stateCode)}` },
     { text: credit ? 'Issued to' : 'Billed to', bold: true, gap: 14 },
     { text: s.buyer.name },
     ...(s.buyer.gstin ? [{ text: `GSTIN: ${s.buyer.gstin}` }] : []),
     ...(s.buyer.address ? [{ text: s.buyer.address }] : []),
-    { text: `Place of supply (state code): ${s.buyer.stateCode}` },
+    { text: `Place of supply: ${stateLabel(s.buyer.stateCode)}` },
     { text: 'Prepaid messaging wallet recharge', bold: true, gap: 16 },
     { text: `SAC: ${s.sacCode}` },
     { text: `Taxable value: ${money(doc.taxableValue)}`, gap: 8 },

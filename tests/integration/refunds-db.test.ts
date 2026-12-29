@@ -184,6 +184,19 @@ describe.skipIf(!url)('wallet refunds (real PostgreSQL)', () => {
     await expect(refunds.resolve(item.id, false)).rejects.toThrow('not waiting');
   });
 
+  it('moves nothing when a request is rejected, and a new one can then be made', async () => {
+    const id = await funded(100);
+    calls.length = 0;
+    const request = await refunds.request(id, { amount: 40 }, actor);
+    await refunds.reject(request.id, 'Not this month', actor);
+    await expect(refunds.approve(request.id, actor)).rejects.toThrow('no longer waiting');
+    expect(calls).toHaveLength(0);
+    expect(await balance(id)).toBe(100);
+    expect(await db.refundItem.count({ where: { refundRequestId: request.id } })).toBe(0);
+    expect((await refunds.overview(id)).requests[0]).toMatchObject({ status: 'Rejected', decisionNote: 'Not this month' });
+    await expect(refunds.request(id, { amount: 40 }, actor)).resolves.toBeTruthy();
+  });
+
   it('keeps out money held for messages and payments already refunded at the gateway', async () => {
     const id = await funded(100, 50);
     await db.customer.update({ where: { id }, data: { reservedBalance: 120 } });

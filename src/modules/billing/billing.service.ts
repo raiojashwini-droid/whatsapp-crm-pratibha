@@ -1,6 +1,7 @@
 import type { PrismaClient } from '@prisma/client';
 import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
 import { getPrismaClient } from '../../config/database';
+import { emptyTotals, totalsByCustomer, type LedgerTotals } from './ledgerTotals';
 import { HISTORY_FILTER } from '../wallet/ledgerEntry';
 import type { AdjustBillingDto, ResolveFollowUpDto } from './billing.dto';
 import { rearmLowBalanceAlert } from '../wallet/walletAlerts';
@@ -30,6 +31,7 @@ export class BillingService {
           reservedBalance: true,
           monthlySpend: true,
           monthlySpendCap: true,
+          lowBalanceThreshold: true,
         },
         orderBy: { createdAt: 'desc' },
       }),
@@ -46,6 +48,18 @@ export class BillingService {
         },
       }),
     ]);
+
+    const ledger = await totalsByCustomer(prisma);
+    // One pool per currency: amounts in different currencies are never added together.
+    const byCurrency: Record<string, LedgerTotals & { walletBalance: number }> = {};
+    for (const c of customers) {
+      const pool = (byCurrency[c.currency ?? 'INR'] ??= { ...emptyTotals(), walletBalance: 0 });
+      const own = ledger.get(c.id) ?? emptyTotals();
+      pool.walletBalance = Number((pool.walletBalance + Number(c.walletBalance)).toFixed(4));
+      for (const key of Object.keys(own) as Array<keyof LedgerTotals>) {
+        pool[key] = Number((pool[key] + own[key]).toFixed(4));
+      }
+    }
 
     const totals = customers.reduce(
       (acc, c) => {
@@ -80,6 +94,7 @@ export class BillingService {
         totalMonthlySpend: Number(totals.totalMonthlySpend.toFixed(4)),
         lowBalanceCount: totals.lowBalanceCount,
         otherPools: totals.otherPools,
+        byCurrency,
       },
       customers: customers.map((c) => ({
         ...c,
@@ -87,6 +102,8 @@ export class BillingService {
         reservedBalance: Number(c.reservedBalance),
         monthlySpend: Number(c.monthlySpend),
         monthlySpendCap: Number(c.monthlySpendCap),
+        lowBalanceThreshold: c.lowBalanceThreshold == null ? null : Number(c.lowBalanceThreshold),
+        totals: ledger.get(c.id) ?? emptyTotals(),
       })),
       // Today's standard prices; changes are made through the rate card.
       pricing: await Promise.all(

@@ -140,6 +140,10 @@ describe.skipIf(!url)('GST invoices (real PostgreSQL)', () => {
     const pdf = await taxes.pdf(first!.id, local.id);
     expect(pdf.content.subarray(0, 8).toString()).toBe('%PDF-1.4');
     expect(documentLines(first!).map((l) => l.text)).toContain('DORFIE LABS PRIVATE LIMITED');
+    expect(documentLines(second!).map((l) => l.text)).toEqual(
+      expect.arrayContaining(['State: Delhi (07)', 'Place of supply: Maharashtra (27)'])
+    );
+    expect(documentLines(note).map((l) => l.text)).toContain('Place of supply: Delhi (07)');
     await expect(taxes.pdf(first!.id, other.id)).rejects.toThrow('not found');
 
     const listed = await wallet.listTransactions(local.id, { page: 1, limit: 10 });
