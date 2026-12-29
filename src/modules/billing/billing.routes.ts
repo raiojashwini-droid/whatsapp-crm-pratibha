@@ -6,6 +6,8 @@ import { getEnv, type AppEnv } from '../../config/env';
 import { createAuthenticateJwt } from '../../middleware/authenticateJwt';
 import { requireRoles } from '../../middleware/requireRoles';
 import { BillingController } from './billing.controller';
+import { RateCardController } from '../rates/rateCard.controller';
+import { RateCardService } from '../rates/rateCard.service';
 import { BillingService } from './billing.service';
 
 export interface CreateBillingRouterOptions {
@@ -17,6 +19,7 @@ export function createBillingRouter(options: CreateBillingRouterOptions = {}): R
   const env = options.env ?? getEnv();
   const billingService = options.billingService ?? new BillingService(getPrismaClient);
   const controller = new BillingController(billingService);
+  const rates = new RateCardController(new RateCardService(getPrismaClient, env));
   const authenticate = createAuthenticateJwt(env);
 
   const router = Router();
@@ -24,7 +27,9 @@ export function createBillingRouter(options: CreateBillingRouterOptions = {}): R
 
   router.get('/overview', asyncHandler(controller.overview));
   router.post('/adjust', asyncHandler(controller.adjust));
-  router.put('/pricing', asyncHandler(controller.updatePricing));
+  router.get('/rate-card', asyncHandler(rates.overview));
+  router.post('/rate-card', asyncHandler(rates.publish));
+  router.delete('/rate-card/:id', asyncHandler(rates.cancel));
   router.get('/payment-followups', asyncHandler(controller.listFollowUps));
   router.post('/payment-followups/:id/resolve', asyncHandler(controller.resolveFollowUp));
 

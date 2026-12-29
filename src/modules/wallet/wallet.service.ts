@@ -22,6 +22,7 @@ import type {
 import { createLogger } from '../../config/logger';
 import { HISTORY_FILTER, ledgerEntryType } from './ledgerEntry';
 import { rearmLowBalanceAlert } from './walletAlerts';
+import { resolveRate } from '../rates/rateCard';
 
 /** A gateway payment result. Razorpay webhooks name no workspace: the order does. */
 export type GatewayPayment = Omit<WalletWebhookDto, 'customerId'> & { customerId?: string };
@@ -147,7 +148,7 @@ export class WalletService {
 
   async getWalletSummary(customerId: string) {
     const prisma = this.getPrisma();
-    const [customer, pricing] = await Promise.all([
+    const [customer, pricingRows] = await Promise.all([
       prisma.customer.findFirst({
         where: { id: customerId, deletedAt: null },
         select: {
@@ -173,6 +174,15 @@ export class WalletService {
     if (!customer) {
       throw new NotFoundError('Customer workspace not found');
     }
+
+    // The customer's own prices today, and the ones already announced.
+    const pricing = await Promise.all(
+      pricingRows.map(async (p) => ({
+        ...p,
+        unitPrice: (await resolveRate(prisma, { category: p.category, customerId }))?.price ?? 0,
+      }))
+    );
+    const upcomingRates = await this.upcomingRates(customerId);
 
     const walletBalance = Number(customer.walletBalance);
     const reservedBalance = Number(customer.reservedBalance);
@@ -247,6 +257,7 @@ export class WalletService {
       lowBalanceThreshold:
         customer.lowBalanceThreshold == null ? null : Number(customer.lowBalanceThreshold),
       razorpayConfigured: Boolean(this.env.RAZORPAY_KEY_ID && this.env.RAZORPAY_KEY_SECRET),
+      upcomingRates,
       pricing: pricing.map((p) => {
         const catStat = categoryTotals.get(p.category) ?? { quantity: 0, totalCost: 0 };
         return {
@@ -258,6 +269,34 @@ export class WalletService {
         };
       }),
     };
+  }
+
+  /** Price changes announced for this workspace that have not started. */
+  private async upcomingRates(customerId: string, now = new Date()) {
+    const prisma = this.getPrisma();
+    if (typeof prisma.rateCardVersion?.findMany !== 'function') return [];
+    const versions = await prisma.rateCardVersion.findMany({
+      where: {
+        cancelledAt: null,
+        effectiveFrom: { gt: now },
+        currency: 'INR',
+        OR: [{ customerId: null }, { customerId }],
+      },
+      orderBy: { effectiveFrom: 'asc' },
+    });
+    const changes: Array<{ category: PricingCategory; effectiveFrom: Date; unitPrice: number }> = [];
+    for (const { category, effectiveFrom } of versions) {
+      const next = await resolveRate(prisma, { category, customerId, at: effectiveFrom });
+      const before = await resolveRate(prisma, {
+        category,
+        customerId,
+        at: new Date(effectiveFrom.getTime() - 1),
+      });
+      if (next && next.price !== before?.price) {
+        changes.push({ category, effectiveFrom, unitPrice: next.price });
+      }
+    }
+    return changes;
   }
 
   private parseStatementDateBounds(dateFrom?: string, dateTo?: string) {
@@ -1057,11 +1096,12 @@ export class WalletService {
     const prisma = this.getPrisma();
     const quantity = Math.max(1, input.quantity ?? 1);
 
-    const pricingRow =
-      (await prisma.messagePricing.findUnique({ where: { category: input.category } })) ??
-      (await prisma.messagePricing.findUnique({ where: { category: 'Service' } }));
+    const rate = await resolveRate(prisma, {
+      category: input.category,
+      customerId: input.customerId,
+    });
 
-    const unitPrice = pricingRow ? Number(pricingRow.unitPrice) : 0;
+    const unitPrice = rate?.price ?? 0;
     const totalCost = Number((unitPrice * quantity).toFixed(4));
 
     if (totalCost <= 0 && !input.idempotencyKey) {

@@ -1,0 +1,137 @@
+/**
+ * WL-4 versioned rate card against a real PostgreSQL.
+ * Skipped unless TEST_DATABASE_URL points at a migrated database on 127.0.0.1.
+ */
+import crypto from 'node:crypto';
+import { PrismaClient } from '@prisma/client';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+
+vi.mock('argon2', () => ({ default: {} }));
+
+import { parseEnv } from '../../src/config/env';
+import { resolveRate } from '../../src/modules/rates/rateCard';
+import { RateCardService } from '../../src/modules/rates/rateCard.service';
+import { WalletService } from '../../src/modules/wallet/wallet.service';
+
+const url = process.env.TEST_DATABASE_URL;
+if (url) {
+  const host = new URL(url).hostname;
+  if (host !== '127.0.0.1') {
+    throw new Error(`Refusing to run: TEST_DATABASE_URL host must be 127.0.0.1, got ${host}`);
+  }
+  process.env.DATABASE_URL = url;
+}
+
+const env = parseEnv({
+  NODE_ENV: 'test',
+  LOG_LEVEL: 'silent',
+  API_PREFIX: '/api/v1',
+  CORS_ORIGINS: 'http://localhost:3000',
+  JWT_ACCESS_SECRET: 'test-access-secret-with-at-least-32-characters',
+  JWT_REFRESH_SECRET: 'test-refresh-secret-with-at-least-32-characters',
+});
+
+const DAY = 86_400_000;
+const day = (offset: number) => new Date(Date.now() + offset * DAY).toISOString().slice(0, 10);
+
+describe.skipIf(!url)('rate card (real PostgreSQL)', () => {
+  let db: PrismaClient;
+  const getDb = () => db;
+  let actor: { userId: string };
+
+  beforeAll(async () => {
+    db = new PrismaClient({ datasources: { db: { url: url as string } } });
+    await db.messagePricing.upsert({
+      where: { category: 'Utility' },
+      update: { unitPrice: 0.5 },
+      create: { category: 'Utility', unitPrice: 0.5, description: 'Utility' },
+    });
+    const role = await db.role.upsert({
+      where: { code: 'SUPER_ADMIN' },
+      update: {},
+      create: { code: 'SUPER_ADMIN', dashboardTier: 'SUPER_ADMIN', name: 'Super Admin' },
+    });
+    const user = await db.user.create({
+      data: { roleId: role.id, name: 'Owner', email: `owner-${crypto.randomUUID()}@example.test`, passwordHash: 'x' },
+    });
+    actor = { userId: user.id };
+    // Versions are standard (no customer), so a shared test database must start clean.
+    await db.rateCardVersion.deleteMany({ where: { category: 'Utility' } });
+  });
+
+  afterAll(async () => {
+    await db?.rateCardVersion.deleteMany({ where: { category: 'Utility' } });
+    await db?.$disconnect();
+  });
+
+  async function workspace() {
+    const tag = crypto.randomUUID();
+    const { id } = await db.customer.create({
+      data: {
+        workspaceCode: tag,
+        companyName: 'Rate Co',
+        contactPerson: 'Tester',
+        email: `${tag}@example.test`,
+        phone: '+10000000000',
+        walletBalance: 100,
+      },
+    });
+    return id;
+  }
+
+  it('changes a price only with notice, keeps old charges, and applies custom rates', async () => {
+    const service = new RateCardService(getDb, env);
+    const wallet = new WalletService(getDb, env);
+    const standardClient = await workspace();
+    const customClient = await workspace();
+    const at = (offset: number) => new Date(Date.now() + offset * DAY);
+    const price = async (customerId: string, offset = 0) =>
+      (await resolveRate(db, { category: 'Utility', customerId, at: at(offset) }))?.price;
+
+    const charge = () =>
+      wallet.deductForMessage({
+        customerId: standardClient,
+        category: 'Utility',
+        idempotencyKey: `rate-test:${crypto.randomUUID()}`,
+      });
+    const first = await charge();
+    expect(first).toMatchObject({ ok: true, unitPrice: 0.5 });
+
+    const change = { category: 'Utility' as const, currency: 'INR', metaCost: 0.12, margin: 0.25 };
+    await expect(service.publish(change, actor)).rejects.toThrow(/notice/);
+    await expect(service.publish({ ...change, effectiveFrom: day(14) }, actor)).rejects.toThrow(/notice/);
+    await service.publish({ ...change, effectiveFrom: day(20) }, actor);
+
+    expect(await price(standardClient)).toBe(0.5);
+    expect(await price(standardClient, 21)).toBe(0.37);
+    expect(await db.notification.count({ where: { customerId: standardClient, type: 'RATE_CARD_CHANGE' } })).toBe(1);
+
+    // A custom margin that follows the standard Meta cost.
+    await service.publish(
+      { category: 'Utility', currency: 'INR', customerId: customClient, margin: 0.1, effectiveFrom: day(20) },
+      actor
+    );
+    expect(await price(customClient, 21)).toBe(0.22);
+    expect(await price(standardClient, 21)).toBe(0.37);
+
+    // Old charges keep the price they were made at.
+    const rows = await db.walletTransaction.findMany({ where: { customerId: standardClient } });
+    expect(rows.map((r) => Number(r.unitPrice))).toEqual([0.5]);
+  });
+
+  it('cancels only a rate that has not started, and never charges for AI', async () => {
+    const service = new RateCardService(getDb, env);
+    const client = await workspace();
+    const version = await service.publish(
+      { category: 'Utility', currency: 'INR', customerId: client, metaCost: 1, margin: 1, effectiveFrom: day(30) },
+      actor
+    );
+    await service.cancel(version.id, actor);
+    await expect(service.cancel(version.id, actor)).rejects.toThrow(/not started/);
+    expect((await resolveRate(db, { category: 'Utility', customerId: client, at: new Date(Date.now() + 31 * DAY) }))?.source).not.toBe('custom');
+    expect((await resolveRate(db, { category: 'AI_Chat', customerId: client }))?.price).toBe(0);
+    await expect(
+      service.publish({ category: 'AI_Chat', currency: 'INR', metaCost: 1, margin: 1, effectiveFrom: day(20) }, actor)
+    ).rejects.toThrow(/free/);
+  });
+});

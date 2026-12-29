@@ -310,6 +310,7 @@ model Customer {
   conversations         Conversation[]
   messages              Message[]
   walletAlerts          WalletAlert[]
+  rateCardVersions      RateCardVersion[]
   whatsappTemplates     WhatsAppTemplate[]
   audienceGroups        AudienceGroup[]
   audienceContacts      AudienceContact[]
@@ -1040,6 +1041,24 @@ model PaymentReminderRule {
 // ============================================================================
 // WALLET & PRICING (IMMUTABLE LEDGER)
 // ============================================================================
+
+model RateCardVersion {
+  id              String          @id @default(uuid()) @db.Uuid
+  currency        String          @default("INR") @db.VarChar(3)
+  category        PricingCategory
+  customerId      String?         @db.Uuid // null = standard rate
+  metaCost        Decimal?        @db.Decimal(10, 4) // null on a custom rate = the standard cost
+  margin          Decimal?        @db.Decimal(10, 4)
+  useStandard     Boolean         @default(false) // ends a custom rate
+  effectiveFrom   DateTime
+  createdByUserId String?         @db.Uuid
+  createdAt       DateTime        @default(now())
+  cancelledAt     DateTime?
+
+  customer Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([category, currency, customerId, effectiveFrom])
+}
 
 model MessagePricing {
   category    PricingCategory @id

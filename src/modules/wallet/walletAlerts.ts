@@ -8,6 +8,7 @@ import type { Mailer } from '../../common/services/mailer';
 import { getEnv } from '../../config/env';
 import { createLogger } from '../../config/logger';
 import { realtimeEmitter } from '../../realtime/socket';
+import { resolveRate } from '../rates/rateCard';
 
 export const WALLET_PAUSE_REASON = 'INSUFFICIENT_BALANCE';
 export const WALLET_PAUSE_MESSAGE =
@@ -37,10 +38,7 @@ export async function findShortfall(
   customerId: string,
   category: PricingCategory
 ): Promise<{ price: number; available: number } | null> {
-  const pricing =
-    (await prisma.messagePricing?.findUnique({ where: { category } })) ??
-    (await prisma.messagePricing?.findUnique({ where: { category: 'Service' } }));
-  const price = Number(pricing?.unitPrice ?? 0);
+  const price = (await resolveRate(prisma, { category, customerId }))?.price ?? 0;
   if (!(price > 0)) return null;
   const customer = await prisma.customer?.findUnique({
     where: { id: customerId },

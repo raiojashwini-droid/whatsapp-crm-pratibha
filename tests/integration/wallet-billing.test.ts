@@ -324,12 +324,12 @@ describe('Wallet & Billing Modules Integration', () => {
     expect(creditRes.status).toBe(201);
     expect(creditRes.body.data.balanceAfter).toBe(150);
 
+    // Prices change only through the versioned rate card, with notice (WL-4).
     const pricingRes = await request(app)
       .put('/api/v1/billing/pricing')
       .set('Authorization', `Bearer ${superToken}`)
       .send({ category: 'Marketing', unitPrice: 0.05 });
-    expect(pricingRes.status).toBe(200);
-    expect(pricingRes.body.data.unitPrice).toBe(0.05);
+    expect(pricingRes.status).toBe(404);
   });
 
   it('persists pending Razorpay recharge orders, rejects amount/currency/signature mismatches & cross-tenant access, and handles payment.failed & duplicate webhooks idempotently', async () => {

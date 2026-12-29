@@ -50,6 +50,7 @@ import {
   WALLET_PAUSE_MESSAGE,
   WALLET_PAUSE_REASON,
 } from '../wallet/walletAlerts';
+import { resolveRate } from '../rates/rateCard';
 
 export interface CampaignActorContext {
   userId: string;
@@ -694,11 +695,8 @@ export class CampaignsService {
       : null;
 
     const pricingCategory = template?.category ?? 'Marketing';
-    const pricing = await prisma.messagePricing.findUnique({
-      where: { category: pricingCategory },
-      select: { unitPrice: true },
-    });
-    const unitPrice = dto.channel === 'Telegram' ? 0 : Number(pricing?.unitPrice ?? 0.045);
+    const rate = await resolveRate(prisma, { category: pricingCategory, customerId });
+    const unitPrice = dto.channel === 'Telegram' ? 0 : rate?.price ?? 0;
     const estimatedTotalCost = Number((recipientCount * unitPrice).toFixed(4));
 
     const customer = await prisma.customer.findUnique({

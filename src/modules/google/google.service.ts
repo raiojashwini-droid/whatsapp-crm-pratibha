@@ -15,6 +15,7 @@ import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import { enqueueGoogleSearchJob, type GooglePlacesSearchJobData } from '../../queues';
 import { WalletService } from '../wallet/wallet.service';
+import { resolveRate } from '../rates/rateCard';
 import { GoScraperClient } from './goScraper.client';
 
 /** GooglePlacesSearch.status values for a charged "open lead" lookup. */
@@ -376,10 +377,7 @@ export class GoogleService {
     const prisma = this.getPrisma();
     const [dailyUsed, pricing, customer] = await Promise.all([
       this.countDailySearches(prisma, customerId),
-      prisma.messagePricing.findUnique({
-        where: { category: 'LeadFinder_Search' },
-        select: { unitPrice: true },
-      }),
+      resolveRate(prisma, { category: 'LeadFinder_Search', customerId }),
       prisma.customer.findFirst({
         where: { id: customerId, deletedAt: null },
         select: { walletBalance: true },
@@ -390,7 +388,7 @@ export class GoogleService {
       dailyUsed,
       dailyLimit: this.dailySearchLimit,
       remainingToday: Math.max(0, this.dailySearchLimit - dailyUsed),
-      unitCost: Number(pricing?.unitPrice ?? 0),
+      unitCost: pricing?.price ?? 0,
       currency: 'USD',
       walletBalance: Number(customer?.walletBalance ?? 0),
       googlePlacesConfigured: Boolean(this.env.GOOGLE_PLACES_API_KEY),
@@ -511,13 +509,10 @@ export class GoogleService {
         };
       }
 
-      const pricingRow = await prisma.messagePricing.findUnique({
-        where: { category: 'LeadFinder_Search' },
-        select: { unitPrice: true },
-      });
-      if (!pricingRow || Number(pricingRow.unitPrice) <= 0) {
+      const rate = await resolveRate(prisma, { category: 'LeadFinder_Search', customerId });
+      if (!rate || rate.price <= 0) {
         throw new BadRequestError(
-          'LeadFinder_Search pricing rate card is not configured or is zero; configure a positive unitPrice in MessagePricing before using Google Places API'
+          'LeadFinder_Search pricing rate card is not configured or is zero; publish a positive rate before using Google Places API'
         );
       }
 
@@ -1017,11 +1012,8 @@ export class GoogleService {
     if (dailyUsed >= this.dailySearchLimit) {
       throw new BadRequestError(`Daily Lead Finder search quota exceeded (${dailyUsed}/${this.dailySearchLimit})`);
     }
-    const pricingRow = await prisma.messagePricing.findUnique({
-      where: { category: 'LeadFinder_Search' },
-      select: { unitPrice: true },
-    });
-    if (!pricingRow || Number(pricingRow.unitPrice) <= 0) {
+    const rate = await resolveRate(prisma, { category: 'LeadFinder_Search', customerId });
+    if (!rate || rate.price <= 0) {
       throw new BadRequestError('LeadFinder_Search pricing rate card is not configured or is zero');
     }
     // The debit names the search record it pays for.

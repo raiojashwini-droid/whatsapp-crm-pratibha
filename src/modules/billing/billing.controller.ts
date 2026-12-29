@@ -6,7 +6,6 @@ import {
   adjustBillingDtoSchema,
   listFollowUpsQuerySchema,
   resolveFollowUpDtoSchema,
-  updatePricingDtoSchema,
 } from './billing.dto';
 import type { BillingActorContext, BillingService } from './billing.service';
 
@@ -46,12 +45,5 @@ export class BillingController {
     const id = z.string().uuid().parse(req.params.id);
     const dto = resolveFollowUpDtoSchema.parse(req.body);
     sendSuccess(res, await this.billingService.resolveFollowUp(id, dto, actor));
-  };
-
-  updatePricing = async (req: Request, res: Response): Promise<void> => {
-    const actor = getBillingActor(req);
-    const dto = updatePricingDtoSchema.parse(req.body);
-    const updated = await this.billingService.updatePricing(dto, actor);
-    sendSuccess(res, updated);
   };
 }

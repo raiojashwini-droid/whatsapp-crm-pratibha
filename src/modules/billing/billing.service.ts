@@ -2,8 +2,9 @@ import type { PrismaClient } from '@prisma/client';
 import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
 import { getPrismaClient } from '../../config/database';
 import { HISTORY_FILTER } from '../wallet/ledgerEntry';
-import type { AdjustBillingDto, ResolveFollowUpDto, UpdatePricingDto } from './billing.dto';
+import type { AdjustBillingDto, ResolveFollowUpDto } from './billing.dto';
 import { rearmLowBalanceAlert } from '../wallet/walletAlerts';
+import { resolveRate } from '../rates/rateCard';
 
 export interface BillingActorContext {
   userId: string;
@@ -74,11 +75,14 @@ export class BillingService {
         monthlySpend: Number(c.monthlySpend),
         monthlySpendCap: Number(c.monthlySpendCap),
       })),
-      pricing: pricing.map((p) => ({
-        category: p.category,
-        unitPrice: Number(p.unitPrice),
-        description: p.description,
-      })),
+      // Today's standard prices; changes are made through the rate card.
+      pricing: await Promise.all(
+        pricing.map(async (p) => ({
+          category: p.category,
+          unitPrice: (await resolveRate(prisma, { category: p.category }))?.price ?? 0,
+          description: p.description,
+        }))
+      ),
       recentTransactions: recentTransactions.map((tx) => ({
         ...tx,
         unitPrice: tx.unitPrice !== null ? Number(tx.unitPrice) : null,
@@ -242,47 +246,6 @@ export class BillingService {
         },
       });
       return { id, status: 'Resolved' as const };
-    });
-  }
-
-  async updatePricing(dto: UpdatePricingDto, actor: BillingActorContext) {
-    const prisma = this.getPrisma();
-
-    return prisma.$transaction(async (tx) => {
-      const existing = await tx.messagePricing.findUnique({
-        where: { category: dto.category },
-      });
-      if (!existing) {
-        throw new NotFoundError(`Pricing category ${dto.category} not found`);
-      }
-
-      const updated = await tx.messagePricing.update({
-        where: { category: dto.category },
-        data: {
-          unitPrice: dto.unitPrice.toFixed(4),
-          ...(dto.description !== undefined ? { description: dto.description } : {}),
-        },
-      });
-
-      await tx.auditLog.create({
-        data: {
-          customerId: null,
-          actorUserId: actor.userId,
-          action: 'BILLING_PRICING_UPDATE',
-          resourceType: 'MessagePricing',
-          resourceId: dto.category,
-          ipAddress: actor.ipAddress?.slice(0, 64),
-          userAgent: actor.userAgent?.slice(0, 255),
-          beforeState: { unitPrice: Number(existing.unitPrice) },
-          afterState: { unitPrice: Number(updated.unitPrice) },
-        },
-      });
-
-      return {
-        category: updated.category,
-        unitPrice: Number(updated.unitPrice),
-        description: updated.description,
-      };
     });
   }
 }
