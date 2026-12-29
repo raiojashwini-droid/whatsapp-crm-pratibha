@@ -6,6 +6,7 @@ import {
   NotFoundError,
   UnauthorizedError,
 } from '../../common/errors/AppError';
+import { totalsByCustomer } from '../billing/ledgerTotals';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
@@ -193,50 +194,15 @@ export class WalletService {
     const messagesSent = usageMap.get(customer.id) ?? 0;
     const quota = await new QuotaService(this.getPrisma).getUsage(customer.id).catch(() => null);
 
-    let totalRecharged = 0;
-    let totalRefunds = 0;
-    let totalDeductions = 0;
-    let totalRefundedOut = 0;
-    let billedMessages = 0;
-    let completedTopupsCount = 0;
-    const categoryTotals = new Map<string, { quantity: number; totalCost: number }>();
-    const whatsappCategories = new Set(['Marketing', 'Utility', 'Authentication', 'Service']);
-
-    if (typeof prisma.walletTransaction?.findMany === 'function') {
-      const ledgerRows = await prisma.walletTransaction.findMany({
-        where: { customerId: customer.id, status: 'Success' },
-        select: {
-          type: true,
-          category: true,
-          quantity: true,
-          amount: true,
-          paymentMethod: true,
-        },
-      });
-      for (const row of ledgerRows) {
-        const amt = Number(row.amount ?? 0);
-        const qty = Number(row.quantity ?? 1);
-        if (row.paymentMethod === REFUND_PAYOUT_METHOD) {
-          totalRefundedOut += row.type === 'Credit' ? -amt : amt;
-        } else if (row.type === 'Recharge') {
-          totalRecharged += amt;
-          completedTopupsCount += 1;
-        } else if (row.type === 'Credit') {
-          totalRefunds += amt;
-        } else if (row.type === 'Deduction' || row.type === 'Debit') {
-          totalDeductions += amt;
-          if (row.category) {
-            const entry = categoryTotals.get(row.category) ?? { quantity: 0, totalCost: 0 };
-            entry.quantity += qty;
-            entry.totalCost += amt;
-            categoryTotals.set(row.category, entry);
-            if (row.type === 'Deduction' && whatsappCategories.has(row.category)) {
-              billedMessages += qty;
-            }
-          }
-        }
-      }
-    }
+    const totals = (await totalsByCustomer(prisma, customer.id)).get(customer.id);
+    const {
+      totalRecharged = 0,
+      totalRefunds = 0,
+      totalDeductions = 0,
+      totalRefundedOut = 0,
+      billedMessages = 0,
+      completedTopupsCount = 0,
+    } = totals ?? {};
 
     return {
       customerId: customer.id,
@@ -264,7 +230,7 @@ export class WalletService {
       razorpayConfigured: Boolean(this.env.RAZORPAY_KEY_ID && this.env.RAZORPAY_KEY_SECRET),
       upcomingRates,
       pricing: pricing.map((p) => {
-        const catStat = categoryTotals.get(p.category) ?? { quantity: 0, totalCost: 0 };
+        const catStat = totals?.categories.get(p.category) ?? { quantity: 0, totalCost: 0 };
         return {
           category: p.category,
           unitPrice: p.unitPrice === null ? null : Number(p.unitPrice),

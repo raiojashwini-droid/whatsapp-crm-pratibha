@@ -50,11 +50,15 @@ export class BillingService {
     ]);
 
     const ledger = await totalsByCustomer(prisma);
+    const totalsOf = (id: string): LedgerTotals => {
+      const { categories: _categories, ...totals } = ledger.get(id) ?? { ...emptyTotals(), categories: new Map() };
+      return totals;
+    };
     // One pool per currency: amounts in different currencies are never added together.
     const byCurrency: Record<string, LedgerTotals & { walletBalance: number }> = {};
     for (const c of customers) {
       const pool = (byCurrency[c.currency ?? 'INR'] ??= { ...emptyTotals(), walletBalance: 0 });
-      const own = ledger.get(c.id) ?? emptyTotals();
+      const own = totalsOf(c.id);
       pool.walletBalance = Number((pool.walletBalance + Number(c.walletBalance)).toFixed(4));
       for (const key of Object.keys(own) as Array<keyof LedgerTotals>) {
         pool[key] = Number((pool[key] + own[key]).toFixed(4));
@@ -103,7 +107,7 @@ export class BillingService {
         monthlySpend: Number(c.monthlySpend),
         monthlySpendCap: Number(c.monthlySpendCap),
         lowBalanceThreshold: c.lowBalanceThreshold == null ? null : Number(c.lowBalanceThreshold),
-        totals: ledger.get(c.id) ?? emptyTotals(),
+        totals: totalsOf(c.id),
       })),
       // Today's standard prices; changes are made through the rate card.
       pricing: await Promise.all(

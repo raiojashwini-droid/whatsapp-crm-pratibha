@@ -11,6 +11,8 @@ export interface LedgerTotals {
   failedCount: number;
 }
 
+export type CustomerTotals = LedgerTotals & { categories: Map<string, { quantity: number; totalCost: number }> };
+
 export const emptyTotals = (): LedgerTotals => ({
   totalRecharged: 0,
   totalDeductions: 0,
@@ -24,18 +26,21 @@ export const emptyTotals = (): LedgerTotals => ({
 const WHATSAPP_CATEGORIES = new Set(['Marketing', 'Utility', 'Authentication', 'Service']);
 const round4 = (n: number) => Number(n.toFixed(4));
 
-/** Every workspace's totals over its whole ledger, summed by the database. Same rules as the wallet page. */
-export async function totalsByCustomer(prisma: PrismaClient): Promise<Map<string, LedgerTotals>> {
-  const result = new Map<string, LedgerTotals>();
-  if (typeof prisma.walletTransaction.groupBy !== 'function') return result;
+/**
+ * Totals over the whole ledger, summed by the database: one workspace, or every workspace when no
+ * id is given. The wallet page, the dashboard and the Super Admin screen all use these rules.
+ */
+export async function totalsByCustomer(prisma: PrismaClient, customerId?: string): Promise<Map<string, CustomerTotals>> {
+  const result = new Map<string, CustomerTotals>();
+  if (typeof prisma.walletTransaction?.groupBy !== 'function') return result;
   const groups = await prisma.walletTransaction.groupBy({
     by: ['customerId', 'type', 'category', 'status', 'paymentMethod'],
-    where: { ...HISTORY_FILTER, customer: { deletedAt: null } },
+    where: { ...HISTORY_FILTER, ...(customerId ? { customerId } : { customer: { deletedAt: null } }) },
     _sum: { amount: true, quantity: true },
     _count: { _all: true },
   });
   for (const g of groups) {
-    const totals = result.get(g.customerId) ?? emptyTotals();
+    const totals = result.get(g.customerId) ?? { ...emptyTotals(), categories: new Map() };
     result.set(g.customerId, totals);
     if (g.status === 'Failed') totals.failedCount += g._count._all;
     if (g.status !== 'Success') continue;
@@ -49,9 +54,13 @@ export async function totalsByCustomer(prisma: PrismaClient): Promise<Map<string
       totals.totalRefunds = round4(totals.totalRefunds + amount);
     } else if (g.type === 'Deduction' || g.type === 'Debit') {
       totals.totalDeductions = round4(totals.totalDeductions + amount);
-      if (g.type === 'Deduction' && g.category && WHATSAPP_CATEGORIES.has(g.category)) {
-        totals.billedMessages += g._sum.quantity ?? 0;
-      }
+      if (!g.category) continue;
+      const entry = totals.categories.get(g.category) ?? { quantity: 0, totalCost: 0 };
+      totals.categories.set(g.category, {
+        quantity: entry.quantity + (g._sum.quantity ?? 0),
+        totalCost: round4(entry.totalCost + amount),
+      });
+      if (g.type === 'Deduction' && WHATSAPP_CATEGORIES.has(g.category)) totals.billedMessages += g._sum.quantity ?? 0;
     }
   }
   return result;

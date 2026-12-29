@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 vi.mock('argon2', () => ({ default: {} }));
 
 import { BillingService } from '../../src/modules/billing/billing.service';
+import { WalletService } from '../../src/modules/wallet/wallet.service';
 
 const url = process.env.TEST_DATABASE_URL;
 if (url) {
@@ -53,6 +54,22 @@ describe.skipIf(!url)('Super Admin billing totals (real PostgreSQL)', () => {
     db.walletTransaction.createMany({
       data: Array.from({ length: count }, () => ({ customerId, balanceAfter: 0, status: 'Success' as const, ...row })),
     });
+
+  it('gives the dashboard summary totals over every row of its own workspace', async () => {
+    const own = await workspace('INR');
+    const other = await workspace('INR');
+    await db.messagePricing.upsert({ where: { category: 'Utility' }, update: {}, create: { category: 'Utility', unitPrice: 0.5, description: 'Utility' } });
+    await rows(own, 25, { type: 'Recharge', amount: 4 });
+    await db.walletTransaction.createMany({
+      data: Array.from({ length: 60 }, () => ({ customerId: own, type: 'Deduction' as const, category: 'Utility' as const, quantity: 2, amount: 1, balanceAfter: 0, status: 'Success' as const })),
+    });
+    await rows(other, 5, { type: 'Recharge', amount: 1000 });
+
+    const env = {} as ConstructorParameters<typeof WalletService>[1];
+    const summary = await new WalletService(() => db, env).getWalletSummary(own);
+    expect(summary).toMatchObject({ totalRecharged: 100, totalDeductions: 60, billedMessages: 120, completedTopupsCount: 25 });
+    expect(summary.pricing.find((p) => p.category === 'Utility')).toMatchObject({ quantity: 120, totalCost: 60 });
+  });
 
   it('sums every row, not the latest 50, and keeps currencies apart', async () => {
     const service = new BillingService(() => db);
