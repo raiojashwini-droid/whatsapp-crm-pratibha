@@ -157,8 +157,12 @@ export class TaxDocumentService {
   }
 
   /** Credits part or all of an invoice. Credit notes of an invoice never add up past its total. */
-  async issueCreditNote(invoiceId: string, amount: number, reason: string, now = new Date()) {
-    const total = round2(amount);
+  async issueCreditNote(
+    invoiceId: string,
+    amount: number,
+    reason: string,
+    { now = new Date(), refundItemId }: { now?: Date; refundItemId?: string } = {}
+  ) {
     return this.getPrisma().$transaction(async (tx) => {
       const invoice = await tx.taxDocument.findFirst({ where: { id: invoiceId, type: 'INVOICE' } });
       if (!invoice) throw new NotFoundError('Invoice not found');
@@ -170,6 +174,8 @@ export class TaxDocumentService {
         _sum: { total: true },
       });
       const left = round2(Number(invoice.total) - Number(credited._sum.total ?? 0));
+      // A refund credits what is left if a manual credit note already covered part of it.
+      const total = refundItemId ? Math.min(round2(amount), left) : round2(amount);
       if (total <= 0 || total > left) {
         throw new BadRequestError(`At most ${left.toFixed(2)} of this invoice can still be credited`);
       }
@@ -189,6 +195,7 @@ export class TaxDocumentService {
           financialYear: year,
           customerId: invoice.customerId,
           originalDocumentId: invoice.id,
+          refundItemId: refundItemId ?? null,
           currency: invoice.currency,
           taxableValue: taxableValue.toFixed(2),
           taxAmount: taxAmount.toFixed(2),

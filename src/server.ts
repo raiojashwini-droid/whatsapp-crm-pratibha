@@ -14,6 +14,7 @@ import { deliverWriteBack, WriteBack } from './modules/integrations/writeBack';
 import { LeadsService } from './modules/leads/leads.service';
 import { WalletAlertService } from './modules/wallet/walletAlerts';
 import { TaxDocumentService } from './modules/invoices/taxDocument.service';
+import { RefundService } from './modules/refunds/refund.service';
 import { createMailer } from './common/services/mailer';
 import { AutomationsService } from './modules/automations/automations.service';
 import { CampaignsService } from './modules/campaigns/campaigns.service';
@@ -210,7 +211,11 @@ const handoverService = new HandoverService(getPrismaClient);
 const quotaService = new QuotaService(getPrismaClient);
 const walletAlertService = new WalletAlertService(getPrismaClient, createMailer(env));
 const taxDocumentService = new TaxDocumentService(getPrismaClient);
+const refundService = new RefundService(getPrismaClient, env);
 const schedulerTimer = setInterval(() => {
+  refundService.runSweep().catch((err) => {
+    logger.warn({ err }, 'Refund sweep error');
+  });
   taxDocumentService.issuePending().catch((err) => {
     logger.warn({ err }, 'Pending invoice sweep error');
   });

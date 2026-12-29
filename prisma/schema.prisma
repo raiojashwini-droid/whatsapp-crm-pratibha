@@ -314,6 +314,7 @@ model Customer {
   walletAlerts          WalletAlert[]
   subscriptionPayments  SubscriptionPayment[]
   taxDocuments          TaxDocument[]
+  refundRequests        RefundRequest[]
   rateCardVersions      RateCardVersion[]
   whatsappTemplates     WhatsAppTemplate[]
   audienceGroups        AudienceGroup[]
@@ -1160,6 +1161,7 @@ model WalletTransaction {
   pricing   MessagePricing? @relation(fields: [category], references: [category], onDelete: Restrict, onUpdate: Restrict)
   rechargeOrder RechargeOrder?
   taxDocument   TaxDocument?
+  refundItems   RefundItem[]
   message       Message?        @relation(fields: [messageId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
   @@index([customerId, createdAt])
@@ -1950,6 +1952,7 @@ model TaxDocument {
   customerId          String   @db.Uuid
   walletTransactionId String?  @unique @db.Uuid
   originalDocumentId  String?  @db.Uuid
+  refundItemId        String?  @unique @db.Uuid
   currency            String   @db.VarChar(3)
   taxableValue        Decimal  @db.Decimal(12, 2)
   taxAmount           Decimal  @db.Decimal(12, 2)
@@ -1961,7 +1964,53 @@ model TaxDocument {
   walletTransaction WalletTransaction? @relation(fields: [walletTransactionId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   originalDocument  TaxDocument?       @relation("CreditNotes", fields: [originalDocumentId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   creditNotes       TaxDocument[]      @relation("CreditNotes")
+  refundItem        RefundItem?        @relation(fields: [refundItemId], references: [id], onDelete: Restrict, onUpdate: Cascade)
 
   @@index([customerId, issuedAt])
   @@index([originalDocumentId])
+}
+
+/// A customer's request for unused wallet balance back. A Super Admin approves or rejects it.
+/// A partial unique index (migration 0036) allows one open request per workspace.
+model RefundRequest {
+  id                String    @id @default(uuid()) @db.Uuid
+  customerId        String    @db.Uuid
+  amount            Decimal   @db.Decimal(12, 2)
+  currency          String    @db.VarChar(3)
+  status            String    @default("Requested") @db.VarChar(16) // Requested|Rejected|Cancelled|Processing|Completed|PartiallyFailed|Failed
+  reason            String?   @db.VarChar(255)
+  requestedByUserId String    @db.Uuid
+  decidedByUserId   String?   @db.Uuid
+  decidedAt         DateTime?
+  decisionNote      String?   @db.VarChar(255)
+  createdAt         DateTime  @default(now())
+
+  customer Customer     @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  items    RefundItem[]
+
+  @@index([customerId, createdAt])
+}
+
+/// One gateway refund of one recharge. Its id is the gateway idempotency key.
+model RefundItem {
+  id                    String   @id @default(uuid()) @db.Uuid
+  refundRequestId       String   @db.Uuid
+  rechargeTransactionId String   @db.Uuid
+  paymentId             String   @db.VarChar(191)
+  walletAmount          Decimal  @db.Decimal(12, 2)
+  gatewayAmount         Decimal  @db.Decimal(12, 2)
+  status                String   @default("Pending") @db.VarChar(16) // Pending|Sent|Succeeded|Failed|Review
+  gatewayRefundId       String?  @unique @db.VarChar(191)
+  error                 String?  @db.VarChar(255)
+  attempts              Int      @default(0)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  request             RefundRequest     @relation(fields: [refundRequestId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  rechargeTransaction WalletTransaction @relation(fields: [rechargeTransactionId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  creditNote          TaxDocument?
+
+  @@index([refundRequestId])
+  @@index([rechargeTransactionId])
+  @@index([status])
 }

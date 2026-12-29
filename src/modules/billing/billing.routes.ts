@@ -6,6 +6,8 @@ import { getEnv, type AppEnv } from '../../config/env';
 import { createAuthenticateJwt } from '../../middleware/authenticateJwt';
 import { requireRoles } from '../../middleware/requireRoles';
 import { BillingController } from './billing.controller';
+import { addRefundAdminRoutes } from '../refunds/refund.routes';
+import { RefundService } from '../refunds/refund.service';
 import { addTaxAdminRoutes } from '../invoices/taxDocument.routes';
 import { TaxDocumentService } from '../invoices/taxDocument.service';
 import { addSubscriptionAdminRoutes } from '../subscriptions/subscriptionBilling.routes';
@@ -36,6 +38,7 @@ export function createBillingRouter(options: CreateBillingRouterOptions = {}): R
   router.delete('/rate-card/:id', asyncHandler(rates.cancel));
   addSubscriptionAdminRoutes(router, new SubscriptionBillingService(getPrismaClient));
   addTaxAdminRoutes(router, new TaxDocumentService(getPrismaClient));
+  addRefundAdminRoutes(router, new RefundService(getPrismaClient, env));
   router.get('/payment-followups', asyncHandler(controller.listFollowUps));
   router.post('/payment-followups/:id/resolve', asyncHandler(controller.resolveFollowUp));
 

@@ -7,6 +7,8 @@ import { createAuthenticateJwt } from '../../middleware/authenticateJwt';
 import { enforceTenantScope } from '../../middleware/enforceTenantScope';
 import { requireDashboardTiers } from '../../middleware/requireRoles';
 import { WalletController } from './wallet.controller';
+import { addRefundWorkspaceRoutes } from '../refunds/refund.routes';
+import { RefundService } from '../refunds/refund.service';
 import { addTaxWorkspaceRoutes } from '../invoices/taxDocument.routes';
 import { TaxDocumentService } from '../invoices/taxDocument.service';
 import { addSubscriptionWorkspaceRoutes } from '../subscriptions/subscriptionBilling.routes';
@@ -21,7 +23,8 @@ export interface CreateWalletRouterOptions {
 export function createWalletRouter(options: CreateWalletRouterOptions = {}): Router {
   const env = options.env ?? getEnv();
   const walletService = options.walletService ?? new WalletService(getPrismaClient, env);
-  const controller = new WalletController(walletService);
+  const refundService = new RefundService(getPrismaClient, env);
+  const controller = new WalletController(walletService, refundService);
   const authenticate = createAuthenticateJwt(env);
 
   const router = Router();
@@ -38,6 +41,7 @@ export function createWalletRouter(options: CreateWalletRouterOptions = {}): Rou
 
   addSubscriptionWorkspaceRoutes(router, new SubscriptionBillingService(getPrismaClient));
   addTaxWorkspaceRoutes(router, new TaxDocumentService(getPrismaClient));
+  addRefundWorkspaceRoutes(router, refundService);
   router.get('/', asyncHandler(controller.getWallet));
   router.get('/transactions', asyncHandler(controller.listTransactions));
   router.get('/statement', asyncHandler(controller.getStatement));
