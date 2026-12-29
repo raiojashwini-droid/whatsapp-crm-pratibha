@@ -736,7 +736,7 @@ export class CampaignsService {
       pricingCategory,
       unitPrice,
       estimatedTotalCost,
-      currency: 'USD',
+      currency: 'INR',
       walletBalance,
       heldBalance,
       availableBalance,
