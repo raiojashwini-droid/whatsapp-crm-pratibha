@@ -23,7 +23,8 @@ import { createLogger } from '../../config/logger';
 import { HISTORY_FILTER, ledgerEntryType } from './ledgerEntry';
 import { rearmLowBalanceAlert } from './walletAlerts';
 import { currencyOf, resolveRate } from '../rates/rateCard';
-import { currencySymbol } from '../../common/constants/currency';
+import { currencySymbol, formatMoney } from '../../common/constants/currency';
+import { queueWhatsAppAlert } from '../notifications/whatsappAlerts';
 import { quoteRecharge, readGstSettings } from '../invoices/gst';
 import { TaxDocumentService } from '../invoices/taxDocument.service';
 
@@ -260,6 +261,7 @@ export class WalletService {
       autoPauseOnZero: customer.autoPauseOnZero,
       lowBalanceThreshold:
         customer.lowBalanceThreshold == null ? null : Number(customer.lowBalanceThreshold),
+      lowBalanceMinimum: this.lowBalanceMinimum(customer.currency ?? 'INR'),
       razorpayConfigured: Boolean(this.env.RAZORPAY_KEY_ID && this.env.RAZORPAY_KEY_SECRET),
       upcomingRates,
       pricing: pricing.map((p) => {
@@ -526,6 +528,10 @@ export class WalletService {
     };
   }
 
+  private lowBalanceMinimum(currency: string): number {
+    return this.env[`LOW_BALANCE_MIN_${currency}` as 'LOW_BALANCE_MIN_INR'] ?? 0;
+  }
+
   async updateAutomationSettings(
     customerId: string,
     dto: UpdateWalletAutomationDto,
@@ -534,10 +540,16 @@ export class WalletService {
     const prisma = this.getPrisma();
     const existing = await prisma.customer.findFirst({
       where: { id: customerId, deletedAt: null },
-      select: { id: true },
+      select: { id: true, currency: true },
     });
     if (!existing) {
       throw new NotFoundError('Customer workspace not found');
+    }
+    const minimum = this.lowBalanceMinimum(existing.currency ?? 'INR');
+    if (dto.lowBalanceThreshold != null && dto.lowBalanceThreshold < minimum) {
+      throw new BadRequestError(
+        `The alert level must be at least ${formatMoney(minimum, existing.currency ?? 'INR')}`
+      );
     }
 
     await prisma.$transaction(async (tx) => {
@@ -1062,6 +1074,17 @@ export class WalletService {
             },
           });
         }
+        if (!seen) {
+          const amount = formatMoney(order.amount, order.currency);
+          await this.notifyPayment(tx, {
+            customerId: owner,
+            event: 'PAYMENT_FAILED',
+            dedupeKey: `failed:${dto.gatewayReference}`,
+            values: [amount],
+            title: 'Payment failed',
+            message: `A wallet recharge payment of ${amount} did not go through. Your balance has not changed.`,
+          });
+        }
         return { idempotent: seen, recorded: true, transaction: null };
       }
 
@@ -1118,6 +1141,15 @@ export class WalletService {
       });
 
       invoiceDue = Boolean(order.record?.taxSnapshot);
+      const paid = formatMoney(order.amount, order.currency);
+      await this.notifyPayment(tx, {
+        customerId: owner,
+        event: 'PAYMENT_SUCCESS',
+        dedupeKey: `paid:${created.id}`,
+        values: [paid, dto.gatewayReference],
+        title: 'Payment received',
+        message: `We received ${paid} and added ${formatMoney(walletCredit, order.currency)} to your wallet. Reference ${dto.gatewayReference}.`,
+      });
       return { ...asResult(created), idempotent: false };
     });
 
@@ -1128,6 +1160,33 @@ export class WalletService {
         .catch((err) => createLogger(this.env).error({ err, orderReference }, 'Invoice not issued'));
     }
     return result;
+  }
+
+  /** In-app notice and queued WhatsApp alert, saved with the payment they report. */
+  private async notifyPayment(
+    tx: Prisma.TransactionClient,
+    input: {
+      customerId: string;
+      event: 'PAYMENT_SUCCESS' | 'PAYMENT_FAILED';
+      dedupeKey: string;
+      values: string[];
+      title: string;
+      message: string;
+    }
+  ) {
+    const { customerId, event, dedupeKey, values, title, message } = input;
+    await tx.notification?.create({
+      data: {
+        customerId,
+        userId: null,
+        targetRole: 'CUSTOMER_ADMIN',
+        type: `WALLET_${event}`,
+        title,
+        message,
+        route: '/wallet',
+      },
+    });
+    await queueWhatsAppAlert(tx, this.env, { customerId, event, dedupeKey, values });
   }
 
   async deductForMessage(input: DeductForMessageInput): Promise<DeductForMessageResult> {

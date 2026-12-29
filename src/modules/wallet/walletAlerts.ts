@@ -10,6 +10,7 @@ import { createLogger } from '../../config/logger';
 import { realtimeEmitter } from '../../realtime/socket';
 import { currencyOf, resolveRate } from '../rates/rateCard';
 import { formatMoney } from '../../common/constants/currency';
+import { queueWhatsAppAlert } from '../notifications/whatsappAlerts';
 
 export const WALLET_PAUSE_REASON = 'INSUFFICIENT_BALANCE';
 export const WALLET_PAUSE_MESSAGE =
@@ -166,7 +167,7 @@ export class WalletAlertService {
             route: '/wallet',
           },
         });
-        await tx.walletAlert.create({
+        const alert = await tx.walletAlert.create({
           data: {
             customerId: row.id,
             balance: balance.toFixed(4),
@@ -175,6 +176,12 @@ export class WalletAlertService {
             emailStatus: this.mailer ? 'Pending' : 'Off',
             emailNextAttemptAt: this.mailer ? now : null,
           },
+        });
+        await queueWhatsAppAlert(tx, getEnv(), {
+          customerId: row.id,
+          event: 'LOW_BALANCE',
+          dedupeKey: `low:${alert.id}`,
+          values: [formatMoney(balance, row.currency), formatMoney(threshold, row.currency)],
         });
       }
       return rows.length;

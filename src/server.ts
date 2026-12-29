@@ -15,6 +15,7 @@ import { LeadsService } from './modules/leads/leads.service';
 import { WalletAlertService } from './modules/wallet/walletAlerts';
 import { TaxDocumentService } from './modules/invoices/taxDocument.service';
 import { RefundService } from './modules/refunds/refund.service';
+import { WhatsAppAlertService } from './modules/notifications/whatsappAlerts';
 import { createMailer } from './common/services/mailer';
 import { AutomationsService } from './modules/automations/automations.service';
 import { CampaignsService } from './modules/campaigns/campaigns.service';
@@ -212,7 +213,11 @@ const quotaService = new QuotaService(getPrismaClient);
 const walletAlertService = new WalletAlertService(getPrismaClient, createMailer(env));
 const taxDocumentService = new TaxDocumentService(getPrismaClient);
 const refundService = new RefundService(getPrismaClient, env);
+const whatsappAlertService = new WhatsAppAlertService(getPrismaClient, env, metaClient);
 const schedulerTimer = setInterval(() => {
+  whatsappAlertService.sendPending().catch((err) => {
+    logger.warn({ err }, 'WhatsApp alert sweep error');
+  });
   refundService.runSweep().catch((err) => {
     logger.warn({ err }, 'Refund sweep error');
   });

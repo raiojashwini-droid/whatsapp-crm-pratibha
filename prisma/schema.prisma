@@ -315,6 +315,7 @@ model Customer {
   subscriptionPayments  SubscriptionPayment[]
   taxDocuments          TaxDocument[]
   refundRequests        RefundRequest[]
+  whatsappAlerts        WhatsAppAlert[]
   rateCardVersions      RateCardVersion[]
   whatsappTemplates     WhatsAppTemplate[]
   audienceGroups        AudienceGroup[]
@@ -2013,4 +2014,25 @@ model RefundItem {
   @@index([refundRequestId])
   @@index([rechargeTransactionId])
   @@index([status])
+}
+
+/// A platform alert to a customer over WhatsApp, queued with the event and sent by the sweep.
+model WhatsAppAlert {
+  id                String    @id @default(uuid()) @db.Uuid
+  customerId        String    @db.Uuid
+  event             String    @db.VarChar(32) // LOW_BALANCE | PAYMENT_SUCCESS | PAYMENT_FAILED
+  dedupeKey         String    @unique @db.VarChar(191)
+  parameters        Json
+  status            String    @db.VarChar(16) // Off, Pending, Sending, Sent, Failed
+  attempts          Int       @default(0)
+  nextAttemptAt     DateTime?
+  claimedAt         DateTime?
+  sentAt            DateTime?
+  externalMessageId String?   @db.VarChar(191)
+  error             String?   @db.VarChar(500)
+  createdAt         DateTime  @default(now())
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([status, nextAttemptAt])
 }

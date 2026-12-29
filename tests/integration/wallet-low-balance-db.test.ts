@@ -185,7 +185,9 @@ describe.skipIf(!url)('low balance (real PostgreSQL)', () => {
     await service.raiseAlerts();
     expect(await w.notices()).toBe(2);
 
-    await w.setThreshold(2);
+    await expect(w.setThreshold(99)).rejects.toThrow('at least');
+    await w.setBalance(200);
+    await w.setThreshold(100);
     await w.setBalance(1);
     await service.raiseAlerts();
     expect(await w.notices()).toBe(3);
