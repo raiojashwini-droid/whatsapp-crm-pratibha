@@ -21,8 +21,8 @@ const testEnv = parseEnv({
   META_OAUTH_REDIRECT_URI: 'http://localhost:4000/api/v1/lead-sources/meta-ads/oauth/callback',
   GOOGLE_CLIENT_ID: 'google-client-123',
   GOOGLE_CLIENT_SECRET: 'google-secret-123',
+  META_ADS_REDIRECT_URI: 'http://localhost:4000/api/v1/lead-sources/meta-ads/oauth/callback',
   GOOGLE_ADS_REDIRECT_URI: 'http://localhost:4000/api/v1/lead-sources/google-ads/oauth/callback',
-  GOOGLE_ADS_DEVELOPER_TOKEN: 'dev-token-123',
 });
 
 const CUST_A = '11111111-1111-4111-8111-111111111111';
@@ -222,7 +222,7 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
         JSON.stringify({
           data: [
             {
-              id: 'meta-camp-1',
+              id: '700001',
               name: 'Meta Lead Gen Q4',
               status: 'ACTIVE',
               objective: 'OUTCOME_LEADS',
@@ -243,7 +243,7 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
         { status: 200 }
       );
     }
-    if (url.includes('/meta-camp-1') && method === 'POST') {
+    if (url.includes('/700001') && method === 'POST') {
       return new Response(JSON.stringify({ success: true }), { status: 200 });
     }
     if (url.includes('oauth2.googleapis.com/token')) {
@@ -274,7 +274,7 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
           results: [
             {
               campaign: {
-                id: 'gads-camp-1',
+                id: '800001',
                 name: 'Google Search Dental',
                 status: 'ENABLED',
               },
@@ -294,7 +294,7 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
       );
     }
     if (url.includes('/campaigns:mutate')) {
-      return new Response(JSON.stringify({ results: [{ resourceName: 'customers/4819021823/campaigns/gads-camp-1' }] }), { status: 200 });
+      return new Response(JSON.stringify({ results: [{ resourceName: 'customers/4819021823/campaigns/800001' }] }), { status: 200 });
     }
     if (url.includes('/campaignBudgets:mutate')) {
       return new Response(
@@ -320,7 +320,7 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
     slowMetaSync = false;
   });
 
-  it('connects Meta Ads, encrypts token, syncs campaigns + insights, and updates status/budget', async () => {
+  it('connects Meta Ads, encrypts token, syncs campaigns + insights, and pauses', async () => {
     const app = buildApp();
     const token = makeToken(ADMIN_A, CUST_A, ACTIVE_ROLES.CUSTOMER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN);
 
@@ -348,7 +348,7 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
     expect(syncRes.status).toBe(200);
     expect(syncRes.body.data.campaigns).toHaveLength(1);
     expect(syncRes.body.data.campaigns[0]).toMatchObject({
-      id: 'meta-camp-1',
+      id: '700001',
       platform: 'meta',
       status: 'ACTIVE',
       dailyBudget: 50,
@@ -357,38 +357,52 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
       clicks: 360,
     });
 
-    // Update campaign status & budget
-    const patchRes = await request(app)
-      .patch('/api/v1/meta-ads/campaigns/meta-camp-1')
+    // The direct route only pauses. Budgets and resume go through prepare and confirm.
+    const budgetRes = await request(app)
+      .patch('/api/v1/meta-ads/campaigns/700001')
       .set('Authorization', `Bearer ${token}`)
       .send({ platform: 'meta', status: 'PAUSED', dailyBudget: 75 });
+    expect(budgetRes.status).toBeGreaterThanOrEqual(400);
+    const resumeRes = await request(app)
+      .patch('/api/v1/meta-ads/campaigns/700001')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ platform: 'meta', status: 'ACTIVE' });
+    expect(resumeRes.status).toBeGreaterThanOrEqual(400);
+    expect(fetchCalls.filter((c) => c.method === 'POST' && c.url.includes('/700001'))).toHaveLength(0);
+
+    const patchRes = await request(app)
+      .patch('/api/v1/meta-ads/campaigns/700001')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ platform: 'meta', status: 'PAUSED' });
 
     expect(patchRes.status).toBe(200);
     expect(patchRes.body.data.campaigns[0].status).toBe('PAUSED');
-    expect(patchRes.body.data.campaigns[0].dailyBudget).toBe(75);
+    expect(patchRes.body.data.campaigns[0].dailyBudget).toBe(50);
   });
 
-  it('handles Google Ads OAuth URL, callback, automatic token refresh, and campaign sync', async () => {
+  it('keeps an earlier Google connection working on v26, refreshing without losing the webhook key', async () => {
     const app = buildApp();
     const token = makeToken(ADMIN_A, CUST_A, ACTIVE_ROLES.CUSTOMER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN);
-
-    const urlRes = await request(app)
-      .get('/api/v1/meta-ads/google/oauth/url')
-      .set('Authorization', `Bearer ${token}`);
-
-    expect(urlRes.status).toBe(200);
-    const oauthUrl = new URL(urlRes.body.data.url);
-    expect(oauthUrl.searchParams.get('scope')).toContain('adwords');
-    const state = oauthUrl.searchParams.get('state')!;
-    expect(state).toBeTruthy();
-
-    const cbRes = await request(app)
-      .get(`/api/v1/lead-sources/google-ads/oauth/callback?code=auth-code-123&state=${encodeURIComponent(state)}`)
-      .set('Accept', 'application/json');
-
-    expect(cbRes.status).toBe(200);
-    expect(cbRes.body.data.connections.google.connected).toBe(true);
-    expect(cbRes.body.data.connections.google.customerAccountId).toBe('4819021823');
+    mockDb.state.leadSources.push({
+      id: 'ls-google',
+      customerId: CUST_A,
+      sourceKey: 'google_ads',
+      name: 'Google Ads',
+      connected: true,
+      enabled: true,
+      externalAccountId: '4819021823',
+      tokenExpiresAt: null,
+      credentialsEncrypted: {
+        encrypted: encryptSecret(
+          JSON.stringify({
+            accessToken: 'google-access-token',
+            refreshToken: 'google-refresh-token',
+            webhookKey: 'lead-form-key',
+          }),
+          testEnv
+        ),
+      },
+    });
 
     // Force Google token expiry to verify refresh-token flow during sync
     const googleSource = mockDb.state.leadSources.find((s) => s.sourceKey === 'google_ads')!;
@@ -402,7 +416,7 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
     expect(fetchCalls.some((c) => c.body?.includes('grant_type=refresh_token'))).toBe(true);
     expect(syncRes.body.data.campaigns).toHaveLength(1);
     expect(syncRes.body.data.campaigns[0]).toMatchObject({
-      id: 'gads-camp-1',
+      id: '800001',
       platform: 'google',
       status: 'ACTIVE',
       dailyBudget: 40,
@@ -411,77 +425,58 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
       clicks: 240,
       budgetResourceName: 'customers/4819021823/campaignBudgets/9001',
     });
+    const stored = mockDb.state.leadSources[0].credentialsEncrypted as { encrypted: string };
+    expect(JSON.parse(decryptSecret(stored.encrypted, testEnv))).toMatchObject({
+      accessToken: 'google-refreshed-token',
+      webhookKey: 'lead-form-key',
+    });
+    const googleCalls = fetchCalls.filter((c) => c.url.includes('googleads.googleapis.com'));
+    expect(googleCalls.every((c) => c.url.includes('/v26/'))).toBe(true);
+    expect(googleCalls.every((c) => !c.body?.includes('pageSize'))).toBe(true);
 
-    // Update Google Ads campaign status + CampaignBudget amount
     const gadsPatchRes = await request(app)
-      .patch('/api/v1/meta-ads/campaigns/gads-camp-1')
+      .patch('/api/v1/meta-ads/campaigns/800001')
       .set('Authorization', `Bearer ${token}`)
-      .send({ platform: 'google', status: 'PAUSED', dailyBudget: 65 });
+      .send({ platform: 'google', status: 'PAUSED' });
     expect(gadsPatchRes.status).toBe(200);
     expect(gadsPatchRes.body.data.campaigns[0].status).toBe('PAUSED');
-    expect(gadsPatchRes.body.data.campaigns[0].dailyBudget).toBe(65);
-    const budgetCall = fetchCalls.find((c) => c.url.includes('/campaignBudgets:mutate'));
-    expect(budgetCall).toBeTruthy();
-    expect(budgetCall?.body).toContain('65000000');
+    expect(fetchCalls.some((c) => c.url.includes('/campaigns:mutate'))).toBe(true);
+    expect(fetchCalls.some((c) => c.url.includes('/campaignBudgets:mutate'))).toBe(false);
   });
 
-  it('supports Meta OAuth state validation and Meta Conversions API (CAPI) with deduplication', async () => {
+  it('keeps connection fields server-owned and requires accepting data sharing', async () => {
     const app = buildApp();
     const token = makeToken(ADMIN_A, CUST_A, ACTIVE_ROLES.CUSTOMER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN);
-
-    const metaUrlRes = await request(app)
-      .get('/api/v1/meta-ads/meta/oauth/url')
-      .set('Authorization', `Bearer ${token}`);
-    expect(metaUrlRes.status).toBe(200);
-    const metaOAuthUrl = new URL(metaUrlRes.body.data.url);
-    const metaState = metaOAuthUrl.searchParams.get('state')!;
-    expect(metaState).toBeTruthy();
-
-    const metaCbRes = await request(app)
-      .get(`/api/v1/lead-sources/meta-ads/oauth/callback?code=meta-code-123&state=${encodeURIComponent(metaState)}`)
-      .set('Accept', 'application/json');
-    expect(metaCbRes.status).toBe(200);
-    expect(metaCbRes.body.data.connections.meta.connected).toBe(true);
-
-    // Enable conversionFeedback on workspace before sending CAPI event
-    const enableCapiRes = await request(app)
-      .put('/api/v1/meta-ads')
+    const connectRes = await request(app)
+      .post('/api/v1/meta-ads/connect-meta')
       .set('Authorization', `Bearer ${token}`)
-      .send({ conversionFeedback: true });
-    expect(enableCapiRes.status).toBe(200);
+      .send({ accessToken: 'short-user-token-123456' });
+    expect(connectRes.status).toBe(200);
+    expect(connectRes.body.data.connections.meta.method).toBe('token');
 
-    // Send CAPI conversion event
-    const capiRes1 = await request(app)
+    // The client can no longer claim a connection or an ad account
+    for (const body of [{ connected: true }, { adAccountId: 'act_someone_else' }]) {
+      const rejected = await request(app)
+        .put('/api/v1/meta-ads')
+        .set('Authorization', `Bearer ${token}`)
+        .send(body);
+      expect(rejected.status).toBe(400);
+    }
+    expect(mockDb.state.metaAdsWorkspaces[0].adAccountId).toBe('act_998877');
+
+    // Switching feedback on needs the accepted notice
+    const put = (body: object) =>
+      request(app).put('/api/v1/meta-ads').set('Authorization', `Bearer ${token}`).send(body);
+    expect((await put({ conversionFeedback: true })).status).toBe(400);
+    const on = await put({ conversionFeedback: true, acceptDataSharing: true });
+    expect(on.body.data.conversionFeedback).toBe(true);
+
+    // The manual send endpoint is gone
+    const manual = await request(app)
       .post('/api/v1/meta-ads/conversions')
       .set('Authorization', `Bearer ${token}`)
-      .send({
-        eventName: 'Schedule',
-        eventId: 'evt-booking-101',
-        pixelId: 'pixel-998877',
-        phone: '+919876543210',
-        value: 150,
-        currency: 'USD',
-      });
-    expect(capiRes1.status).toBe(200);
-    expect(capiRes1.body.data.deduplicated).toBe(false);
-    expect(capiRes1.body.data.eventsReceived).toBe(1);
-    const capiCall = fetchCalls.find((c) => c.url.includes('/pixel-998877/events'));
-    expect(capiCall).toBeTruthy();
-    expect(capiCall?.body).not.toContain('+919876543210');
-
-    // Duplicate eventId is deduplicated without calling Meta again
-    const capiRes2 = await request(app)
-      .post('/api/v1/meta-ads/conversions')
-      .set('Authorization', `Bearer ${token}`)
-      .send({
-        eventName: 'Schedule',
-        eventId: 'evt-booking-101',
-        pixelId: 'pixel-998877',
-        phone: '+919876543210',
-      });
-    expect(capiRes2.status).toBe(200);
-    expect(capiRes2.body.data.deduplicated).toBe(true);
-    expect(fetchCalls.filter((c) => c.url.includes('/pixel-998877/events'))).toHaveLength(1);
+      .send({ eventName: 'Lead', eventId: 'evt-1', phone: '+919876543210' });
+    expect(manual.status).toBe(404);
   });
 
   it('computes real CRM attribution from Lead, Conversation, and Appointment records', async () => {
@@ -496,7 +491,7 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
         source: 'Meta Ads',
         phone: '+919876543210',
         phoneNormalized: '+919876543210',
-        externalCampaignId: 'meta-camp-1',
+        externalCampaignId: '700001',
         externalCampaignName: 'Meta Lead Gen Q4',
       },
       {
@@ -506,7 +501,7 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
         source: 'Google Ads',
         phone: '+919876543211',
         phoneNormalized: '+919876543211',
-        externalCampaignId: 'gads-camp-1',
+        externalCampaignId: '800001',
         externalCampaignName: 'Google Search Dental',
       }
     );
@@ -534,8 +529,8 @@ describe('F4 Meta Ads & Google Ads Integration', () => {
       bookedAppointments: 1,
       conversionRate: 50,
       byCampaign: {
-        'meta-camp-1': { leadsCount: 1, repliedCount: 1, bookedCount: 1 },
-        'gads-camp-1': { leadsCount: 1, repliedCount: 0, bookedCount: 0 },
+        '700001': { leadsCount: 1, repliedCount: 1, bookedCount: 1 },
+        '800001': { leadsCount: 1, repliedCount: 0, bookedCount: 0 },
       },
     });
   });

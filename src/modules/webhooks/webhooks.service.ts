@@ -9,6 +9,7 @@ import {
   type TelegramCommandRequest,
 } from './telegramCommands';
 import { replyAction, type WriteBack } from '../integrations/writeBack';
+import { recordAdClick } from '../integrations/conversions';
 import crypto from 'node:crypto';
 import type { Prisma, PrismaClient, TemplateCategory, TemplateStatus } from '@prisma/client';
 import { z } from 'zod';
@@ -1411,6 +1412,18 @@ export class WebhooksService {
                 ).catch(() => null);
                 if (upsertedLead?.leadCreated) newAdLead = upsertedLead.lead;
 
+                if (upsertedLead?.lead?.id && msg.referral.ctwa_clid) {
+                  await recordAdClick(prisma, {
+                    customerId: channelAccount.customerId,
+                    leadId: upsertedLead.lead.id,
+                    channelAccountId: channelAccount.id,
+                    ctwaClid: msg.referral.ctwa_clid,
+                    adId: msg.referral.source_id,
+                    sourceType: msg.referral.source_type,
+                    clickedAt: now,
+                  });
+                }
+
                 if (
                   upsertedLead?.lead?.id &&
                   !conversation.leadId &&
@@ -1577,6 +1590,29 @@ export class WebhooksService {
                 ...(webhookErrorReason ? { errorReason: webhookErrorReason } : {}),
               },
             });
+
+            // Settle the hold first: a billable delivery debits it, a failure releases it.
+            const pricing = (st as { pricing?: { billable?: unknown } }).pricing;
+            const chargeKey = (st as { biz_opaque_callback_data?: unknown }).biz_opaque_callback_data;
+            try {
+              await new WalletService(this.getPrisma, this.env).applyDeliveryStatus({
+                customerId: channelAccount.customerId,
+                status: nextStatus,
+                externalMessageId: st.id,
+                ...(typeof chargeKey === 'string' ? { chargeKey } : {}),
+                ...(typeof pricing?.billable === 'boolean' ? { billable: pricing.billable } : {}),
+              });
+            } catch (err) {
+              createLogger(this.env).error(
+                {
+                  err: err instanceof Error ? err.message : String(err),
+                  customerId: channelAccount.customerId,
+                  externalMessageId: st.id,
+                },
+                'Wallet hold settlement failed for WhatsApp message'
+              );
+              deferredError = deferredError ?? err;
+            }
 
             // Not awaited: the client's software must never slow this webhook.
             if (msgUpdate?.count) {

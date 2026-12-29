@@ -206,6 +206,9 @@ const subscriptionService = new SubscriptionService(getPrismaClient);
 const handoverService = new HandoverService(getPrismaClient);
 const quotaService = new QuotaService(getPrismaClient);
 const schedulerTimer = setInterval(() => {
+  integrationsService.processDueConversionEvents().catch((err) => {
+    logger.warn({ err }, 'Conversion event sender error');
+  });
   campaignsService.runDueScheduledCampaigns().catch((err) => {
     logger.warn({ err }, 'Scheduled campaign poller error');
   });
@@ -224,6 +227,10 @@ const schedulerTimer = setInterval(() => {
     .catch((err) => {
       logger.warn({ err }, 'Quota sweep error');
     });
+  // Runs with holds off too, so holds taken earlier still settle.
+  walletService.expireHolds().catch((err) => {
+    logger.warn({ err }, 'Wallet hold expiry sweep error');
+  });
   subscriptionService.runExpirySweep().catch((err) => {
     logger.warn({ err }, 'Subscription expiry sweep error');
   });

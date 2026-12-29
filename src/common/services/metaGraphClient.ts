@@ -15,6 +15,8 @@ export interface SendWhatsAppMessageParams {
   templateName?: string;
   templateLanguage?: string;
   templateComponents?: unknown[];
+  /** Echoed back by Meta in this message's status webhooks. */
+  callbackData?: string;
 }
 
 export interface SubmitWhatsAppTemplateParams {
@@ -153,6 +155,18 @@ export interface MetaAdCampaignSummary {
   daily_budget?: string;
   lifetime_budget?: string;
   insights?: { data?: MetaAdInsightRow[] };
+}
+
+export interface MetaCampaignBudgetRow {
+  id: string;
+  name?: string;
+  status?: string;
+  daily_budget?: string;
+  lifetime_budget?: string;
+  adsets?: {
+    data?: Array<{ status?: string; daily_budget?: string; lifetime_budget?: string }>;
+    paging?: { next?: string };
+  };
 }
 
 export function extractMetaLeadCount(actions?: MetaAdInsightAction[]): number {
@@ -366,6 +380,8 @@ export class MetaGraphClient {
     if (params.messagingAccountId) {
       payload.messaging_account_id = params.messagingAccountId;
     }
+
+    if (params.callbackData) payload.biz_opaque_callback_data = params.callbackData;
 
     const res = await this.requestJson<{ messages?: Array<{ id?: string }> }>(
       this.buildUrl(`/${params.phoneNumberId}/messages`),
@@ -1001,20 +1017,18 @@ export class MetaGraphClient {
   }): Promise<
     Array<{ id: string; account_id: string; name?: string; currency?: string; timezone_name?: string; account_status?: number }>
   > {
-    const res = await this.requestJson<{
-      data?: Array<{ id: string; account_id: string; name?: string; currency?: string; timezone_name?: string; account_status?: number }>;
-    }>(
+    return this.requestPaginated(
       this.buildUrl('/me/adaccounts?fields=id,account_id,name,currency,timezone_name,account_status&limit=50'),
-      params.accessToken,
-      { method: 'GET' }
+      params.accessToken
     );
-    return Array.isArray(res.data) ? res.data : [];
   }
 
   private async requestPaginated<T>(
     initialUrl: string,
     accessToken: string,
-    maxPages = 10
+    maxPages = 10,
+    /** Fail instead of returning a partial list. Set when totals depend on every row. */
+    complete = false
   ): Promise<T[]> {
     const rows: T[] = [];
     let nextUrl: string | undefined = initialUrl;
@@ -1034,7 +1048,32 @@ export class MetaGraphClient {
       page += 1;
     }
 
+    if (complete && nextUrl) {
+      throw new MetaGraphError('Too many results to read completely', 502);
+    }
     return rows;
+  }
+
+  /** Every campaign that is not deleted or archived, with its own and its ad sets' budgets. */
+  async listCampaignBudgets(params: { adAccountId: string; accessToken: string }): Promise<MetaCampaignBudgetRow[]> {
+    const cleanId = params.adAccountId.startsWith('act_') ? params.adAccountId : `act_${params.adAccountId}`;
+    return this.requestPaginated<MetaCampaignBudgetRow>(
+      this.buildUrl(
+        `/${cleanId}/campaigns?fields=id,name,status,daily_budget,lifetime_budget,adsets.limit(100){status,daily_budget,lifetime_budget}&limit=50`
+      ),
+      params.accessToken,
+      40,
+      true
+    );
+  }
+
+  /** The ad account a campaign belongs to, without the act_ prefix. */
+  async getCampaignAccountId(params: { campaignId: string; accessToken: string }): Promise<string> {
+    const res = await this.requestJson<{ account_id?: string }>(
+      this.buildUrl(`/${encodeURIComponent(params.campaignId)}?fields=account_id`),
+      params.accessToken
+    );
+    return res.account_id ?? '';
   }
 
   async getAdCampaignsWithInsights(params: {
@@ -1108,35 +1147,29 @@ export class MetaGraphClient {
     );
   }
 
-  async sendConversionEvent(params: {
-    pixelId: string;
+  /** The dataset linked to a WhatsApp Business Account; Meta returns the existing one. */
+  async getOrCreateDataset(params: { wabaId: string; accessToken: string }): Promise<string> {
+    const res = await this.requestJson<{ id?: string }>(
+      this.buildUrl(`/${encodeURIComponent(params.wabaId)}/dataset`),
+      params.accessToken,
+      { method: 'POST', body: JSON.stringify({}) }
+    );
+    if (!res.id) throw new MetaGraphError('Meta returned no dataset for this WhatsApp account', 502);
+    return String(res.id);
+  }
+
+  /** Sent once: requestJson does not repeat a POST. */
+  async sendBusinessMessagingEvent(params: {
+    datasetId: string;
     accessToken: string;
     eventName: string;
     eventTime: number;
     eventId: string;
-    actionSource?: 'business_messaging' | 'website' | 'system_generated';
-    phone?: string;
-    email?: string;
-    ctwaClid?: string;
-    customData?: Record<string, unknown>;
+    wabaId: string;
+    ctwaClid: string;
   }): Promise<{ events_received?: number; fbtrace_id?: string }> {
-    const hashSha256 = (val: string) =>
-      crypto.createHash('sha256').update(val.trim().toLowerCase()).digest('hex');
-
-    const userData: Record<string, unknown> = {};
-    if (params.phone) {
-      const digits = params.phone.replace(/\D/g, '');
-      if (digits) userData.ph = [hashSha256(digits)];
-    }
-    if (params.email) {
-      userData.em = [hashSha256(params.email)];
-    }
-    if (params.ctwaClid) {
-      userData.ctwa_clid = params.ctwaClid;
-    }
-
     return this.requestJson<{ events_received?: number; fbtrace_id?: string }>(
-      this.buildUrl(`/${encodeURIComponent(params.pixelId)}/events`),
+      this.buildUrl(`/${encodeURIComponent(params.datasetId)}/events`),
       params.accessToken,
       {
         method: 'POST',
@@ -1146,14 +1179,26 @@ export class MetaGraphClient {
               event_name: params.eventName,
               event_time: params.eventTime,
               event_id: params.eventId,
-              action_source: params.actionSource ?? 'business_messaging',
-              user_data: userData,
-              ...(params.customData ? { custom_data: params.customData } : {}),
+              action_source: 'business_messaging',
+              messaging_channel: 'whatsapp',
+              user_data: {
+                whatsapp_business_account_id: params.wabaId,
+                ctwa_clid: params.ctwaClid,
+              },
             },
           ],
         }),
       }
     );
+  }
+
+  async getAdCampaignId(params: { adId: string; accessToken: string }): Promise<string | null> {
+    const res = await this.requestJson<{ campaign?: { id?: string } }>(
+      this.buildUrl(`/${encodeURIComponent(params.adId)}?fields=campaign{id}`),
+      params.accessToken,
+      { method: 'GET' }
+    );
+    return res.campaign?.id ?? null;
   }
 }
 

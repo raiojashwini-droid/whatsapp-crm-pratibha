@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { DASHBOARD_TIERS } from '../../common/constants/roles';
 import { UnauthorizedError } from '../../common/errors/AppError';
@@ -18,6 +18,8 @@ import { enqueueMetaAdsSyncJob } from '../../queues';
 import { ClientPullService, type PullMode } from './clientPull.service';
 import {
   assignIntegrationLicenseDtoSchema,
+  confirmAdAccountDtoSchema,
+  exchangeAdCodeDtoSchema,
   connectMetaAdsDtoSchema,
   createExternalIntegrationDtoSchema,
   createInstagramRuleDtoSchema,
@@ -26,8 +28,11 @@ import {
   metaAdsAnalyticsQuerySchema,
   metaConnectPageDtoSchema,
   metaOAuthPagesDtoSchema,
-  sendMetaConversionEventDtoSchema,
   syncMetaAdsDtoSchema,
+  adCampaignParamSchema,
+  confirmAdActionDtoSchema,
+  prepareAdActionDtoSchema,
+  setAdSpendLimitsDtoSchema,
   updateAdCampaignDtoSchema,
   updateExternalIntegrationDtoSchema,
   updateInstagramRuleDtoSchema,
@@ -52,6 +57,22 @@ function getActor(req: Parameters<Parameters<typeof asyncHandler>[0]>[0]) {
     userId: req.user.userId,
     role: req.user.role,
     tenantCustomerId: req.tenantCustomerId ?? null,
+  };
+}
+
+function adOAuthReturn(env: AppEnv, platform: 'meta' | 'google') {
+  return (req: Request, res: Response) => {
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+    const base =
+      env.ADS_CONNECT_RETURN_URL ||
+      `${env.CORS_ORIGINS[0]?.replace(/\/+$/, '') || 'http://localhost:5173'}/ads-connect`;
+    const fragment = new URLSearchParams(
+      code && state ? { platform, code, state } : { platform, error: 'cancelled' }
+    );
+    res.set('Cache-Control', 'no-store');
+    res.set('Referrer-Policy', 'no-referrer');
+    res.redirect(`${base}#${fragment.toString()}`);
   };
 }
 
@@ -80,42 +101,10 @@ export function createLeadSourcesRouter(options: CreateIntegrationsRouterOptions
     res.redirect(`${redirectBase}${sep}googleSheets=connected`);
   }));
 
-  router.get('/google-ads/oauth/callback', asyncHandler(async (req, res) => {
-    const code = typeof req.query.code === 'string' ? req.query.code : '';
-    const state = typeof req.query.state === 'string' ? req.query.state : '';
-    if (!code || !state) {
-      res.status(400).json({ error: 'Missing Google Ads OAuth code or state' });
-      return;
-    }
-    const result = await service.handleGoogleAdsOAuthCallback(code, state);
-    if (req.accepts('json') && !req.accepts('html')) {
-      sendSuccess(res, result);
-      return;
-    }
-    const redirectBase =
-      env.GOOGLE_OAUTH_SUCCESS_REDIRECT_URL ||
-      `${env.CORS_ORIGINS[0]?.replace(/\/+$/, '') || 'http://localhost:5173'}/admin/meta-ads`;
-    const sep = redirectBase.includes('?') ? '&' : '?';
-    res.redirect(`${redirectBase}${sep}googleAds=connected`);
-  }));
-
-  router.get('/meta-ads/oauth/callback', asyncHandler(async (req, res) => {
-    const code = typeof req.query.code === 'string' ? req.query.code : '';
-    const state = typeof req.query.state === 'string' ? req.query.state : '';
-    if (!code || !state) {
-      res.status(400).json({ error: 'Missing Meta Ads OAuth code or state' });
-      return;
-    }
-    const result = await service.handleMetaAdsOAuthCallback(code, state);
-    if (req.accepts('json') && !req.accepts('html')) {
-      sendSuccess(res, result);
-      return;
-    }
-    const redirectBase =
-      `${env.CORS_ORIGINS[0]?.replace(/\/+$/, '') || 'http://localhost:5173'}/admin/meta-ads`;
-    const sep = redirectBase.includes('?') ? '&' : '?';
-    res.redirect(`${redirectBase}${sep}metaAds=connected`);
-  }));
+  // Ad OAuth callbacks exchange nothing. They hand code and state to the frontend in the URL
+  // fragment, and the signed-in admin who started the flow exchanges them.
+  router.get('/google-ads/oauth/callback', adOAuthReturn(env, 'google'));
+  router.get('/meta-ads/oauth/callback', adOAuthReturn(env, 'meta'));
 
   router.use(
     createAuthenticateJwt(env),
@@ -201,6 +190,18 @@ export function createMetaAdsRouter(options: CreateIntegrationsRouterOptions = {
   router.get('/google/oauth/url', asyncHandler(async (req, res) => {
     sendSuccess(res, await service.getGoogleAdsOAuthUrl(getActor(req)));
   }));
+  router.post('/connect/exchange', asyncHandler(async (req, res) => {
+    const dto = exchangeAdCodeDtoSchema.parse(req.body);
+    sendSuccess(res, await service.exchangeAdCode(dto, getActor(req)));
+  }));
+  router.post('/connect/confirm', asyncHandler(async (req, res) => {
+    const dto = confirmAdAccountDtoSchema.parse(req.body);
+    sendSuccess(res, await service.confirmAdAccount(dto, getActor(req)));
+  }));
+  router.delete('/connections/:platform', asyncHandler(async (req, res) => {
+    const platform = z.enum(['meta', 'google']).parse(req.params.platform);
+    sendSuccess(res, await service.disconnectAdAccount(platform, getActor(req)));
+  }));
   router.post('/sync', asyncHandler(async (req, res) => {
     const hasBody = req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0;
     const dto = hasBody ? syncMetaAdsDtoSchema.parse(req.body) : {};
@@ -221,13 +222,25 @@ export function createMetaAdsRouter(options: CreateIntegrationsRouterOptions = {
     sendSuccess(res, await service.syncAdsCampaigns(getActor(req), dto));
   }));
   router.patch('/campaigns/:campaignId', asyncHandler(async (req, res) => {
-    const campaignId = z.string().trim().min(1).max(128).parse(req.params.campaignId);
+    const campaignId = adCampaignParamSchema.parse(req.params.campaignId);
     const dto = updateAdCampaignDtoSchema.parse(req.body);
     sendSuccess(res, await service.updateAdCampaign(campaignId, dto, getActor(req)));
   }));
-  router.post('/conversions', asyncHandler(async (req, res) => {
-    const dto = sendMetaConversionEventDtoSchema.parse(req.body);
-    sendSuccess(res, await service.sendMetaConversionEvent(dto, getActor(req)));
+  router.put('/spend-limits', asyncHandler(async (req, res) => {
+    const dto = setAdSpendLimitsDtoSchema.parse(req.body);
+    sendSuccess(res, await service.setAdSpendLimits(dto, getActor(req)));
+  }));
+  router.post('/ad-actions', asyncHandler(async (req, res) => {
+    const dto = prepareAdActionDtoSchema.parse(req.body);
+    sendSuccess(res, await service.prepareAdAction(dto, getActor(req)));
+  }));
+  router.post('/ad-actions/:id/confirm', asyncHandler(async (req, res) => {
+    const id = z.string().uuid().parse(req.params.id);
+    const dto = confirmAdActionDtoSchema.parse(req.body);
+    sendSuccess(res, await service.confirmAdAction(id, dto, getActor(req)));
+  }));
+  router.get('/conversion-events', asyncHandler(async (req, res) => {
+    sendSuccess(res, await service.listConversionEvents(getActor(req)));
   }));
 
   return router;

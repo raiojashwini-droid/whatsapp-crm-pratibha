@@ -5,6 +5,7 @@ import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
 import { buildPaginationMeta, paginationQuerySchema } from '../../common/utils/pagination';
 import { getPrismaClient } from '../../config/database';
 import type { AutomationsService } from '../automations/automations.service';
+import { queueBookingConversion } from '../integrations/conversions';
 
 export const appointmentStatusEnum = z.enum([
   'Scheduled',
@@ -150,6 +151,8 @@ export class AppointmentsService {
         notes: dto.notes ?? null,
       },
     }));
+
+    await queueBookingConversion(prisma, created);
 
     if (this.automationsService) {
       await this.automationsService.handleAppointmentBooked(created).catch(() => {});

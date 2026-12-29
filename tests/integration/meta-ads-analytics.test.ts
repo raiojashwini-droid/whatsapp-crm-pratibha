@@ -411,7 +411,14 @@ describe('Meta Ads Analytics, Insights Pagination, Retries & Tenant Uniqueness',
       leadSource: {
         findMany: async ({ where }: { where: { customerId: string } }) =>
           Array.from(leadSources.values()).filter((s) => s.customerId === where.customerId),
-        findUnique: async () => null,
+        findUnique: async ({
+          where,
+        }: {
+          where: { customerId_sourceKey: { customerId: string; sourceKey: string } };
+        }) =>
+          leadSources.get(
+            `${where.customerId_sourceKey.customerId}:${where.customerId_sourceKey.sourceKey}`
+          ) ?? null,
         update: async ({
           where,
           data,

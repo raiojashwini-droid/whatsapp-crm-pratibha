@@ -1,4 +1,4 @@
-# Wallet ledger (WL-2)
+# Wallet ledger (WL-2, WL-3)
 
 `WalletTransaction` is the ledger: the application only appends to it. Pending and failed gateway
 payments live in `RechargeOrder`, which is mutable.
@@ -26,7 +26,7 @@ as a follow-up.
 ## Release 2: block UPDATE, DELETE and TRUNCATE
 
 Not in `prisma/migrations` yet, on purpose: deploys run `prisma migrate deploy`. After release 1 has
-taken real recharges, add this as migration `0025_wallet_ledger_append_only`.
+taken real recharges, add this as migration `0026_wallet_ledger_append_only`.
 
 <!-- sql:append-only -->
 ```sql
@@ -38,7 +38,14 @@ CREATE TRIGGER "WalletTransaction_no_change" BEFORE UPDATE OR DELETE ON "WalletT
   FOR EACH ROW EXECUTE FUNCTION wallet_ledger_append_only();
 CREATE TRIGGER "WalletTransaction_no_truncate" BEFORE TRUNCATE ON "WalletTransaction"
   FOR EACH STATEMENT EXECUTE FUNCTION wallet_ledger_append_only();
+ALTER TABLE "WalletTransaction" ADD CONSTRAINT "WalletTransaction_debit_link_check" CHECK (
+  "entryType" IS DISTINCT FROM 'Debit' OR "messageId" IS NOT NULL OR "usageReference" IS NOT NULL
+) NOT VALID;
 ```
+
+The last statement makes every new debit name its message or usage record. `NOT VALID` leaves
+older rows unchecked. Apply this only after the WL-3 code is deployed and stable, because older
+code writes debits without a link.
 
 To remove it (required before rolling back to code older than release 1, which updates rows):
 
@@ -47,6 +54,7 @@ To remove it (required before rolling back to code older than release 1, which u
 DROP TRIGGER "WalletTransaction_no_change" ON "WalletTransaction";
 DROP TRIGGER "WalletTransaction_no_truncate" ON "WalletTransaction";
 DROP FUNCTION wallet_ledger_append_only();
+ALTER TABLE "WalletTransaction" DROP CONSTRAINT IF EXISTS "WalletTransaction_debit_link_check";
 ```
 
 ## Rolling back release 1
@@ -181,3 +189,74 @@ HAVING c."walletBalance" - COALESCE(SUM(CASE
        END), 0) > 0.0001
 ORDER BY difference DESC;
 ```
+
+## Holds (WL-3)
+
+With `WALLET_HOLDS_ENABLED=true` a WhatsApp send holds the price instead of debiting it.
+
+| Event | Ledger | Balance |
+|---|---|---|
+| Send | `Hold`, key `<k>:hold` | reserved + price |
+| Meta `delivered` or `read` | `Debit`, key `<k>` | wallet − price, reserved − price |
+| Send or delivery failed, `billable: false`, or expired | `Release`, key `<k>:release` | reserved − price |
+
+- `<k>` is `wa_msg_<messageId>`, then `:r1`, `:r2` for later attempts. It is sent to Meta as
+  `biz_opaque_callback_data`; statuses without it are matched by the provider message id.
+- A hold with no final status is settled after `WALLET_HOLD_EXPIRY_DAYS` (default 30) by the
+  60-second scheduler: debited if the message is marked delivered or read, otherwise released.
+- A delivery that arrives after a release is debited if the available balance covers it. If not, it
+  is listed as an `UncollectedDelivery` payment follow-up. A release for `billable: false` is final.
+- Messages debited before holds were switched on keep their debit and are not charged again.
+- Telegram sends are free and never held.
+
+### Deploy
+
+1. Deploy releases WL-1 and WL-2 first, and confirm they work.
+2. Check that every workspace that sends also receives `delivered` statuses. One that does not
+   would have all its holds released after expiry, so its messages would go free.
+3. Check for leftover reservations, which would reduce available balance:
+   `SELECT "id", "reservedBalance" FROM "Customer" WHERE "reservedBalance" <> 0;`
+4. Deploy this release with `WALLET_HOLDS_ENABLED=false` (migration `0025_message_holds` runs on
+   start). Then deploy the frontend.
+5. Set `WALLET_HOLDS_ENABLED=true`.
+
+### Rollback
+
+Normal: set `WALLET_HOLDS_ENABLED=false`. New sends debit as before and open holds still settle.
+
+Back to code older than WL-3:
+
+1. Set `WALLET_HOLDS_ENABLED=false`.
+2. If the 0026 triggers are applied, drop the debit link constraint (in the block above).
+3. Stop the app, so nothing settles while the script runs.
+4. Release every open hold with the script below. **Those messages are then free.**
+
+<!-- sql:release-open-holds -->
+```sql
+BEGIN;
+SELECT "id" FROM "Customer" WHERE "id" IN (SELECT "customerId" FROM "MessageHold" WHERE "status" = 'Held') FOR UPDATE;
+INSERT INTO "WalletTransaction"
+  ("id", "customerId", "messageId", "campaignId", "type", "entryType", "category", "amount", "balanceAfter", "status", "gatewayReference", "note")
+SELECT gen_random_uuid(), h."customerId", h."messageId", t."campaignId", 'Release', 'Release', t."category",
+  h."amount", c."walletBalance", 'Released', h."chargeKey" || ':release', 'Hold released: rollback'
+FROM "MessageHold" h
+JOIN "Customer" c ON c."id" = h."customerId"
+LEFT JOIN "WalletTransaction" t ON t."gatewayReference" = h."chargeKey" || ':hold'
+WHERE h."status" = 'Held';
+UPDATE "Customer" c SET "reservedBalance" = GREATEST(0, c."reservedBalance" - x.total)
+FROM (SELECT "customerId", SUM("amount") AS total FROM "MessageHold" WHERE "status" = 'Held' GROUP BY "customerId") x
+WHERE c."id" = x."customerId";
+UPDATE "MessageHold" SET "status" = 'Released', "releaseReason" = 'rollback', "updatedAt" = now()
+WHERE "status" = 'Held';
+COMMIT;
+```
+
+5. Old code cannot read the `UncollectedDelivery` reason. Save these rows, then delete them:
+
+<!-- sql:remove-uncollected -->
+```sql
+SELECT * FROM "PaymentFollowUp" WHERE "reason" = 'UncollectedDelivery';
+DELETE FROM "PaymentFollowUp" WHERE "reason" = 'UncollectedDelivery';
+```
+
+6. Deploy the old code. Leave migration `0025` applied.

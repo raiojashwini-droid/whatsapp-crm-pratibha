@@ -46,6 +46,8 @@ export interface SendDirectWhatsAppResult {
   /** Machine-readable failure class so callers (campaigns) can pause instead of failing. */
   errorCode?: 'QUOTA_EXHAUSTED' | 'INSUFFICIENT_BALANCE' | 'SPEND_CAP_EXCEEDED';
   walletDeducted?: number;
+  /** Held until delivery is confirmed; not yet debited. */
+  walletHeld?: number;
   /** False when sending the same message again cannot succeed without someone fixing the cause. */
   retryable?: boolean;
 }
@@ -257,6 +259,7 @@ export class WhatsAppDispatchService {
       category: pricingCategory,
       quantity: 1,
       idempotencyKey: messageChargeKey(msg.id),
+      messageId: msg.id,
       campaignId: campaign.campaignId ?? null,
       note: `Outbound WhatsApp message (${msg.id})`,
     });
@@ -286,6 +289,7 @@ export class WhatsAppDispatchService {
         to: msg.conversation.externalContactId,
         type: msgType,
         body: msg.body,
+        ...(deduction.held ? { callbackData: chargeKey } : {}),
         mediaUrl: msg.mediaUrl,
         ...(template
           ? {
@@ -326,6 +330,17 @@ export class WhatsAppDispatchService {
 
       // Permanent failure or final retry exhausted: give the quota slot back and refund wallet
       await this.quotaService.release(msg.id);
+      if (deduction.held && typeof this.walletService.refundLatestMessageCharge === 'function') {
+        // Releases the hold while the message is still 'queued'.
+        await this.walletService
+          .refundLatestMessageCharge({
+            customerId: msg.customerId,
+            messageId: msg.id,
+            expect: { status: 'queued' },
+            note: `Release for failed outbound WhatsApp message (${msg.id})`,
+          })
+          .catch((err) => this.logRefundError(err, msg.customerId, msg.id));
+      }
       if (
         deduction.deducted > 0 &&
         typeof this.walletService.refundMessageDeduction === 'function'
@@ -487,6 +502,7 @@ export class WhatsAppDispatchService {
       quantity: 1,
       campaignId: params.campaignId ?? null,
       idempotencyKey: messageChargeKey(msgRecord.id),
+      messageId: msgRecord.id,
       note: params.note ?? `WhatsApp ${params.type} message to ${normalizedPhone}`,
     });
 
@@ -522,6 +538,7 @@ export class WhatsAppDispatchService {
           to: normalizedPhone,
           type: params.type,
           body: params.body,
+          ...(deduction.held ? { callbackData: chargeKey } : {}),
           templateName: params.templateName,
           templateLanguage: params.templateLanguage,
           templateComponents: params.templateComponents,
@@ -543,6 +560,7 @@ export class WhatsAppDispatchService {
           messageId: msgRecord.id,
           externalMessageId: sent.externalMessageId,
           walletDeducted: deduction.deducted,
+          ...(deduction.held ? { walletHeld: deduction.held } : {}),
         };
       } catch (err) {
         lastErr = err;
@@ -564,6 +582,17 @@ export class WhatsAppDispatchService {
     }
 
     await this.quotaService.release(msgRecord.id);
+    if (deduction.held && typeof this.walletService.refundLatestMessageCharge === 'function') {
+      // Releases the hold while the message is still 'queued'.
+      await this.walletService
+        .refundLatestMessageCharge({
+          customerId: params.customerId,
+          messageId: msgRecord.id,
+          expect: { status: 'queued' },
+          note: `Release for failed WhatsApp ${params.type} message (${msgRecord.id})`,
+        })
+        .catch((err) => this.logRefundError(err, params.customerId, msgRecord.id));
+    }
     if (
       deduction.deducted > 0 &&
       typeof this.walletService.refundMessageDeduction === 'function'

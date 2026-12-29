@@ -35,6 +35,12 @@ export const envSchema = z.object({
   JWT_REFRESH_EXPIRES_IN: z.string().trim().min(1).default('7d'),
   JWT_REFRESH_TTL_DAYS: z.coerce.number().int().min(1).max(90).default(7),
   WALLET_WEBHOOK_SECRET: z.string().trim().min(16).optional(),
+  // Hold the price on send and debit on delivery, instead of debiting on send.
+  WALLET_HOLDS_ENABLED: z
+    .union([z.boolean(), z.enum(['true', 'false'])])
+    .default('false')
+    .transform((val) => val === true || val === 'true'),
+  WALLET_HOLD_EXPIRY_DAYS: z.coerce.number().int().min(1).max(90).default(30),
   TELEGRAM_WEBHOOK_SECRET: z.string().trim().min(16).optional(),
   ENCRYPTION_KEY: z.string().trim().min(32).optional(),
   INBOUND_SIGNATURE_TOLERANCE_SEC: z.coerce.number().int().min(30).max(3600).default(300),
@@ -49,7 +55,17 @@ export const envSchema = z.object({
   GOOGLE_CLIENT_SECRET: z.string().trim().min(6).optional(),
   GOOGLE_REDIRECT_URI: z.string().trim().url().optional(),
   GOOGLE_ADS_REDIRECT_URI: z.string().trim().url().optional(),
-  GOOGLE_ADS_DEVELOPER_TOKEN: z.string().trim().min(6).optional(),
+  // Meta ad account OAuth. Separate from META_OAUTH_REDIRECT_URI, which the Page login uses.
+  META_ADS_REDIRECT_URI: z.string().trim().url().optional(),
+  // Frontend page that receives the ad OAuth result. Defaults to <first CORS origin>/ads-connect.
+  ADS_CONNECT_RETURN_URL: z.string().trim().url().optional(),
+  // How old an ad click may be to get credit for a conversion. Meta documents no limit.
+  CAPI_CLICK_MAX_AGE_DAYS: z.coerce.number().int().min(1).max(3650).default(90),
+  // Pasting a Meta token by hand. Turn off once Meta approves the app.
+  ADS_TOKEN_PASTE_ENABLED: z
+    .union([z.boolean(), z.enum(['true', 'false'])])
+    .default('true')
+    .transform((value) => value === true || value === 'true'),
   GOOGLE_OAUTH_SUCCESS_REDIRECT_URL: z.string().trim().url().optional(),
   OPENAI_API_KEY: z.string().trim().min(10).optional(),
   OPENAI_MODEL: z.string().trim().min(2).default('gpt-4o-mini'),

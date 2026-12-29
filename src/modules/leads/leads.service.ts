@@ -18,6 +18,7 @@ import { GOOGLE_DATA_SOURCES } from '../../common/constants/googleData';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { getPrismaClient } from '../../config/database';
 import { realtimeEmitter } from '../../realtime/socket';
+import { moveConversionsOnLeadMerge, queueConversion } from '../integrations/conversions';
 import type { AutomationsService } from '../automations/automations.service';
 import type {
   AssignLeadDto,
@@ -430,10 +431,21 @@ export class LeadsService {
       return updated;
     };
 
-    if (typeof prisma.$transaction === 'function') {
-      return prisma.$transaction((tx) => runInTx(tx as unknown as typeof prisma));
+    const updated =
+      typeof prisma.$transaction === 'function'
+        ? await prisma.$transaction((tx) => runInTx(tx as unknown as typeof prisma))
+        : await runInTx(prisma);
+
+    // After the transaction, so ad reporting can never undo the lead change
+    if (dto.stage === 'Qualified' && existing.stage !== 'Qualified' && existing.customerId) {
+      await queueConversion(prisma, {
+        customerId: existing.customerId,
+        leadIds: [existing.id],
+        eventName: 'QualifiedLead',
+        eventTime: new Date(),
+      });
     }
-    return runInTx(prisma);
+    return updated;
   }
 
   async claim(id: string, actor: LeadActorContext) {
@@ -536,6 +548,8 @@ export class LeadsService {
         where: { leadId: sourceLead.id },
         data: { leadId: targetLead.id },
       });
+
+      await moveConversionsOnLeadMerge(tx as unknown as PrismaClient, sourceLead.id, targetLead.id);
 
       await tx.lead.update({
         where: { id: sourceLead.id },

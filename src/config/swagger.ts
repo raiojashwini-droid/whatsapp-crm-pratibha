@@ -448,6 +448,18 @@ export function buildOpenApiSpec(env: Pick<AppEnv, 'PORT' | 'API_PREFIX'>) {
         get: { tags: ['Integrations'], security: [{ bearerAuth: [] }], summary: 'Get Meta Ads workspace', responses: { '200': { description: 'OK' } } },
         put: { tags: ['Integrations'], security: [{ bearerAuth: [] }], summary: 'Update Meta Ads workspace', responses: { '200': { description: 'OK' } } },
       },
+      [`${env.API_PREFIX}/meta-ads/campaigns/{campaignId}`]: {
+        patch: { tags: ['Integrations'], security: [{ bearerAuth: [] }], summary: 'Pause an ad campaign (pause only)', responses: { '200': { description: 'OK' } } },
+      },
+      [`${env.API_PREFIX}/meta-ads/spend-limits`]: {
+        put: { tags: ['Integrations'], security: [{ bearerAuth: [] }], summary: 'Set ad spend caps (workspace admin)', responses: { '200': { description: 'OK' } } },
+      },
+      [`${env.API_PREFIX}/meta-ads/ad-actions`]: {
+        post: { tags: ['Integrations'], security: [{ bearerAuth: [] }], summary: 'Prepare a resume or budget change for confirmation', responses: { '200': { description: 'OK' } } },
+      },
+      [`${env.API_PREFIX}/meta-ads/ad-actions/{id}/confirm`]: {
+        post: { tags: ['Integrations'], security: [{ bearerAuth: [] }], summary: 'Confirm a prepared ad change once', responses: { '200': { description: 'OK' } } },
+      },
       [`${env.API_PREFIX}/external-integrations`]: {
         get: { tags: ['Integrations'], security: [{ bearerAuth: [] }], summary: 'List external integrations', responses: { '200': { description: 'OK' } } },
         post: { tags: ['Integrations'], security: [{ bearerAuth: [] }], summary: 'Create external integration', responses: { '201': { description: 'Created' } } },

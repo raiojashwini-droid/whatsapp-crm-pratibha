@@ -695,9 +695,12 @@ export class CampaignsService {
 
     const customer = await prisma.customer.findUnique({
       where: { id: customerId },
-      select: { walletBalance: true },
+      select: { walletBalance: true, reservedBalance: true },
     });
     const walletBalance = Number(customer?.walletBalance ?? 0);
+    // Money held for sent messages cannot pay for this campaign.
+    const heldBalance = Number(customer?.reservedBalance ?? 0);
+    const availableBalance = Number((walletBalance - heldBalance).toFixed(4));
 
     // Monthly WhatsApp quota (Telegram is not quota-limited).
     const quota =
@@ -727,7 +730,9 @@ export class CampaignsService {
       estimatedTotalCost,
       currency: 'USD',
       walletBalance,
-      sufficientBalance: walletBalance >= estimatedTotalCost,
+      heldBalance,
+      availableBalance,
+      sufficientBalance: availableBalance >= estimatedTotalCost,
     };
   }
 

@@ -21,6 +21,7 @@ import { getEnv, type AppEnv } from '../../config/env';
 import { realtimeEmitter } from '../../realtime/socket';
 import { AutomationsService } from '../automations/automations.service';
 import { upsertSharedLeadSafe, type LeadAttributionPayload } from '../leads/sharedLead.utils';
+import { queueBookingConversion } from '../integrations/conversions';
 
 export const inboundEventTypeEnum = z.enum([
   'customer.upsert',
@@ -927,6 +928,7 @@ export class IngestService {
           },
         });
 
+        await queueBookingConversion(prisma, appointment);
         await this.automationsService.handleAppointmentBooked(appointment).catch(() => {});
         eventSummary = { ...eventSummary, appointmentId: appointment.id, status: appointment.status };
       } else if (dto.eventType === 'appointment.rescheduled') {
