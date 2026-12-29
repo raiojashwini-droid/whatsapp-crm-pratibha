@@ -1,13 +1,14 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { UnauthorizedError } from '../../common/errors/AppError';
+import { WALLET_CURRENCIES } from '../../common/constants/currency';
 import { sendSuccess } from '../../common/responses/apiResponse';
 import type { BillingActorContext } from '../billing/billing.service';
 import { pricingCategoryEnum } from '../wallet/wallet.dto';
 import type { RateCardService } from './rateCard.service';
 
 const querySchema = z.object({
-  currency: z.enum(['INR']).default('INR'),
+  currency: z.enum(WALLET_CURRENCIES).default('INR'),
   customerId: z.string().uuid().optional(),
 });
 
@@ -16,7 +17,7 @@ const amount = z.number().min(0).max(1000);
 export const publishRateDtoSchema = z
   .object({
     category: pricingCategoryEnum,
-    currency: z.enum(['INR']).default('INR'),
+    currency: z.enum(WALLET_CURRENCIES).default('INR'),
     customerId: z.string().uuid().optional(),
     metaCost: amount.nullish(),
     margin: amount.nullish(),

@@ -277,6 +277,7 @@ model Customer {
   country               String?        @db.VarChar(64)
   activeSeats           Int            @default(1)
   monthlyQuota          Int            @default(1000)
+  currency              String         @default("INR") @db.VarChar(3) // wallet currency
   walletBalance         Decimal        @default(0.0000) @db.Decimal(12, 4)
   reservedBalance       Decimal        @default(0.0000) @db.Decimal(12, 4)
   monthlySpend          Decimal        @default(0.0000) @db.Decimal(12, 4)

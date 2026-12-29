@@ -11,6 +11,8 @@ export const DEFAULT_MARGINS_INR: Partial<Record<PricingCategory, number>> = {
   Marketing: 1,
 };
 
+export const NO_RATE_MESSAGE = 'No message rate is set for this wallet currency yet';
+
 type Db = PrismaClient | Prisma.TransactionClient;
 
 export interface Rate {
@@ -30,12 +32,23 @@ export interface RateQuery {
 
 const round = (value: number) => Number(value.toFixed(4));
 
+/** The workspace's wallet currency. */
+export async function currencyOf(db: Db, customerId: string | null): Promise<string> {
+  if (!customerId || typeof db.customer?.findUnique !== 'function') return 'INR';
+  const customer = await db.customer.findUnique({
+    where: { id: customerId },
+    select: { currency: true },
+  });
+  return customer?.currency ?? 'INR';
+}
+
 /** The price that applies, or null when this currency has no rate for the category. */
 export async function resolveRate(db: Db, query: RateQuery): Promise<Rate | null> {
-  const { category, customerId = null, currency = 'INR', at = new Date() } = query;
+  const { category, customerId = null, at = new Date() } = query;
   // AI usage is free: a reply is only charged as the WhatsApp message it is.
   if (category === 'AI_Chat') return { price: 0, source: 'free', metaCost: 0, margin: 0 };
 
+  const currency = query.currency ?? (await currencyOf(db, customerId));
   const versions: RateCardVersion[] =
     typeof db.rateCardVersion?.findMany === 'function'
       ? await db.rateCardVersion.findMany({

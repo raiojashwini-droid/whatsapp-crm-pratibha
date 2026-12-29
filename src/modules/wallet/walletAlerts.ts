@@ -8,7 +8,8 @@ import type { Mailer } from '../../common/services/mailer';
 import { getEnv } from '../../config/env';
 import { createLogger } from '../../config/logger';
 import { realtimeEmitter } from '../../realtime/socket';
-import { resolveRate } from '../rates/rateCard';
+import { currencyOf, resolveRate } from '../rates/rateCard';
+import { formatMoney } from '../../common/constants/currency';
 
 export const WALLET_PAUSE_REASON = 'INSUFFICIENT_BALANCE';
 export const WALLET_PAUSE_MESSAGE =
@@ -125,8 +126,6 @@ export async function rearmLowBalanceAlert(
         OR "walletBalance" - "reservedBalance" >= "lowBalanceThreshold")`;
 }
 
-const rupees = (value: number) => `₹${value.toFixed(2)}`;
-
 export class WalletAlertService {
   constructor(
     private readonly getPrisma: () => PrismaClient,
@@ -144,14 +143,14 @@ export class WalletAlertService {
     const prisma = this.getPrisma();
     return prisma.$transaction(async (tx) => {
       const rows = await tx.$queryRaw<
-        Array<{ id: string; balance: unknown; threshold: unknown }>
+        Array<{ id: string; currency: string; balance: unknown; threshold: unknown }>
       >`
         UPDATE "Customer" SET "lowBalanceAlertedAt" = ${now}
         WHERE "deletedAt" IS NULL
           AND "lowBalanceThreshold" IS NOT NULL
           AND "lowBalanceAlertedAt" IS NULL
           AND "walletBalance" - "reservedBalance" < "lowBalanceThreshold"
-        RETURNING "id", "walletBalance" - "reservedBalance" AS "balance",
+        RETURNING "id", "currency", "walletBalance" - "reservedBalance" AS "balance",
           "lowBalanceThreshold" AS "threshold"`;
       for (const row of rows) {
         const balance = Number(row.balance);
@@ -163,7 +162,7 @@ export class WalletAlertService {
             targetRole: 'CUSTOMER_ADMIN',
             type: 'WALLET_LOW_BALANCE',
             title: 'Wallet balance is low',
-            message: `Your available balance is ${rupees(balance)}, below your alert level of ${rupees(threshold)}. Recharge to keep messages sending.`,
+            message: `Your available balance is ${formatMoney(balance, row.currency)}, below your alert level of ${formatMoney(threshold, row.currency)}. Recharge to keep messages sending.`,
             route: '/wallet',
           },
         });
@@ -222,6 +221,7 @@ export class WalletAlertService {
       const finish = (data: Prisma.WalletAlertUpdateInput) =>
         prisma.walletAlert.update({ where: { id: alert.id }, data });
       try {
+        const currency = await currencyOf(prisma, alert.customerId);
         const admins = await prisma.user.findMany({
           where: {
             customerId: alert.customerId,
@@ -238,7 +238,7 @@ export class WalletAlertService {
         await this.mailer.send({
           to: admins.map((a) => a.email),
           subject: 'Wallet balance is low',
-          text: `Your available wallet balance is ${rupees(Number(alert.balance))}, below your alert level of ${rupees(Number(alert.threshold))}.\n\nRecharge your wallet to keep messages sending. Campaigns that cannot be paid for are paused.`,
+          text: `Your available wallet balance is ${formatMoney(Number(alert.balance), currency)}, below your alert level of ${formatMoney(Number(alert.threshold), currency)}.\n\nRecharge your wallet to keep messages sending. Campaigns that cannot be paid for are paused.`,
         });
         await finish({ emailStatus: 'Sent', emailSentAt: new Date(), emailError: null });
       } catch (err) {

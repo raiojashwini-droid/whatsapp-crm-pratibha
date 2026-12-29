@@ -119,6 +119,33 @@ describe.skipIf(!url)('rate card (real PostgreSQL)', () => {
     expect(rows.map((r) => Number(r.unitPrice))).toEqual([0.5]);
   });
 
+  it('charges a non-INR wallet only at a rate in its own currency', async () => {
+    const service = new RateCardService(getDb, env);
+    const wallet = new WalletService(getDb, env);
+    const client = await workspace();
+    await db.customer.update({ where: { id: client }, data: { currency: 'USD' } });
+    const charge = () =>
+      wallet.deductForMessage({ customerId: client, category: 'Utility', idempotencyKey: `usd:${crypto.randomUUID()}` });
+
+    // No USD rate: nothing is charged, and the INR price is not borrowed.
+    expect(await charge()).toMatchObject({ ok: false, reason: 'NO_RATE' });
+
+    // A first rate needs no notice.
+    await service.publish({ category: 'Utility', currency: 'USD', metaCost: 0.01, margin: 0.003 }, actor);
+    expect(await charge()).toMatchObject({ ok: true, unitPrice: 0.013 });
+    expect((await wallet.getWalletSummary(client)).currency).toBe('USD');
+
+    await expect(
+      wallet.createRechargeIntent(client, { amount: 10, currency: 'INR', paymentMethod: 'Test' })
+    ).rejects.toThrow(/USD/);
+    expect(await wallet.createRechargeIntent(client, { amount: 10, paymentMethod: 'Test' })).toMatchObject({
+      currency: 'USD',
+    });
+    await expect(
+      service.publish({ category: 'Utility', currency: 'INR', customerId: client, metaCost: 1, margin: 1 }, actor)
+    ).rejects.toThrow(/USD/);
+  });
+
   it('cancels only a rate that has not started, and never charges for AI', async () => {
     const service = new RateCardService(getDb, env);
     const client = await workspace();

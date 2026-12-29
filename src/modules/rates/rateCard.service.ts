@@ -100,9 +100,12 @@ export class RateCardService {
     if (customerId) {
       const customer = await prisma.customer.findFirst({
         where: { id: customerId, deletedAt: null },
-        select: { id: true },
+        select: { id: true, currency: true },
       });
       if (!customer) throw new NotFoundError('Customer workspace not found');
+      if (customer.currency !== currency) {
+        throw new BadRequestError(`This client's wallet is in ${customer.currency}.`);
+      }
       if (!useStandard && input.metaCost == null) {
         const standard = await prisma.rateCardVersion.findFirst({
           where: { category, currency, customerId: null, cancelledAt: null },
@@ -191,7 +194,7 @@ export class RateCardService {
   ): Promise<string[]> {
     if (customerId) return [customerId];
     const rows = await tx.customer.findMany({
-      where: { deletedAt: null },
+      where: { deletedAt: null, currency },
       select: { id: true },
     });
     return rows.map((r) => r.id);

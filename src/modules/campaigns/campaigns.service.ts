@@ -50,7 +50,8 @@ import {
   WALLET_PAUSE_MESSAGE,
   WALLET_PAUSE_REASON,
 } from '../wallet/walletAlerts';
-import { resolveRate } from '../rates/rateCard';
+import { currencyOf, NO_RATE_MESSAGE, resolveRate } from '../rates/rateCard';
+import { formatMoney } from '../../common/constants/currency';
 
 export interface CampaignActorContext {
   userId: string;
@@ -734,7 +735,8 @@ export class CampaignsService {
       pricingCategory,
       unitPrice,
       estimatedTotalCost,
-      currency: 'INR',
+      currency: await currencyOf(prisma, customerId),
+      rateMissing: dto.channel !== 'Telegram' && !rate,
       walletBalance,
       heldBalance,
       availableBalance,
@@ -1106,12 +1108,18 @@ export class CampaignsService {
             })
           )?.category
         : undefined;
+      const rate = await resolveRate(prisma, {
+        category: category ?? 'Marketing',
+        customerId: campaign.customerId,
+      });
+      if (!rate) throw new AppError(400, 'NO_RATE', NO_RATE_MESSAGE);
       const short = await findShortfall(prisma, campaign.customerId, category ?? 'Marketing');
       if (short) {
+        const currency = await currencyOf(prisma, campaign.customerId);
         throw new AppError(
           400,
           'INSUFFICIENT_BALANCE',
-          `The wallet balance (₹${short.available.toFixed(2)}) cannot pay for one message (₹${short.price.toFixed(2)}). Recharge and try again.`
+          `The wallet balance (${formatMoney(short.available, currency)}) cannot pay for one message (${formatMoney(short.price, currency)}). Recharge and try again.`
         );
       }
     }

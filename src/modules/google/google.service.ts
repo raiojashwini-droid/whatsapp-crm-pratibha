@@ -15,7 +15,7 @@ import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import { enqueueGoogleSearchJob, type GooglePlacesSearchJobData } from '../../queues';
 import { WalletService } from '../wallet/wallet.service';
-import { resolveRate } from '../rates/rateCard';
+import { currencyOf, resolveRate } from '../rates/rateCard';
 import { GoScraperClient } from './goScraper.client';
 
 /** GooglePlacesSearch.status values for a charged "open lead" lookup. */
@@ -389,7 +389,7 @@ export class GoogleService {
       dailyLimit: this.dailySearchLimit,
       remainingToday: Math.max(0, this.dailySearchLimit - dailyUsed),
       unitCost: pricing?.price ?? 0,
-      currency: 'USD',
+      currency: await currencyOf(prisma, customerId),
       walletBalance: Number(customer?.walletBalance ?? 0),
       googlePlacesConfigured: Boolean(this.env.GOOGLE_PLACES_API_KEY),
     };

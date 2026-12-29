@@ -23,6 +23,7 @@ export class BillingService {
         select: {
           id: true,
           companyName: true,
+          currency: true,
           planTier: true,
           status: true,
           walletBalance: true,
@@ -51,13 +52,24 @@ export class BillingService {
         const balance = Number(c.walletBalance);
         const reserved = Number(c.reservedBalance);
         const spend = Number(c.monthlySpend);
-        acc.totalWalletPool += balance;
-        acc.totalReserved += reserved;
-        acc.totalMonthlySpend += spend;
+        const currency = c.currency ?? 'INR';
+        if (currency === 'INR') {
+          acc.totalWalletPool += balance;
+          acc.totalReserved += reserved;
+          acc.totalMonthlySpend += spend;
+        } else {
+          acc.otherPools[currency] = Number(((acc.otherPools[currency] ?? 0) + balance).toFixed(4));
+        }
         if (balance < 25) acc.lowBalanceCount += 1;
         return acc;
       },
-      { totalWalletPool: 0, totalReserved: 0, totalMonthlySpend: 0, lowBalanceCount: 0 }
+      {
+        totalWalletPool: 0,
+        totalReserved: 0,
+        totalMonthlySpend: 0,
+        lowBalanceCount: 0,
+        otherPools: {} as Record<string, number>,
+      }
     );
 
     return {
@@ -67,6 +79,7 @@ export class BillingService {
         totalReserved: Number(totals.totalReserved.toFixed(4)),
         totalMonthlySpend: Number(totals.totalMonthlySpend.toFixed(4)),
         lowBalanceCount: totals.lowBalanceCount,
+        otherPools: totals.otherPools,
       },
       customers: customers.map((c) => ({
         ...c,

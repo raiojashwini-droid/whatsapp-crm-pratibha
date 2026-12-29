@@ -11,6 +11,7 @@ import { getEnv, type AppEnv } from '../../config/env';
 import { createLogger } from '../../config/logger';
 import { realtimeEmitter } from '../../realtime/socket';
 import { readCampaignLink, syncCampaignRecipient } from '../campaigns/campaignRecipientSync';
+import { NO_RATE_MESSAGE } from '../rates/rateCard';
 import { QuotaService, quotaExhaustedMessage } from '../quota/quota.service';
 import { WalletService, messageChargeKey } from '../wallet/wallet.service';
 
@@ -269,7 +270,9 @@ export class WhatsAppDispatchService {
       await failMessage(
         deduction.reason === 'INSUFFICIENT_BALANCE'
           ? 'Insufficient wallet balance'
-          : 'Monthly spend cap exceeded'
+          : deduction.reason === 'NO_RATE'
+            ? NO_RATE_MESSAGE
+            : 'Monthly spend cap exceeded'
       );
       return;
     }
@@ -510,7 +513,9 @@ export class WhatsAppDispatchService {
       const reason =
         deduction.reason === 'INSUFFICIENT_BALANCE'
           ? 'Insufficient wallet balance'
-          : 'Monthly spend cap exceeded';
+          : deduction.reason === 'NO_RATE'
+            ? NO_RATE_MESSAGE
+            : 'Monthly spend cap exceeded';
       await this.quotaService.release(msgRecord.id);
       await prisma.message.update({
         where: { id: msgRecord.id },

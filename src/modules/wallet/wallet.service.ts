@@ -22,7 +22,8 @@ import type {
 import { createLogger } from '../../config/logger';
 import { HISTORY_FILTER, ledgerEntryType } from './ledgerEntry';
 import { rearmLowBalanceAlert } from './walletAlerts';
-import { resolveRate } from '../rates/rateCard';
+import { currencyOf, resolveRate } from '../rates/rateCard';
+import { currencySymbol } from '../../common/constants/currency';
 
 /** A gateway payment result. Razorpay webhooks name no workspace: the order does. */
 export type GatewayPayment = Omit<WalletWebhookDto, 'customerId'> & { customerId?: string };
@@ -83,7 +84,7 @@ export type DeductForMessageResult =
     }
   | {
       ok: false;
-      reason: 'INSUFFICIENT_BALANCE' | 'SPEND_CAP_EXCEEDED' | 'WORKSPACE_NOT_FOUND';
+      reason: 'INSUFFICIENT_BALANCE' | 'SPEND_CAP_EXCEEDED' | 'WORKSPACE_NOT_FOUND' | 'NO_RATE';
       required: number;
       availableBalance: number;
     };
@@ -154,6 +155,7 @@ export class WalletService {
         select: {
           id: true,
           companyName: true,
+          currency: true,
           walletBalance: true,
           reservedBalance: true,
           monthlySpend: true,
@@ -235,8 +237,8 @@ export class WalletService {
     return {
       customerId: customer.id,
       companyName: customer.companyName,
-      currency: 'INR',
-      currencySymbol: '₹',
+      currency: customer.currency ?? 'INR',
+      currencySymbol: currencySymbol(customer.currency ?? 'INR'),
       walletBalance,
       reservedBalance,
       availableBalance,
@@ -279,7 +281,7 @@ export class WalletService {
       where: {
         cancelledAt: null,
         effectiveFrom: { gt: now },
-        currency: 'INR',
+        currency: await currencyOf(prisma, customerId),
         OR: [{ customerId: null }, { customerId }],
       },
       orderBy: { effectiveFrom: 'asc' },
@@ -378,6 +380,7 @@ export class WalletService {
         id: true,
         companyName: true,
         workspaceCode: true,
+        currency: true,
         email: true,
         adminEmail: true,
         walletBalance: true,
@@ -456,20 +459,21 @@ export class WalletService {
       transactionCount: entries.length,
     };
 
+    const currency = customer.currency ?? 'INR';
     let csv: string | undefined;
     if (query.format === 'csv') {
       const lines = [
         ['Wallet Transaction Statement'],
         ['Company', customer.companyName],
         ['Workspace Code', customer.workspaceCode],
-        ['Currency', 'INR'],
+        ['Currency', currency],
         ['Date From', query.dateFrom || 'Beginning'],
         ['Date To', query.dateTo || 'Present'],
-        ['Opening Balance (INR)', summary.openingBalance.toFixed(2)],
-        ['Total Recharged (INR)', summary.totalRecharged.toFixed(2)],
-        ['Total Deductions (INR)', summary.totalDeductions.toFixed(2)],
-        ['Total Refunds/Credits (INR)', summary.totalRefunds.toFixed(2)],
-        ['Closing Balance (INR)', summary.closingBalance.toFixed(2)],
+        [`Opening Balance (${currency})`, summary.openingBalance.toFixed(2)],
+        [`Total Recharged (${currency})`, summary.totalRecharged.toFixed(2)],
+        [`Total Deductions (${currency})`, summary.totalDeductions.toFixed(2)],
+        [`Total Refunds/Credits (${currency})`, summary.totalRefunds.toFixed(2)],
+        [`Closing Balance (${currency})`, summary.closingBalance.toFixed(2)],
         [],
         [
           'Date (UTC)',
@@ -479,8 +483,8 @@ export class WalletService {
           'Description',
           'Payment Method',
           'Reference',
-          'Amount (INR)',
-          'Balance After (INR)',
+          `Amount (${currency})`,
+          `Balance After (${currency})`,
           'Status',
         ],
         ...entries.map((e) => [
@@ -506,8 +510,8 @@ export class WalletService {
         workspaceCode: customer.workspaceCode,
         email: customer.adminEmail || customer.email,
       },
-      currency: 'INR',
-      currencySymbol: '₹',
+      currency,
+      currencySymbol: currencySymbol(currency),
       dateRange: {
         dateFrom: query.dateFrom ?? null,
         dateTo: query.dateTo ?? null,
@@ -577,7 +581,7 @@ export class WalletService {
     const prisma = this.getPrisma();
     const customer = await prisma.customer.findFirst({
       where: { id: customerId, deletedAt: null },
-      select: { id: true, status: true, companyName: true, walletBalance: true },
+      select: { id: true, status: true, companyName: true, walletBalance: true, currency: true },
     });
     if (!customer) {
       throw new NotFoundError('Customer workspace not found');
@@ -586,8 +590,10 @@ export class WalletService {
       throw new ForbiddenError('Workspace is not active for wallet recharge');
     }
 
-    if (dto.currency.toUpperCase() !== 'INR') {
-      throw new BadRequestError('The wallet can only be recharged in INR');
+    const walletCurrency = customer.currency ?? 'INR';
+    const currency = (dto.currency ?? walletCurrency).toUpperCase();
+    if (currency !== walletCurrency) {
+      throw new BadRequestError(`This wallet can only be recharged in ${walletCurrency}`);
     }
     // Gateways charge whole paise, so a recharge amount cannot carry a fraction of one.
     const paise = toPaise(dto.amount);
@@ -625,7 +631,7 @@ export class WalletService {
         },
         body: JSON.stringify({
           amount: amountSubunits,
-          currency: dto.currency.toUpperCase(),
+          currency,
           receipt,
           notes: { customerId, companyName: customer.companyName },
         }),
@@ -644,7 +650,7 @@ export class WalletService {
         );
       }
 
-      const normalizedCurrency = (orderPayload.currency || dto.currency).toUpperCase();
+      const normalizedCurrency = (orderPayload.currency || currency).toUpperCase();
       const normalizedAmount = Number(dto.amount.toFixed(4));
 
       await prisma.rechargeOrder.create({
@@ -674,7 +680,7 @@ export class WalletService {
 
     const simRef = `rcg_${crypto.randomUUID()}`;
     const simAmount = Number(dto.amount.toFixed(4));
-    const simCurrency = dto.currency.toUpperCase();
+    const simCurrency = currency;
     await prisma.rechargeOrder.create({
       data: {
         customerId,
@@ -1101,7 +1107,9 @@ export class WalletService {
       customerId: input.customerId,
     });
 
-    const unitPrice = rate?.price ?? 0;
+    // No rate in this currency: refuse, rather than send for free or at another currency's price.
+    if (!rate) return { ok: false, reason: 'NO_RATE', required: 0, availableBalance: 0 };
+    const unitPrice = rate.price;
     const totalCost = Number((unitPrice * quantity).toFixed(4));
 
     if (totalCost <= 0 && !input.idempotencyKey) {

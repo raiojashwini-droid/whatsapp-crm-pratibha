@@ -63,6 +63,31 @@ export async function getMonthlyWhatsAppMessagesUsedMap(
   return usageMap;
 }
 
+/**
+ * Nothing is converted between currencies, so a wallet's currency can change only while it has
+ * never held money.
+ */
+async function assertCurrencyChangeAllowed(
+  tx: Prisma.TransactionClient,
+  customerId: string,
+  currency: string
+) {
+  const rows = await tx.$queryRaw<
+    Array<{ currency: string; walletBalance: unknown; used: boolean }>
+  >`
+    SELECT "currency", "walletBalance",
+      EXISTS (SELECT 1 FROM "WalletTransaction" WHERE "customerId" = c."id")
+        OR EXISTS (SELECT 1 FROM "RechargeOrder" WHERE "customerId" = c."id") AS "used"
+    FROM "Customer" c WHERE c."id" = ${customerId}::uuid FOR UPDATE`;
+  const row = rows[0];
+  if (!row || row.currency === currency) return;
+  if (row.used || Number(row.walletBalance) !== 0) {
+    throw new BadRequestError(
+      `This wallet already has transactions in ${row.currency}, so its currency cannot change.`
+    );
+  }
+}
+
 export class CustomersService {
   constructor(private readonly getPrisma: () => PrismaClient = getPrismaClient) {}
 
@@ -197,6 +222,7 @@ export class CustomersService {
           country: dto.country,
           activeSeats: dto.activeSeats,
           monthlyQuota: dto.monthlyQuota,
+          currency: dto.currency,
           ...subscriptionData,
           ...(dto.contractAmount !== undefined ? { contractAmount: dto.contractAmount } : {}),
         },
@@ -267,6 +293,7 @@ export class CustomersService {
     const touchesSubscription = touchesSchedule || dto.contractAmount !== undefined;
 
     const result = await prisma.$transaction(async (tx) => {
+      if (dto.currency !== undefined) await assertCurrencyChangeAllowed(tx, id, dto.currency);
       const updated = await tx.customer.update({
         where: { id },
         data: {
@@ -283,6 +310,7 @@ export class CustomersService {
           ...(dto.country !== undefined ? { country: dto.country } : {}),
           ...(dto.activeSeats !== undefined ? { activeSeats: dto.activeSeats } : {}),
           ...(dto.monthlyQuota !== undefined ? { monthlyQuota: dto.monthlyQuota } : {}),
+          ...(dto.currency !== undefined ? { currency: dto.currency } : {}),
         },
       });
 
