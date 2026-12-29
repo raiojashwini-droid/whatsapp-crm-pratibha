@@ -13,6 +13,7 @@ import { AppointmentsService } from './modules/appointments/appointments.service
 import { deliverWriteBack, WriteBack } from './modules/integrations/writeBack';
 import { LeadsService } from './modules/leads/leads.service';
 import { WalletAlertService } from './modules/wallet/walletAlerts';
+import { TaxDocumentService } from './modules/invoices/taxDocument.service';
 import { createMailer } from './common/services/mailer';
 import { AutomationsService } from './modules/automations/automations.service';
 import { CampaignsService } from './modules/campaigns/campaigns.service';
@@ -208,7 +209,11 @@ const subscriptionService = new SubscriptionService(getPrismaClient);
 const handoverService = new HandoverService(getPrismaClient);
 const quotaService = new QuotaService(getPrismaClient);
 const walletAlertService = new WalletAlertService(getPrismaClient, createMailer(env));
+const taxDocumentService = new TaxDocumentService(getPrismaClient);
 const schedulerTimer = setInterval(() => {
+  taxDocumentService.issuePending().catch((err) => {
+    logger.warn({ err }, 'Pending invoice sweep error');
+  });
   integrationsService.processDueConversionEvents().catch((err) => {
     logger.warn({ err }, 'Conversion event sender error');
   });

@@ -278,6 +278,7 @@ model Customer {
   activeSeats           Int            @default(1)
   monthlyQuota          Int            @default(1000)
   currency              String         @default("INR") @db.VarChar(3) // wallet currency
+  billingDetails        Json? // buyer details printed on tax invoices
   walletBalance         Decimal        @default(0.0000) @db.Decimal(12, 4)
   reservedBalance       Decimal        @default(0.0000) @db.Decimal(12, 4)
   monthlySpend          Decimal        @default(0.0000) @db.Decimal(12, 4)
@@ -312,6 +313,7 @@ model Customer {
   messages              Message[]
   walletAlerts          WalletAlert[]
   subscriptionPayments  SubscriptionPayment[]
+  taxDocuments          TaxDocument[]
   rateCardVersions      RateCardVersion[]
   whatsappTemplates     WhatsAppTemplate[]
   audienceGroups        AudienceGroup[]
@@ -1157,6 +1159,7 @@ model WalletTransaction {
   campaign  Campaign?       @relation(fields: [campaignId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   pricing   MessagePricing? @relation(fields: [category], references: [category], onDelete: Restrict, onUpdate: Restrict)
   rechargeOrder RechargeOrder?
+  taxDocument   TaxDocument?
   message       Message?        @relation(fields: [messageId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
   @@index([customerId, createdAt])
@@ -1175,6 +1178,10 @@ model RechargeOrder {
   status         RechargeOrderStatus @default(Pending)
   failedAttempts Json                @default("[]")
   transactionId  String?             @unique @db.Uuid
+  /// What the wallet is credited, when it differs from the amount paid (GST added on top).
+  walletCredit   Decimal?            @db.Decimal(12, 4)
+  /// GST settings and amounts fixed when the order was made. NULL: no invoice for this order.
+  taxSnapshot    Json?
   /// Set when an admin handled the money by hand: no webhook may credit this order afterwards.
   settledManuallyAt DateTime?
   createdAt      DateTime            @default(now())
@@ -1923,4 +1930,38 @@ model WorkflowStepSend {
   createdAt DateTime @default(now())
 
   @@unique([runId, nodeId])
+}
+
+/// Last number used per series and financial year. Incremented in the transaction that issues.
+model InvoiceCounter {
+  series        String @db.VarChar(16)
+  financialYear String @db.VarChar(8)
+  last          Int
+
+  @@id([series, financialYear])
+}
+
+/// A GST invoice or credit note. Never changed or deleted once issued.
+model TaxDocument {
+  id                  String   @id @default(uuid()) @db.Uuid
+  type                String   @db.VarChar(16) // INVOICE | CREDIT_NOTE
+  number              String   @unique @db.VarChar(16)
+  financialYear       String   @db.VarChar(8)
+  customerId          String   @db.Uuid
+  walletTransactionId String?  @unique @db.Uuid
+  originalDocumentId  String?  @db.Uuid
+  currency            String   @db.VarChar(3)
+  taxableValue        Decimal  @db.Decimal(12, 2)
+  taxAmount           Decimal  @db.Decimal(12, 2)
+  total               Decimal  @db.Decimal(12, 2)
+  snapshot            Json
+  issuedAt            DateTime @default(now())
+
+  customer          Customer           @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  walletTransaction WalletTransaction? @relation(fields: [walletTransactionId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  originalDocument  TaxDocument?       @relation("CreditNotes", fields: [originalDocumentId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  creditNotes       TaxDocument[]      @relation("CreditNotes")
+
+  @@index([customerId, issuedAt])
+  @@index([originalDocumentId])
 }

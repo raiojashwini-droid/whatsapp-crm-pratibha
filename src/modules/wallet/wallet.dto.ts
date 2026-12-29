@@ -76,7 +76,8 @@ export const razorpayVerifyDtoSchema = z
     razorpayOrderId: z.string().trim().min(4).max(191),
     razorpayPaymentId: z.string().trim().min(4).max(191),
     razorpaySignature: z.string().trim().min(8).max(256),
-    amount: z.coerce.number().positive('Amount must be greater than 0').max(100000),
+    // The amount paid, which includes any GST added on top of the recharge.
+    amount: z.coerce.number().positive('Amount must be greater than 0').max(200000),
     currency: z.string().trim().min(3).max(8).default('INR'),
   })
   .strict();

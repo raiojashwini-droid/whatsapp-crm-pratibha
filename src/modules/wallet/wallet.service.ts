@@ -24,6 +24,8 @@ import { HISTORY_FILTER, ledgerEntryType } from './ledgerEntry';
 import { rearmLowBalanceAlert } from './walletAlerts';
 import { currencyOf, resolveRate } from '../rates/rateCard';
 import { currencySymbol } from '../../common/constants/currency';
+import { quoteRecharge, readGstSettings } from '../invoices/gst';
+import { TaxDocumentService } from '../invoices/taxDocument.service';
 
 /** A gateway payment result. Razorpay webhooks name no workspace: the order does. */
 export type GatewayPayment = Omit<WalletWebhookDto, 'customerId'> & { customerId?: string };
@@ -354,13 +356,15 @@ export class WalletService {
         skip,
         take: query.limit,
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        include: { taxDocument: { select: { id: true, number: true } } },
       }),
       prisma.walletTransaction.count({ where }),
     ]);
 
     return {
-      items: items.map((tx) => ({
+      items: items.map(({ taxDocument, ...tx }) => ({
         ...tx,
+        ...(taxDocument ? { invoiceNumber: taxDocument.number, taxDocumentId: taxDocument.id } : {}),
         unitPrice: tx.unitPrice !== null ? Number(tx.unitPrice) : null,
         amount: Number(tx.amount),
         balanceAfter: Number(tx.balanceAfter),
@@ -615,11 +619,23 @@ export class WalletService {
       );
     }
 
+    // Fixed now: a later change of the GST settings does not alter what this order costs or credits.
+    const quote = quoteRecharge(await readGstSettings(prisma), currency, Number(dto.amount.toFixed(4)));
+    const taxFields = quote.snapshot
+      ? {
+          walletCredit: quote.walletCredit.toFixed(4),
+          taxSnapshot: quote.snapshot as unknown as Prisma.InputJsonValue,
+        }
+      : {};
+    const taxView = quote.snapshot
+      ? { walletCredit: quote.walletCredit, taxAmount: quote.snapshot.taxAmount }
+      : {};
+
     if (hasRazorpay && this.env.RAZORPAY_KEY_ID && this.env.RAZORPAY_KEY_SECRET) {
       const auth = Buffer.from(
         `${this.env.RAZORPAY_KEY_ID}:${this.env.RAZORPAY_KEY_SECRET}`
       ).toString('base64');
-      const amountSubunits = paise;
+      const amountSubunits = toPaise(quote.payable);
       const receipt = `rcg_${customerId.slice(0, 8)}_${Date.now()}`;
 
       const res = await this.fetchImpl('https://api.razorpay.com/v1/orders', {
@@ -651,7 +667,7 @@ export class WalletService {
       }
 
       const normalizedCurrency = (orderPayload.currency || currency).toUpperCase();
-      const normalizedAmount = Number(dto.amount.toFixed(4));
+      const normalizedAmount = quote.payable;
 
       await prisma.rechargeOrder.create({
         data: {
@@ -660,6 +676,7 @@ export class WalletService {
           amount: normalizedAmount.toFixed(4),
           currency: normalizedCurrency,
           paymentMethod: 'Razorpay',
+          ...taxFields,
         },
       });
 
@@ -670,6 +687,7 @@ export class WalletService {
         gatewayReference: orderPayload.id,
         customerId,
         amount: normalizedAmount,
+        ...taxView,
         amountSubunits: orderPayload.amount ?? amountSubunits,
         currency: normalizedCurrency,
         paymentMethod: 'Razorpay',
@@ -679,7 +697,7 @@ export class WalletService {
     }
 
     const simRef = `rcg_${crypto.randomUUID()}`;
-    const simAmount = Number(dto.amount.toFixed(4));
+    const simAmount = quote.payable;
     const simCurrency = currency;
     await prisma.rechargeOrder.create({
       data: {
@@ -688,11 +706,13 @@ export class WalletService {
         amount: simAmount.toFixed(4),
         currency: simCurrency,
         paymentMethod: dto.paymentMethod,
+        ...taxFields,
       },
     });
 
     return {
       gateway: 'simulated',
+      ...taxView,
       gatewayReference: simRef,
       customerId,
       amount: simAmount,
@@ -950,7 +970,8 @@ export class WalletService {
       },
     });
 
-    return prisma.$transaction(async (tx) => {
+    let invoiceDue = false;
+    const result = await prisma.$transaction(async (tx) => {
       // Every recharge decision for a workspace happens under this lock.
       let balance: number | null = null;
       if (typeof tx.$queryRaw === 'function') {
@@ -1051,7 +1072,8 @@ export class WalletService {
         return followUp(tx, 'CurrencyMismatch');
       }
 
-      const nextBalance = Number((balance + order.amount).toFixed(4));
+      const walletCredit = Number(order.record?.walletCredit ?? order.amount);
+      const nextBalance = Number((balance + walletCredit).toFixed(4));
       await tx.customer.update({
         where: { id: owner },
         data: { walletBalance: nextBalance.toFixed(4) },
@@ -1069,13 +1091,14 @@ export class WalletService {
           customerId: owner,
           type: 'Recharge',
           entryType: 'Recharge',
-          amount: order.amount.toFixed(4),
+          amount: walletCredit.toFixed(4),
           balanceAfter: nextBalance.toFixed(4),
           status: 'Success',
           paymentMethod: dto.paymentMethod,
           // An old row may already hold this reference, and old rows are never renamed.
           gatewayReference: samePayment ? `${dto.gatewayReference}:paid` : dto.gatewayReference,
-          invoiceNumber: dto.invoiceNumber ?? `INV-${Date.now().toString().slice(-6)}`,
+          // GST invoice numbers live in TaxDocument; the ledger row is not edited later.
+          invoiceNumber: dto.invoiceNumber ?? null,
           note,
         },
       });
@@ -1094,8 +1117,17 @@ export class WalletService {
         },
       });
 
+      invoiceDue = Boolean(order.record?.taxSnapshot);
       return { ...asResult(created), idempotent: false };
     });
+
+    if (invoiceDue) {
+      // The money is credited either way; the sweep retries an invoice that fails here.
+      await new TaxDocumentService(this.getPrisma)
+        .issueForOrder(orderReference)
+        .catch((err) => createLogger(this.env).error({ err, orderReference }, 'Invoice not issued'));
+    }
+    return result;
   }
 
   async deductForMessage(input: DeductForMessageInput): Promise<DeductForMessageResult> {
