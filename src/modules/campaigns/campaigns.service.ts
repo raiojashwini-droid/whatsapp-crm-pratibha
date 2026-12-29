@@ -1,6 +1,6 @@
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
-import { BadRequestError, NotFoundError, QuotaExceededError } from '../../common/errors/AppError';
+import { AppError, BadRequestError, NotFoundError, QuotaExceededError } from '../../common/errors/AppError';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import {
   DEFAULT_FAILURE_REASON,
@@ -42,6 +42,14 @@ import {
   type SendableTemplate,
   type TemplateValueMapping,
 } from '../templates/templateSend';
+import {
+  findShortfall,
+  pauseFields,
+  pauseForBalance,
+  pauseUnaffordableCampaigns,
+  WALLET_PAUSE_MESSAGE,
+  WALLET_PAUSE_REASON,
+} from '../wallet/walletAlerts';
 
 export interface CampaignActorContext {
   userId: string;
@@ -1035,7 +1043,8 @@ export class CampaignsService {
   async transition(
     id: string,
     action: 'send' | 'pause' | 'resume' | 'cancel',
-    actor: CampaignActorContext
+    actor: CampaignActorContext,
+    options: { scheduledFor?: Date } = {}
   ) {
     const prisma = this.getPrisma();
     const campaign = await this.findScopedCampaign(id, actor);
@@ -1090,10 +1099,47 @@ export class CampaignsService {
       }
     }
 
-    const isFutureSchedule =
+    if ((action === 'send' || action === 'resume') && campaign.channel !== 'Telegram') {
+      const category = campaign.templateId
+        ? (
+            await prisma.whatsAppTemplate.findFirst({
+              where: { id: campaign.templateId, customerId: campaign.customerId },
+              select: { category: true },
+            })
+          )?.category
+        : undefined;
+      const short = await findShortfall(prisma, campaign.customerId, category ?? 'Marketing');
+      if (short) {
+        throw new AppError(
+          400,
+          'INSUFFICIENT_BALANCE',
+          `The wallet balance (₹${short.available.toFixed(2)}) cannot pay for one message (₹${short.price.toFixed(2)}). Recharge and try again.`
+        );
+      }
+    }
+
+    // A campaign paused before it ever started is not sent late without the user choosing when.
+    const previousStats = (campaign.stats as Record<string, unknown> | null) ?? {};
+    let scheduledFor = campaign.scheduledFor ? new Date(campaign.scheduledFor) : null;
+    if (action === 'resume' && options.scheduledFor) {
+      if (!(options.scheduledFor > new Date())) {
+        throw new BadRequestError('Choose a time in the future.');
+      }
+      scheduledFor = options.scheduledFor;
+    } else if (
       action === 'resume' &&
-      Boolean(campaign.scheduledFor) &&
-      new Date(campaign.scheduledFor as Date | string) > new Date();
+      previousStats.pausedFrom === 'Scheduled' &&
+      scheduledFor &&
+      scheduledFor <= new Date() &&
+      !Number(previousStats.sent ?? 0)
+    ) {
+      throw new AppError(
+        400,
+        'SCHEDULE_TIME_PASSED',
+        'The scheduled time has passed. Choose a new time to resume this campaign.'
+      );
+    }
+    const isFutureSchedule = action === 'resume' && scheduledFor !== null && scheduledFor > new Date();
 
     const nextStatus =
       action === 'send'
@@ -1106,22 +1152,21 @@ export class CampaignsService {
         ? 'Paused'
         : 'Cancelled';
 
-    const resumeStats =
-      action === 'resume' || action === 'send'
-        ? (() => {
-            const s = { ...((campaign.stats as Record<string, unknown> | null) ?? {}) };
-            delete s.pauseReason;
-            delete s.pauseMessage;
-            return s;
-          })()
-        : undefined;
+    let nextStats: Record<string, unknown> | undefined;
+    if (action === 'pause') {
+      nextStats = { ...previousStats, pausedFrom: campaign.status };
+    } else if (Object.keys(pauseFields(previousStats)).length > 0 && action !== 'cancel') {
+      nextStats = { ...previousStats };
+      delete nextStats.pauseReason;
+      delete nextStats.pauseMessage;
+      delete nextStats.pausedFrom;
+    }
     const updatedRow = await prisma.campaign.update({
       where: { id },
       data: {
         status: nextStatus,
-        ...(resumeStats && (campaign.stats as Record<string, unknown> | null)?.pauseReason
-          ? { stats: resumeStats as Prisma.InputJsonValue }
-          : {}),
+        ...(nextStats ? { stats: nextStats as Prisma.InputJsonValue } : {}),
+        ...(action === 'resume' && options.scheduledFor ? { scheduledFor: options.scheduledFor } : {}),
       },
     });
     const updated = quotaInfo ? Object.assign(updatedRow, { quota: quotaInfo }) : updatedRow;
@@ -1484,6 +1529,7 @@ export class CampaignsService {
     }
     if (!this.whatsappDispatch) return;
 
+    const pricingCategory = campaign.template?.category ?? 'Marketing';
     const pendingRecipients = await prisma.campaignRecipient.findMany({
       where: { campaignId: campaign.id, status: 'Pending' },
       orderBy: { name: 'asc' },
@@ -1492,6 +1538,7 @@ export class CampaignsService {
     let sentCount = 0;
     let failedCount = 0;
     let quotaPaused = false;
+    let walletPaused = false;
 
     for (const recipient of pendingRecipients) {
       // Fix 3: Atomic row-level claim with timestamped lease for crash recovery
@@ -1515,6 +1562,10 @@ export class CampaignsService {
           data: { errorReason: claimMarker },
         });
         if (claim.count === 0) {
+          continue;
+        }
+        // An earlier attempt stopped part way. Its message may already have gone out.
+        if (existingReason !== null && (await this.settleInterrupted(campaign.customerId, recipient.id))) {
           continue;
         }
       }
@@ -1618,6 +1669,16 @@ export class CampaignsService {
         templateComponents = resolvedVars.components;
       }
 
+      // Checked before the send, so a shortfall leaves no failed message or ledger row.
+      if (await findShortfall(prisma, campaign.customerId, pricingCategory)) {
+        walletPaused = true;
+        await prisma.campaignRecipient.update({
+          where: { id: recipient.id },
+          data: { errorReason: null },
+        });
+        break;
+      }
+
       const dispatchRes = await this.whatsappDispatch.sendDirectMessage({
         customerId: campaign.customerId,
         phone: recipient.phone,
@@ -1627,7 +1688,7 @@ export class CampaignsService {
         templateName: campaign.template?.name,
         templateLanguage: campaign.template?.language,
         templateComponents,
-        pricingCategory: campaign.template?.category ?? 'Marketing',
+        pricingCategory,
         campaignId: campaign.id,
         campaignRecipientId: recipient.id,
         note: `Campaign: ${campaign.name}`,
@@ -1661,6 +1722,14 @@ export class CampaignsService {
           await prisma.campaign.update({ where: { id: campaign.id }, data: { status: 'Paused' } });
         }
         break;
+      } else if (dispatchRes.errorCode === 'INSUFFICIENT_BALANCE') {
+        // Something else spent the money between the check and the send.
+        walletPaused = true;
+        await prisma.campaignRecipient.update({
+          where: { id: recipient.id },
+          data: { status: 'Pending', errorReason: null },
+        });
+        break;
       } else {
         failedCount += 1;
         await prisma.campaignRecipient.update({
@@ -1673,6 +1742,11 @@ export class CampaignsService {
           },
         });
       }
+    }
+
+    if (walletPaused) {
+      await pauseForBalance(prisma, campaign, 'Running');
+      await pauseUnaffordableCampaigns(prisma, campaign.customerId);
     }
 
     const [totalSent, totalDelivered, totalRead, totalFailed, remainingPending] =
@@ -1696,7 +1770,7 @@ export class CampaignsService {
 
     const currentCampaign = await prisma.campaign.findUnique({
       where: { id: campaign.id },
-      select: { status: true, totalRecipients: true },
+      select: { status: true, totalRecipients: true, stats: true },
     });
 
     const hasRecipients =
@@ -1727,6 +1801,11 @@ export class CampaignsService {
       failed: totalFailed,
       pending: remainingPending,
       outcome,
+      // Kept when something else paused the campaign while it was sending
+      ...(currentCampaign?.status === 'Paused' ? pauseFields(currentCampaign.stats) : {}),
+      ...(walletPaused && currentCampaign?.status === 'Paused'
+        ? { pauseReason: WALLET_PAUSE_REASON, pauseMessage: WALLET_PAUSE_MESSAGE }
+        : {}),
       ...(quotaPaused
         ? {
             pauseReason: QUOTA_PAUSE_REASON,
@@ -1755,6 +1834,37 @@ export class CampaignsService {
     }
   }
 
+  /**
+   * For a recipient whose earlier send was cut off. Answers true when it must not be sent again:
+   * the message went out, or it cannot be told whether it did.
+   */
+  private async settleInterrupted(customerId: string, recipientId: string): Promise<boolean> {
+    const prisma = this.getPrisma();
+    if (typeof prisma.message?.findFirst !== 'function') return false;
+    const previous = await prisma.message.findFirst({
+      where: {
+        customerId,
+        metadata: { path: ['campaignRecipientId'], equals: recipientId },
+        status: { not: 'failed' },
+      },
+      select: { status: true, externalMessageId: true },
+    });
+    if (!previous) return false;
+    await prisma.campaignRecipient.update({
+      where: { id: recipientId },
+      data:
+        previous.status === 'queued'
+          ? { status: 'Failed', errorReason: 'Sending was interrupted. Check the chat before retrying.' }
+          : {
+              status: 'Sent',
+              externalMessageId: previous.externalMessageId,
+              sentAt: new Date(),
+              errorReason: null,
+            },
+    });
+    return true;
+  }
+
   async runDueScheduledCampaigns(): Promise<number> {
     const prisma = this.getPrisma();
     const dueCampaigns = await prisma.campaign.findMany({
@@ -1763,13 +1873,20 @@ export class CampaignsService {
         deletedAt: null,
         scheduledFor: { lte: new Date() },
       },
-      select: { id: true, customerId: true },
+      select: { id: true, customerId: true, stats: true, channel: true, template: { select: { category: true } } },
       take: 20,
     });
 
     let triggered = 0;
     const now = new Date();
     for (const camp of dueCampaigns) {
+      if (
+        camp.channel !== 'Telegram' &&
+        (await findShortfall(prisma, camp.customerId, camp.template?.category ?? 'Marketing'))
+      ) {
+        await pauseForBalance(prisma, camp, 'Scheduled');
+        continue;
+      }
       if (typeof prisma.campaign.updateMany === 'function') {
         const transitioned = await prisma.campaign.updateMany({
           where: { id: camp.id, status: 'Scheduled', scheduledFor: { lte: now } },

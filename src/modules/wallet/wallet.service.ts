@@ -21,6 +21,7 @@ import type {
 } from './wallet.dto';
 import { createLogger } from '../../config/logger';
 import { HISTORY_FILTER, ledgerEntryType } from './ledgerEntry';
+import { rearmLowBalanceAlert } from './walletAlerts';
 
 /** A gateway payment result. Razorpay webhooks name no workspace: the order does. */
 export type GatewayPayment = Omit<WalletWebhookDto, 'customerId'> & { customerId?: string };
@@ -161,6 +162,7 @@ export class WalletService {
           autoRechargeAmount: true,
           monthlySpendCap: true,
           autoPauseOnZero: true,
+          lowBalanceThreshold: true,
         },
       }),
       prisma.messagePricing.findMany({
@@ -242,6 +244,8 @@ export class WalletService {
       autoRechargeAmount: Number(customer.autoRechargeAmount),
       monthlySpendCap: Number(customer.monthlySpendCap),
       autoPauseOnZero: customer.autoPauseOnZero,
+      lowBalanceThreshold:
+        customer.lowBalanceThreshold == null ? null : Number(customer.lowBalanceThreshold),
       razorpayConfigured: Boolean(this.env.RAZORPAY_KEY_ID && this.env.RAZORPAY_KEY_SECRET),
       pricing: pricing.map((p) => {
         const catStat = categoryTotals.get(p.category) ?? { quantity: 0, totalCost: 0 };
@@ -506,8 +510,12 @@ export class WalletService {
             ? { monthlySpendCap: dto.monthlySpendCap.toFixed(4) }
             : {}),
           ...(dto.autoPauseOnZero !== undefined ? { autoPauseOnZero: dto.autoPauseOnZero } : {}),
+          ...(dto.lowBalanceThreshold !== undefined
+            ? { lowBalanceThreshold: dto.lowBalanceThreshold?.toFixed(4) ?? null }
+            : {}),
         },
       });
+      if (dto.lowBalanceThreshold !== undefined) await rearmLowBalanceAlert(tx, customerId);
 
       await tx.auditLog.create({
         data: {
@@ -1003,6 +1011,7 @@ export class WalletService {
         where: { id: owner },
         data: { walletBalance: nextBalance.toFixed(4) },
       });
+      await rearmLowBalanceAlert(tx, owner);
 
       // The marker must survive the column limit: it is what stops a second credit.
       const baseNote = dto.note ?? `Wallet recharge via ${dto.paymentMethod}`;

@@ -343,6 +343,7 @@ export class QuotaService {
 
       const stats = { ...((camp.stats as Record<string, unknown> | null) ?? {}) };
       delete stats.pauseReason;
+      delete stats.pausedFrom;
       delete stats.pauseMessage;
       await prisma.campaign
         .update({ where: { id: camp.id }, data: { stats: stats as never } })

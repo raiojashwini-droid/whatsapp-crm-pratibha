@@ -10,6 +10,7 @@ import {
 } from './telegramCommands';
 import { replyAction, type WriteBack } from '../integrations/writeBack';
 import { recordAdClick } from '../integrations/conversions';
+import { pauseFields } from '../wallet/walletAlerts';
 import crypto from 'node:crypto';
 import type { Prisma, PrismaClient, TemplateCategory, TemplateStatus } from '@prisma/client';
 import { z } from 'zod';
@@ -1713,6 +1714,10 @@ export class WebhooksService {
                       : sent > 0
                       ? 'Completed'
                       : undefined;
+                  const current = await prisma.campaign.findUnique?.({
+                    where: { id: campId },
+                    select: { stats: true },
+                  });
                   const nextStats = {
                     sent,
                     delivered,
@@ -1720,6 +1725,7 @@ export class WebhooksService {
                     failed,
                     pending,
                     ...(outcome ? { outcome } : {}),
+                    ...pauseFields(current?.stats),
                   };
                   const updatedCampaign = await prisma.campaign
                     .update({

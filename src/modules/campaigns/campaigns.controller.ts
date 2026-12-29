@@ -3,6 +3,7 @@ import { UnauthorizedError } from '../../common/errors/AppError';
 import { sendSuccess } from '../../common/responses/apiResponse';
 import {
   campaignIdParamsSchema,
+  resumeCampaignDtoSchema,
   createCampaignDtoSchema,
   estimateCampaignCostDtoSchema,
   importAudienceCsvDtoSchema,
@@ -126,7 +127,8 @@ export class CampaignsController {
   resume = async (req: Request, res: Response): Promise<void> => {
     const actor = getCampaignActor(req);
     const { id } = campaignIdParamsSchema.parse(req.params);
-    const updated = await this.campaignsService.transition(id, 'resume', actor);
+    const { scheduledFor } = resumeCampaignDtoSchema.parse(req.body ?? {});
+    const updated = await this.campaignsService.transition(id, 'resume', actor, { scheduledFor });
     sendSuccess(res, updated);
   };
 

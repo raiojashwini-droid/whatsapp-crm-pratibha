@@ -12,6 +12,8 @@ import { AiAgentService } from './modules/ai-agent/aiAgent.service';
 import { AppointmentsService } from './modules/appointments/appointments.service';
 import { deliverWriteBack, WriteBack } from './modules/integrations/writeBack';
 import { LeadsService } from './modules/leads/leads.service';
+import { WalletAlertService } from './modules/wallet/walletAlerts';
+import { createMailer } from './common/services/mailer';
 import { AutomationsService } from './modules/automations/automations.service';
 import { CampaignsService } from './modules/campaigns/campaigns.service';
 import { TelegramDispatchService } from './modules/campaigns/telegramDispatch.service';
@@ -205,6 +207,7 @@ initSocketServer(server, env, logger);
 const subscriptionService = new SubscriptionService(getPrismaClient);
 const handoverService = new HandoverService(getPrismaClient);
 const quotaService = new QuotaService(getPrismaClient);
+const walletAlertService = new WalletAlertService(getPrismaClient, createMailer(env));
 const schedulerTimer = setInterval(() => {
   integrationsService.processDueConversionEvents().catch((err) => {
     logger.warn({ err }, 'Conversion event sender error');
@@ -227,6 +230,9 @@ const schedulerTimer = setInterval(() => {
     .catch((err) => {
       logger.warn({ err }, 'Quota sweep error');
     });
+  walletAlertService.runSweep().catch((err) => {
+    logger.warn({ err }, 'Low-balance sweep error');
+  });
   // Runs with holds off too, so holds taken earlier still settle.
   walletService.expireHolds().catch((err) => {
     logger.warn({ err }, 'Wallet hold expiry sweep error');

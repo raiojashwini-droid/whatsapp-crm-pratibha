@@ -3,6 +3,7 @@ import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
 import { getPrismaClient } from '../../config/database';
 import { HISTORY_FILTER } from '../wallet/ledgerEntry';
 import type { AdjustBillingDto, ResolveFollowUpDto, UpdatePricingDto } from './billing.dto';
+import { rearmLowBalanceAlert } from '../wallet/walletAlerts';
 
 export interface BillingActorContext {
   userId: string;
@@ -120,6 +121,7 @@ export class BillingService {
         where: { id: dto.customerId },
         data: { walletBalance: nextBalance.toFixed(4) },
       });
+      if (dto.type === 'Credit') await rearmLowBalanceAlert(tx, dto.customerId);
 
       const createdTx = await tx.walletTransaction.create({
         data: {
