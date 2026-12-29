@@ -69,6 +69,7 @@ import {
   type TemplateValueMapping,
 } from '../templates/templateSend';
 import {
+  contactIdsOf,
   contactKeyOf,
   graphOf,
   interpolate,
@@ -79,6 +80,7 @@ import {
   type InboundReply,
   type HttpOutcome,
 } from './workflowEngine';
+import { isWhatsAppUserId } from '../../common/utils/whatsappRecipient';
 import { newWebhookToken, receiveWorkflowWebhook } from './inboundWebhook';
 import type { TelegramDispatchService } from '../campaigns/telegramDispatch.service';
 
@@ -313,6 +315,8 @@ export function parseAppointmentDateTime(
 
 function normalizePhoneVariants(phone: string): string[] {
   const trimmed = phone.trim();
+  // A hidden-number user ID must never be matched by its digits.
+  if (isWhatsAppUserId(trimmed)) return [trimmed];
   const digits = trimmed.replace(/\D/g, '');
   const variants = new Set<string>();
   if (trimmed) variants.add(trimmed);
@@ -1011,9 +1015,12 @@ export class AutomationsService {
   }
 
   private async withinReplyWindow(customerId: string, phone: string, now: Date): Promise<boolean> {
-    const digits = contactKeyOf(phone);
     const conversation = await this.getPrisma().conversation?.findFirst?.({
-      where: { customerId, channel: 'WhatsApp', externalContactId: { in: [digits, `+${digits}`] } },
+      where: {
+        customerId,
+        channel: 'WhatsApp',
+        externalContactId: { in: contactIdsOf(contactKeyOf(phone)) },
+      },
       select: { lastInboundAt: true },
     });
     const last = conversation?.lastInboundAt;
@@ -1042,6 +1049,9 @@ export class AutomationsService {
         })
       : null;
     if (templateId && template?.status !== 'Approved') return failed('Template is not approved');
+    if (template && isWhatsAppUserId(phone)) {
+      return failed('This chat has no phone number, so a template cannot be sent');
+    }
     if (!template && !(await this.withinReplyWindow(automation.customerId, phone, ctx.now))) {
       return failed('Outside the 24-hour window: an approved template is needed');
     }

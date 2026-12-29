@@ -104,6 +104,9 @@ export async function upsertMetaTemplatesForCustomer(
     const isRemoteDeleted = remoteStatus === 'PENDING_DELETION' || remoteStatus === 'DELETED';
     if (isRemoteDeleted && (!existing || existing.deletedAt)) continue;
 
+    // Deleted here: the same Meta template stays deleted. A new one made on Meta has a new ID.
+    if (existing?.deletedAt && existing.metaTemplateId === remote.id) continue;
+
     const samples = extractBodySamples(remote);
 
     if (existing) {

@@ -307,11 +307,26 @@ describe('Inbox (Conversations & Messages) & Templates Integration', () => {
     expect(retryRes.body.data.status).toBe('queued');
   });
 
-  it('supports WhatsApp templates CRUD + submit and blocks AGENT access', async () => {
-    const agentDenied = await request(app)
+  it('lets AGENT list templates of their workspace only, and keeps every change for admins', async () => {
+    const agentList = await request(app)
       .get('/api/v1/templates')
       .set('Authorization', `Bearer ${agentToken}`);
-    expect(agentDenied.status).toBe(403);
+    expect(agentList.status).toBe(200);
+    const other = await request(app)
+      .get('/api/v1/templates?customerId=99999999-9999-4999-8999-999999999999')
+      .set('Authorization', `Bearer ${agentToken}`);
+    expect(other.status).toBe(403);
+    for (const [method, path] of [
+      ['post', '/api/v1/templates'],
+      ['post', '/api/v1/templates/sync'],
+      ['post', '/api/v1/templates/media-sample'],
+      ['patch', '/api/v1/templates/x'],
+      ['post', '/api/v1/templates/x/submit'],
+      ['delete', '/api/v1/templates/x'],
+    ] as const) {
+      const denied = await request(app)[method](path).set('Authorization', `Bearer ${agentToken}`).send({});
+      expect(denied.status, `${method} ${path}`).toBe(403);
+    }
 
     const createRes = await request(app)
       .post('/api/v1/templates')

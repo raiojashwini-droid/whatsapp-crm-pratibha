@@ -7,8 +7,10 @@ import {
   BadRequestError,
   ForbiddenError,
   NotFoundError,
+  SubscriptionExpiredError,
   UnauthorizedError,
 } from '../../common/errors/AppError';
+import { isSubscriptionExpired } from '../subscriptions/subscription.utils';
 import { decryptSecret, encryptSecret } from '../../common/utils/crypto';
 import {
   SIGNATURE_HEADER,
@@ -22,6 +24,8 @@ import { realtimeEmitter } from '../../realtime/socket';
 import { AutomationsService } from '../automations/automations.service';
 import { upsertSharedLeadSafe, type LeadAttributionPayload } from '../leads/sharedLead.utils';
 import { queueBookingConversion } from '../integrations/conversions';
+import { externalContactItemSchema } from '../external-contacts/externalContacts.dto';
+import { ExternalContactsService } from '../external-contacts/externalContacts.service';
 
 export const inboundEventTypeEnum = z.enum([
   'customer.upsert',
@@ -33,6 +37,7 @@ export const inboundEventTypeEnum = z.enum([
   'appointment.cancelled',
   'payment.due',
   'payment.received',
+  'subscription.upsert',
 ]);
 
 export const inboundEventDtoSchema = z
@@ -112,6 +117,24 @@ function safeTimingEqual(a: string, b: string): boolean {
 }
 
 export type InboundEventDto = z.infer<typeof inboundEventDtoSchema>;
+
+/** The calendar date as written, stored at UTC midnight; null when none was sent. */
+export function parseCalendarDate(value: unknown): Date | null {
+  if (value === undefined || value === null || String(value).trim() === '') return null;
+  const text = String(value).trim();
+  const written = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T ])/.exec(text);
+  if (written) {
+    const [y, m, d] = [Number(written[1]), Number(written[2]), Number(written[3])];
+    const date = new Date(Date.UTC(y, m - 1, d));
+    if (date.getUTCMonth() === m - 1 && date.getUTCDate() === d) return date;
+  } else {
+    const parsed = new Date(text);
+    if (!Number.isNaN(parsed.getTime())) {
+      return new Date(Date.UTC(parsed.getFullYear(), parsed.getMonth(), parsed.getDate()));
+    }
+  }
+  throw new BadRequestError('dueDate is not a valid date');
+}
 
 export function normalizePhoneE164(raw: string): string {
   const trimmed = raw.trim();
@@ -315,6 +338,17 @@ export class IngestService {
   async assertKeyMayPushEvents(key: { customerId: string; scopes?: unknown }): Promise<void> {
     if (!keyHasScope(key.scopes, 'events:write')) {
       throw new ForbiddenError('This API key does not have the events:write scope');
+    }
+    // The same workspace checks as /external/contacts.
+    const customer = await this.getPrisma().customer?.findFirst({
+      where: { id: key.customerId, deletedAt: null },
+      select: { status: true, subscriptionExpiresAt: true },
+    });
+    if (customer !== undefined) {
+      if (!customer || customer.status !== 'Active') {
+        throw new ForbiddenError('Workspace is inactive or suspended');
+      }
+      if (isSubscriptionExpired(customer.subscriptionExpiresAt)) throw new SubscriptionExpiredError();
     }
     const license = await this.getPrisma().integrationLicense?.findUnique({
       where: { customerId: key.customerId },
@@ -736,6 +770,52 @@ export class IngestService {
     return { contact, lead, leadCreated, dedupeAction: action };
   }
 
+  private async saveSubscription(
+    customerId: string,
+    integration: { id: string; mappings?: unknown } | null,
+    data: Record<string, unknown>
+  ): Promise<Record<string, unknown>> {
+    const fields = applyFieldMapping(data, integration?.mappings);
+    // A mapped source field has been copied to its target; the original would fail validation.
+    for (const [from, to] of Object.entries((integration?.mappings ?? {}) as Record<string, unknown>)) {
+      if (typeof to === 'string' && to.trim() && to !== from) delete fields[from];
+    }
+    const { name, phone, email, source, consentStatus, whatsappOptIn, contactExternalId, ...membership } = fields;
+    const consent = consentStatus ?? parseExplicitConsent(whatsappOptIn);
+    const item = {
+      name,
+      phone,
+      ...(email !== undefined ? { email } : {}),
+      ...(source !== undefined ? { source } : {}),
+      ...(consent !== undefined ? { consentStatus: consent } : {}),
+      ...(contactExternalId !== undefined ? { externalId: contactExternalId } : {}),
+      memberships: [membership],
+    };
+    const parsed = externalContactItemSchema.safeParse(item);
+    if (!parsed.success) {
+      throw new BadRequestError(
+        parsed.error.issues
+          .map((i) => `${i.path.join('.').replace(/^memberships\.0\.?/, '') || 'data'}: ${i.message}`)
+          .join('; ')
+      );
+    }
+
+    const result = await new ExternalContactsService(this.getPrisma).pushContacts([item], {
+      customerId,
+      integrationId: integration?.id ?? null,
+      skipSyncLog: true,
+    });
+    if (result.failed > 0) throw new BadRequestError(result.errors[0]!.error);
+
+    const saved = await this.getPrisma().contactMembership.findUnique({
+      where: {
+        customerId_externalId: { customerId, externalId: parsed.data.memberships![0]!.externalId },
+      },
+      select: { id: true, contactId: true, status: true },
+    });
+    return { membershipId: saved?.id, contactId: saved?.contactId, status: saved?.status };
+  }
+
   async processInboundEvent(params: {
     /**
      * Server-side trust marker (NOT part of the public DTO). Only the verified Meta Lead Ads pipeline
@@ -839,7 +919,64 @@ export class IngestService {
       explicitConsent !== undefined ||
       Boolean(consentText || consentField || consentRawValue || parsedConsentDate);
 
+    const recordSuccess = async (eventSummary: Record<string, unknown>) => {
+      const receiptData = {
+        customerId,
+        integrationId: integration?.id ?? null,
+        externalEventId: dto.externalEventId,
+        eventType: dto.eventType,
+        status: 'Success',
+        payloadHash,
+        responseSummary: eventSummary as Prisma.InputJsonValue,
+      };
+      const receipt = failedReceiptId
+        ? await prisma.inboundEventReceipt.update({ where: { id: failedReceiptId }, data: receiptData })
+        : await prisma.inboundEventReceipt.create({ data: receiptData });
+
+      if (integration) {
+        await prisma.externalIntegration.update({
+          where: { id: integration.id },
+          data: { lastSyncAt: new Date(), lastSyncStatus: 'Success' },
+        });
+      }
+      if (
+        typeof (prisma as unknown as { externalSyncLog?: { create?: unknown } }).externalSyncLog
+          ?.create === 'function'
+      ) {
+        await prisma.externalSyncLog
+          .create({
+            data: {
+              customerId,
+              integrationId: integration?.id ?? null,
+              action: dto.eventType,
+              recordsProcessed: 1,
+              successRecords: 1,
+              failedRecords: 0,
+              status: 'Success',
+              message: `Processed ${dto.eventType} (${dto.externalEventId})`,
+            },
+          })
+          .catch(() => {});
+      }
+
+      return {
+        duplicate: false,
+        externalEventId: dto.externalEventId,
+        eventType: dto.eventType,
+        receiptId: receipt.id,
+        summary: eventSummary,
+      };
+    };
+
     try {
+      // Saved exactly like memberships[] of /external/contacts: no lead, follow-up or message here.
+      // Renewal reminders are read from the saved plan, so a repeat cannot queue a second one.
+      if (dto.eventType === 'subscription.upsert') {
+        return await recordSuccess(
+          await this.saveSubscription(customerId, integration, dto.data)
+        );
+      }
+
       const { contact, lead, leadCreated, dedupeAction } = await this.upsertContactAndLead({
         customerId,
         name,
@@ -907,6 +1044,40 @@ export class IngestService {
 
         if (!scheduledDate) {
           throw new BadRequestError('scheduledDate is required for appointment.booked');
+        }
+
+        const booked = await prisma.appointment.findFirst({
+          where: { customerId, externalAppointmentId },
+        });
+        if (booked) {
+          // The same booking sent again: update it, move its reminders, send no second confirmation.
+          const timeSent = Boolean(mapped.scheduledTime ?? mapped.time);
+          const revived = booked.status === 'Cancelled' || booked.status === 'Missed';
+          const changes = {
+            contactId: contact.id,
+            customerName: contact.name,
+            phone: contact.phone,
+            scheduledDate,
+            ...(timeSent ? { scheduledTime } : {}),
+            ...(mapped.appointmentType ?? mapped.service ? { appointmentType } : {}),
+            ...(typeof mapped.counselorName === 'string' ? { counselorName: mapped.counselorName } : {}),
+            ...(typeof mapped.timezone === 'string' ? { timezone: mapped.timezone } : {}),
+            ...(typeof mapped.notes === 'string' ? { notes: mapped.notes } : {}),
+            ...(revived ? { status: 'Scheduled' as const } : {}),
+          };
+          const moved =
+            revived ||
+            booked.scheduledDate !== scheduledDate ||
+            (timeSent && booked.scheduledTime !== scheduledTime) ||
+            booked.phone !== contact.phone ||
+            (typeof mapped.timezone === 'string' && booked.timezone !== mapped.timezone);
+          const updated = await prisma.appointment.update({ where: { id: booked.id }, data: changes });
+          if (moved) {
+            await this.automationsService
+              .syncImportedAppointment(updated, true, new Date())
+              .catch(() => {});
+          }
+          return await recordSuccess({ ...eventSummary, appointmentId: updated.id, status: updated.status });
         }
 
         const appointment = await prisma.appointment.create({
@@ -1018,39 +1189,76 @@ export class IngestService {
           ...cancelSync,
         };
       } else if (dto.eventType === 'payment.due' || dto.eventType === 'payment.received') {
+        const sentNumber = mapped.invoiceNumber ?? mapped.invoiceId;
+        const sentExternalId = String(mapped.externalId ?? '').trim();
+        // With only an externalId, it is also the invoice number, as in /external/contacts.
         const invoiceNumber = String(
-          mapped.invoiceNumber ?? mapped.invoiceId ?? `INV-${dto.externalEventId}`
+          sentNumber ??
+            (sentExternalId && sentExternalId.length <= 64 ? sentExternalId : `INV-${dto.externalEventId}`)
         ).trim();
-        const totalAmount = Number(mapped.totalAmount ?? mapped.amount ?? 0);
+        const isDue = dto.eventType === 'payment.due';
+        const amountSent = mapped.totalAmount ?? mapped.amount;
+        const totalAmount = Number(amountSent ?? 0);
         const paidAmountInput = Number(
-          mapped.paidAmount ?? (dto.eventType === 'payment.received' ? totalAmount : 0)
+          mapped.paidAmount ?? (isDue ? 0 : totalAmount)
         );
         const currency = String(mapped.currency ?? 'INR').trim().toUpperCase();
-        const dueDateVal =
-          mapped.dueDate && !Number.isNaN(new Date(String(mapped.dueDate)).getTime())
-            ? new Date(String(mapped.dueDate))
-            : new Date();
+        const dueDateSent = parseCalendarDate(mapped.dueDate);
+        // Only the client's own ID is kept for write-back, never the generated INV-<eventId>.
+        const clientInvoiceId = [mapped.externalId, mapped.invoiceId, mapped.invoiceNumber]
+          .map((value) => String(value ?? '').trim())
+          .find((value) => value.length > 0 && value.length <= 128);
 
-        if (!Number.isFinite(totalAmount) || totalAmount <= 0) {
+        const byNumber = await prisma.paymentInvoice.findUnique({
+          where: { customerId_invoiceNumber: { customerId, invoiceNumber } },
+        });
+        const byExternalId = sentExternalId
+          ? await prisma.paymentInvoice.findMany({
+              where: { customerId, externalId: sentExternalId },
+              take: 2,
+            })
+          : [];
+        if (
+          (byNumber && byExternalId.length > 0 && !byExternalId.some((row) => row.id === byNumber.id)) ||
+          (!byNumber && byExternalId.length > 1)
+        ) {
+          throw new BadRequestError(
+            `Ambiguous payment: externalId "${sentExternalId}" and the invoice number match different invoices`
+          );
+        }
+        const existingInvoice = byNumber ?? byExternalId[0] ?? null;
+
+        const amountOptional = isDue && existingInvoice && amountSent === undefined;
+        if (!amountOptional && (!Number.isFinite(totalAmount) || totalAmount <= 0)) {
           throw new BadRequestError('Positive totalAmount or amount is required for payment events');
         }
 
-        const existingInvoice = await prisma.paymentInvoice.findUnique({
-          where: { customerId_invoiceNumber: { customerId, invoiceNumber } },
-        });
-
-        const finalTotal = existingInvoice ? Number(existingInvoice.totalAmount) : totalAmount;
-        const finalPaid = existingInvoice
-          ? Math.min(
-              finalTotal,
-              dto.eventType === 'payment.received'
-                ? Number(existingInvoice.paidAmount) + paidAmountInput
-                : Number(existingInvoice.paidAmount)
-            )
-          : Math.min(finalTotal, paidAmountInput);
+        const newTotal = isDue && amountSent !== undefined;
+        const finalTotal = existingInvoice && !newTotal ? Number(existingInvoice.totalAmount) : totalAmount;
+        // A recorded payment is only ever added to.
+        const finalPaid = !existingInvoice
+          ? Math.min(finalTotal, paidAmountInput)
+          : isDue
+          ? Number(existingInvoice.paidAmount)
+          : Math.min(finalTotal, Number(existingInvoice.paidAmount) + paidAmountInput);
         const outstanding = Math.max(0, Number((finalTotal - finalPaid).toFixed(4)));
+        const dueChanged = Boolean(
+          existingInvoice &&
+            isDue &&
+            dueDateSent &&
+            existingInvoice.dueDate?.getTime() !== dueDateSent.getTime()
+        );
         const invStatus =
-          outstanding === 0 ? 'Paid' : finalPaid > 0 ? 'Partially_Paid' : 'Pending';
+          outstanding === 0
+            ? 'Paid'
+            : isDue && existingInvoice?.status === 'Overdue' && !dueChanged
+            ? 'Overdue'
+            : finalPaid > 0
+            ? 'Partially_Paid'
+            : 'Pending';
+        if (!existingInvoice && !dueDateSent && outstanding > 0) {
+          throw new BadRequestError('dueDate is required for a new invoice with a balance');
+        }
 
         const invoice = existingInvoice
           ? await prisma.paymentInvoice.update({
@@ -1059,12 +1267,16 @@ export class IngestService {
                 paidAmount: finalPaid.toFixed(4),
                 outstandingAmount: outstanding.toFixed(4),
                 status: invStatus,
+                ...(newTotal ? { totalAmount: finalTotal.toFixed(4) } : {}),
+                ...(dueChanged ? { dueDate: dueDateSent! } : {}),
+                ...(!existingInvoice.externalId && clientInvoiceId ? { externalId: clientInvoiceId } : {}),
               },
             })
           : await prisma.paymentInvoice.create({
               data: {
                 customerId,
                 contactId: contact.id,
+                externalId: clientInvoiceId ?? null,
                 invoiceNumber,
                 clientName: contact.name,
                 phone: contact.phone,
@@ -1073,26 +1285,46 @@ export class IngestService {
                 paidAmount: finalPaid.toFixed(4),
                 outstandingAmount: outstanding.toFixed(4),
                 currency,
-                dueDate: dueDateVal,
+                // Only a fully paid invoice can arrive without one; no reminder ever reads it.
+                dueDate: dueDateSent ?? parseCalendarDate(new Date().toISOString())!,
                 status: invStatus,
                 sourceId: integration?.id ?? null,
               },
             });
 
-        await this.automationsService
-          .handlePaymentEvent({
+        if (existingInvoice && isDue) {
+          if (dueChanged) {
+            // A reminder queued for the old date is replaced by the event fired below.
+            await prisma.scheduledAutomationJob?.updateMany({
+              where: { customerId, invoiceId: invoice.id, status: 'Pending', eventType: 'payment.due' },
+              data: { status: 'Cancelled', cancelReason: 'Due date changed' },
+            });
+          }
+          await this.automationsService.syncQueuedPaymentJobs({
             customerId,
             invoiceId: invoice.id,
-            invoiceNumber: invoice.invoiceNumber,
-            clientName: invoice.clientName,
-            phone: invoice.phone,
-            eventType: dto.eventType,
-            amount: dto.eventType === 'payment.received' ? paidAmountInput : outstanding,
             currency: invoice.currency,
-            dueDate: invoice.dueDate,
-            outstanding: invStatus === 'Paid' ? 0 : outstanding,
-          })
-          .catch(() => {});
+            outstanding,
+          });
+        }
+
+        // A changed invoice with nothing left to pay gets no "payment due" message.
+        if (!(existingInvoice && isDue && outstanding === 0)) {
+          await this.automationsService
+            .handlePaymentEvent({
+              customerId,
+              invoiceId: invoice.id,
+              invoiceNumber: invoice.invoiceNumber,
+              clientName: invoice.clientName,
+              phone: invoice.phone,
+              eventType: isDue ? 'payment.due' : 'payment.received',
+              amount: isDue ? outstanding : paidAmountInput,
+              currency: invoice.currency,
+              dueDate: invoice.dueDate,
+              outstanding: invStatus === 'Paid' ? 0 : outstanding,
+            })
+            .catch(() => {});
+        }
 
         eventSummary = {
           ...eventSummary,
@@ -1102,52 +1334,7 @@ export class IngestService {
         };
       }
 
-      const receiptData = {
-        customerId,
-        integrationId: integration?.id ?? null,
-        externalEventId: dto.externalEventId,
-        eventType: dto.eventType,
-        status: 'Success',
-        payloadHash,
-        responseSummary: eventSummary as Prisma.InputJsonValue,
-      };
-      const receipt = failedReceiptId
-        ? await prisma.inboundEventReceipt.update({ where: { id: failedReceiptId }, data: receiptData })
-        : await prisma.inboundEventReceipt.create({ data: receiptData });
-
-      if (integration) {
-        await prisma.externalIntegration.update({
-          where: { id: integration.id },
-          data: { lastSyncAt: new Date(), lastSyncStatus: 'Success' },
-        });
-      }
-      if (
-        typeof (prisma as unknown as { externalSyncLog?: { create?: unknown } }).externalSyncLog
-          ?.create === 'function'
-      ) {
-        await prisma.externalSyncLog
-          .create({
-            data: {
-              customerId,
-              integrationId: integration?.id ?? null,
-              action: dto.eventType,
-              recordsProcessed: 1,
-              successRecords: 1,
-              failedRecords: 0,
-              status: 'Success',
-              message: `Processed ${dto.eventType} (${dto.externalEventId})`,
-            },
-          })
-          .catch(() => {});
-      }
-
-      return {
-        duplicate: false,
-        externalEventId: dto.externalEventId,
-        eventType: dto.eventType,
-        receiptId: receipt.id,
-        summary: eventSummary,
-      };
+      return await recordSuccess(eventSummary);
     } catch (err) {
       if (
         typeof (prisma as unknown as { externalSyncLog?: { create?: unknown } }).externalSyncLog

@@ -122,6 +122,12 @@ function createPhase2MockPrisma() {
     message: {
       findUnique: async ({ where }: { where: { id: string } }) =>
         messages.find((m) => m.id === where.id) ?? null,
+      updateMany: async ({ where, data }: any) => {
+        const row: any = messages.find((m) => m.id === where.id);
+        if (!row || Object.entries(where).some(([k, v]) => k !== 'id' && (row[k] ?? null) !== v)) return { count: 0 };
+        Object.assign(row, data);
+        return { count: 1 };
+      },
       update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
         const idx = messages.findIndex((m) => m.id === where.id);
         if (idx === -1) throw new Error('Message not found');

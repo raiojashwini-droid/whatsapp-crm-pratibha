@@ -82,6 +82,12 @@ function createHarness(redis: TelegramRateLimitRedis) {
     },
     message: {
       findFirst: async ({ where }: { where: { id: string } }) => messages.get(where.id) ?? null,
+      updateMany: async ({ where, data }: any) => {
+        const row: any = messages.get(where.id);
+        if (!row || Object.entries(where).some(([k, v]) => k !== 'id' && (row[k] ?? null) !== v)) return { count: 0 };
+        messages.set(where.id, { ...row, ...data });
+        return { count: 1 };
+      },
       update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
         const prev = messages.get(where.id) ?? {};
         const next = { ...prev, ...data };

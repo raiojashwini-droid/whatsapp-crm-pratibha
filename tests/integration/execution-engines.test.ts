@@ -956,6 +956,7 @@ describe('Execution Engines Integration (WhatsApp, Wallet, OpenAI, Automations, 
           invoiceNumber: 'INV-EXT-501',
           totalAmount: 1500,
           currency: 'INR',
+          dueDate: '2030-01-15',
         },
       });
     expect(payDueRes.status).toBe(201);

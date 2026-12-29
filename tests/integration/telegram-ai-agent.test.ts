@@ -196,6 +196,12 @@ function createTelegramAiMockPrisma() {
         messages.push(rec);
         return rec;
       },
+      updateMany: async ({ where, data }: any) => {
+        const row: any = messages.find((m) => m.id === where.id);
+        if (!row || Object.entries(where).some(([k, v]) => k !== 'id' && (row[k] ?? null) !== v)) return { count: 0 };
+        Object.assign(row, data);
+        return { count: 1 };
+      },
       update: async ({ where, data }: any) => {
         const rec = messages.find((m) => m.id === where.id);
         if (rec) Object.assign(rec, data);

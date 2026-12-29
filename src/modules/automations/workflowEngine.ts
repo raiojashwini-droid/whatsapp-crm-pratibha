@@ -4,6 +4,7 @@
  */
 import crypto from 'node:crypto';
 import type { Prisma, PrismaClient, WorkflowRun } from '@prisma/client';
+import { isWhatsAppUserId } from '../../common/utils/whatsappRecipient';
 import { workflowGraphSchema, type WorkflowGraph, type WorkflowNode } from './automations.dto';
 
 export const MAX_RUN_STEPS = 30;
@@ -163,7 +164,15 @@ export const isLiveWorkflow = (automation: { status?: string; conditions: unknow
   automation.status === 'Active' &&
   Boolean((automation.conditions as { workflowLive?: unknown } | null)?.workflowLive);
 
-export const contactKeyOf = (phone: string) => phone.replace(/\D/g, '');
+// A hidden-number user's ID is kept exactly: its digits alone would be someone else's number.
+export const contactKeyOf = (recipient: string) =>
+  isWhatsAppUserId(recipient) ? recipient.trim() : recipient.replace(/\D/g, '');
+const recipientOf = (contactKey: string) =>
+  isWhatsAppUserId(contactKey) ? contactKey : `+${contactKey}`;
+export const contactIdsOf = (contactKey: string) =>
+  isWhatsAppUserId(contactKey) ? [contactKey] : [contactKey, `+${contactKey}`];
+/** The {{phone}} value: empty when the number is hidden. */
+const phoneValueOf = (recipient: string) => (isWhatsAppUserId(recipient) ? '' : recipient);
 const activeKeyOf = (customerId: string, contactKey: string) => `${customerId}:${contactKey}`;
 const isUniqueError = (err: unknown) => (err as { code?: string } | null)?.code === 'P2002';
 
@@ -222,10 +231,10 @@ export class WorkflowEngine {
   async execute(params: ExecuteParams) {
     const now = params.now ?? new Date();
     const contactKey = contactKeyOf(params.recipientPhone);
-    const phone = `+${contactKey}`;
+    const phone = recipientOf(contactKey);
     const vars: Record<string, string> = {
       name: params.recipientName,
-      phone,
+      phone: phoneValueOf(phone),
       replyText: params.replyText ?? '',
       buttonPayload: params.buttonPayload ?? '',
       ...(params.variables ?? {}),
@@ -276,12 +285,13 @@ export class WorkflowEngine {
     const graph = graphOf(automation.conditions);
     if (!graph || !isLiveWorkflow(automation)) return result('skipped', 'Workflow is not switched on');
     const contactKey = contactKeyOf(params.recipientPhone);
-    if (contactKey.length < 6) return result('skipped', 'No phone number');
-    const phone = `+${contactKey}`;
+    // The run and history tables hold 32 characters.
+    if (contactKey.length < 6 || contactKey.length > 32) return result('skipped', 'No phone number');
+    const phone = recipientOf(contactKey);
     const vars: Record<string, string> = {
       ...(params.variables ?? {}),
       name: params.recipientName,
-      phone,
+      phone: phoneValueOf(phone),
     };
     const walk: Walk = {
       automation,
@@ -431,7 +441,7 @@ export class WorkflowEngine {
       where: {
         customerId: input.customerId,
         channel: 'WhatsApp',
-        externalContactId: { in: [contactKey, `+${contactKey}`] },
+        externalContactId: { in: contactIdsOf(contactKey) },
       },
       select: { aiPaused: true, handoverStatus: true, optedOut: true },
     });
@@ -443,7 +453,7 @@ export class WorkflowEngine {
     }
     const contact = await prisma.contact
       ?.findFirst?.({
-        where: { customerId: input.customerId, phone: { in: [contactKey, `+${contactKey}`] }, deletedAt: null },
+        where: { customerId: input.customerId, phone: { in: contactIdsOf(contactKey) }, deletedAt: null },
         select: { name: true },
       })
       .catch(() => null);
@@ -758,7 +768,7 @@ export class WorkflowEngine {
       where: {
         customerId: run.customerId,
         channel: 'WhatsApp',
-        externalContactId: { in: [run.contactKey, `+${run.contactKey}`] },
+        externalContactId: { in: contactIdsOf(run.contactKey) },
       },
       select: { id: true, optedOut: true, aiPaused: true, handoverStatus: true },
     });
@@ -845,7 +855,7 @@ export class WorkflowEngine {
       run: row,
       vars: { ...(row.vars as Record<string, string>) },
       recipientName: row.recipientName,
-      phone: `+${row.contactKey}`,
+      phone: recipientOf(row.contactKey),
       isTest: false,
       now,
     };
@@ -881,7 +891,7 @@ export class WorkflowEngine {
     const conversation = await this.host.getPrisma().conversation?.findFirst?.({
       where: {
         customerId: row.customerId,
-        externalContactId: { in: [row.contactKey, `+${row.contactKey}`] },
+        externalContactId: { in: contactIdsOf(row.contactKey) },
         lastInboundAt: { gt: since },
       },
       select: { id: true },

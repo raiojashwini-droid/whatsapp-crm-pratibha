@@ -1475,14 +1475,14 @@ export class AiAgentService {
 
   /**
    * The workspace's AI disclosure, when this conversation has not been shown it yet. Null when it is
-   * switched off, has no text, or the log cannot tell whether it was already sent.
+   * switched off, or the log cannot tell whether it was already sent.
    */
   private async pendingDisclosure(customerId: string, conversationId: string): Promise<string | null> {
     try {
       const settings = await this.readSettings(customerId);
-      const text =
-        typeof settings.disclosureBannerText === 'string' ? settings.disclosureBannerText.trim() : '';
-      if (settings.disclosuresEnabled === false || !text || !conversationId) return null;
+      // The same on/off and text the settings screen shows, saved or not.
+      const { enabled, text } = resolveDisclosure(settings);
+      if (!enabled || !conversationId) return null;
       const shown = await this.getPrisma().aiActivityLog.findFirst({
         where: {
           customerId,

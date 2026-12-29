@@ -1,4 +1,5 @@
 /** The AI disclosure reaches each conversation once, only when the workspace has set it. */
+import { DEFAULT_DISCLOSURE_TEXT } from '../../src/modules/ai-agent/aiEvaluation';
 import { describe, expect, it, vi } from 'vitest';
 import type { PrismaClient } from '@prisma/client';
 import { parseEnv } from '../../src/config/env';
@@ -80,10 +81,14 @@ describe('AI disclosure to customers', () => {
     ]);
   });
 
-  it('changes nothing when switched off or empty', async () => {
+  it('changes nothing when switched off', async () => {
     const plain = ['We open at 9.', 'We open at 9.', 'We open at 9.'];
     expect(await replies({ disclosuresEnabled: false, disclosureBannerText: 'AI' })).toEqual(plain);
-    expect(await replies({ disclosureBannerText: '  ' })).toEqual(plain);
-    expect(await replies({})).toEqual(plain);
+  });
+
+  it('sends the default text the settings screen shows when none was saved', async () => {
+    const first = `${DEFAULT_DISCLOSURE_TEXT}\n\nWe open at 9.`;
+    expect((await replies({}))[0]).toBe(first);
+    expect((await replies({ disclosureBannerText: '  ' }))[0]).toBe(first);
   });
 });

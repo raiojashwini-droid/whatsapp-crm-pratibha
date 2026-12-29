@@ -1505,13 +1505,15 @@ export class WebhooksService {
 
             const button = msg.interactive?.button_reply ?? msg.interactive?.list_reply;
             const replyText = msg.text?.body ?? msg.button?.text ?? button?.title;
+            const buttonPayload = msg.button?.payload ?? button?.id;
             const workflowHeld =
-              this.onInboundWorkflow && fromPhone && replyText
+              this.onInboundWorkflow && (replyText || buttonPayload)
                 ? this.onInboundWorkflow({
                     customerId: channelAccount.customerId,
-                    phone: fromPhone,
-                    text: replyText,
-                    buttonPayload: msg.button?.payload ?? button?.id,
+                    // The phone number, or the user ID of someone who hides it
+                    phone: contactId,
+                    text: replyText ?? '',
+                    buttonPayload,
                     optOut: isOptOut,
                   }).catch(() => false)
                 : null;

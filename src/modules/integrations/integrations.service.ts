@@ -175,6 +175,15 @@ export const metaConnectPageDtoSchema = z
   })
   .strict();
 
+/** A1 column name for a zero-based index: 0 = A, 25 = Z, 26 = AA. */
+export function sheetColumnName(index: number): string {
+  let name = '';
+  for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) {
+    name = String.fromCharCode(65 + ((n - 1) % 26)) + name;
+  }
+  return name;
+}
+
 export const writeBackDtoSchema = z.object({ url: z.string().trim().max(255) }).strict();
 
 export const createExternalIntegrationDtoSchema = z
@@ -2065,7 +2074,7 @@ export class IntegrationsService {
       rowCount: s.properties?.gridProperties?.rowCount ?? 0,
     }));
     const targetTab = tabName || tabs[0]?.title || 'Sheet1';
-    const headerRange = encodeURIComponent(`${targetTab}!A1:Z1`);
+    const headerRange = encodeURIComponent(`${targetTab}!1:1`);
     const headerKeySuffix = auth.apiKey ? `?key=${encodeURIComponent(auth.apiKey)}` : '';
     const headerRes = await this.fetchImpl(
       `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
@@ -2138,7 +2147,7 @@ export class IntegrationsService {
 
     while (startRow <= MAX_ROWS) {
       const endRow = startRow + CHUNK_SIZE - 1;
-      const range = encodeURIComponent(`${sheetName}!A${startRow}:Z${endRow}`);
+      const range = encodeURIComponent(`${sheetName}!${startRow}:${endRow}`);
       const keySuffix = auth.apiKey ? `?key=${encodeURIComponent(auth.apiKey)}` : '';
       const url = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
         spreadsheetId
@@ -2379,7 +2388,7 @@ export class IntegrationsService {
         error = 'Add a column named "CRM Status" to the sheet to receive write-back.';
       } else {
         const ours = new Set<string>(Object.values(SHEET_ROW_STATUS));
-        const column = String.fromCharCode(65 + statusIdx);
+        const column = sheetColumnName(statusIdx);
         const tab = `'${sheetName.replace(/'/g, "''")}'`;
         const data: Array<{ range: string; values: string[][] }> = [];
         for (const [index, code] of results) {
@@ -2601,7 +2610,7 @@ export class IntegrationsService {
         };
       }
       const auth = await this.resolveGoogleSheetsAuthHeaders(source);
-      const range = encodeURIComponent(`${sheetName}!A1:Z2`);
+      const range = encodeURIComponent(`${sheetName}!1:2`);
       const keySuffix = auth.apiKey ? `?key=${encodeURIComponent(auth.apiKey)}` : '';
       const url = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
         spreadsheetId

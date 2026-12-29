@@ -280,6 +280,7 @@ export class ChannelsService {
     let verifiedPhone = dto.phoneOrUsername;
     let verifiedBusiness = dto.businessName;
     let webhookSubscribed = false;
+    let verifiedTier: string | undefined;
 
     if (this.env.NODE_ENV !== 'test') {
       const phoneInfo = await this.metaClient.verifyManualPhoneToken({
@@ -293,7 +294,18 @@ export class ChannelsService {
         .subscribeWabaWebhook({ wabaId: dto.wabaId, accessToken: dto.accessToken })
         .catch(() => ({ success: false }));
       webhookSubscribed = subRes.success;
+      // Shown in the app only, so a failure here never stops the connection.
+      try {
+        const numbers = await this.metaClient.getWabaPhoneNumbers({
+          wabaId: dto.wabaId,
+          accessToken: dto.accessToken,
+        });
+        verifiedTier = numbers.find((n) => n.id === dto.phoneNumberId)?.messaging_limit_tier;
+      } catch {
+        verifiedTier = undefined;
+      }
     }
+    const messagingLimit = verifiedTier ?? dto.messagingLimit ?? 'UNKNOWN';
 
     const encryptedToken = encryptSecret(dto.accessToken, this.env);
     const now = new Date();
@@ -339,7 +351,7 @@ export class ChannelsService {
               accessTokenEncrypted: encryptedToken,
               status: 'connected',
               qualityRating: verifiedQuality,
-              messagingLimit: dto.messagingLimit ?? 'UNKNOWN',
+              messagingLimit,
               lastSyncedAt: now,
             },
             select: SAFE_CHANNEL_SELECT,
@@ -357,7 +369,7 @@ export class ChannelsService {
               accessTokenEncrypted: encryptedToken,
               status: 'connected',
               qualityRating: verifiedQuality,
-              messagingLimit: dto.messagingLimit ?? 'UNKNOWN',
+              messagingLimit,
               lastSyncedAt: now,
             },
             select: SAFE_CHANNEL_SELECT,

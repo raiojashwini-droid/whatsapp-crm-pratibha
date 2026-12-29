@@ -17,6 +17,7 @@ import {
   syncCampaignRecipient,
 } from '../campaigns/campaignRecipientSync';
 import { enqueueMessageJob } from '../../queues';
+import { NOT_QUEUED_REASON, SENDING_MARKER } from '../../common/constants/outbound';
 import { realtimeEmitter } from '../../realtime/socket';
 import { normalizeLeadPhoneE164 } from '../leads/sharedLead.utils';
 import { QuotaService, quotaExhaustedMessage } from '../quota/quota.service';
@@ -557,26 +558,26 @@ export class ConversationsService {
       },
     });
 
+    let note;
     if (dto.notes !== undefined && dto.notes !== null && dto.notes.trim()) {
-      await prisma.message
-        .create({
-          data: {
-            customerId: existing.customerId,
-            conversationId: existing.id,
-            senderUserId: actor.userId,
-            senderType: 'Agent',
-            messageType: 'note',
-            body: dto.notes.trim(),
-            status: 'sent',
-            isInternalNote: true,
-          },
-        })
-        .catch(() => {});
+      note = await prisma.message.create({
+        data: {
+          customerId: existing.customerId,
+          conversationId: existing.id,
+          senderUserId: actor.userId,
+          senderType: 'Agent',
+          messageType: 'note',
+          body: dto.notes.trim(),
+          status: 'sent',
+          isInternalNote: true,
+        },
+      });
     }
 
     return {
       ...updated,
       ...(dto.notes !== undefined ? { notes: dto.notes } : {}),
+      ...(note ? { note } : {}),
     };
   }
 
@@ -683,7 +684,7 @@ export class ConversationsService {
         conversationId: conv.id,
         messageId: createdMsg.id,
         channel: conv.channel,
-      }).catch(() => {});
+      }).catch((err: unknown) => this.failUnqueued(createdMsg, conv.channel, err));
     }
 
     return createdMsg;
@@ -894,7 +895,67 @@ export class ConversationsService {
       conversationId: msg.conversationId,
       messageId: retried.id,
       channel: retryChannel,
-    }).catch(() => {});
+    }).catch((err: unknown) =>
+      this.failUnqueued(msg, retryChannel, err, claimed.externalMessageId)
+    );
     return retried;
+  }
+
+  /**
+   * The queue refused the job. Only a message still 'queued' is failed; its charge or hold and its
+   * quota slot are given back, so a retry starts clean.
+   */
+  private async failUnqueued(
+    msg: { id: string; customerId: string },
+    channel: string,
+    cause: unknown,
+    previousExternalMessageId: string | null = null
+  ): Promise<void> {
+    const logger = createLogger(this.env);
+    const context = { customerId: msg.customerId, messageId: msg.id };
+    const reasonOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
+    logger.error({ ...context, err: reasonOf(cause) }, 'Could not queue outbound message');
+    try {
+      const prisma = this.getPrisma();
+      // The queue can report a failure after taking the job. A sender that has the message keeps it.
+      const claim = await prisma.message.updateMany({
+        where: { id: msg.id, customerId: msg.customerId, status: 'queued', errorReason: null },
+        data: { errorReason: SENDING_MARKER },
+      });
+      if (claim.count !== 1) return;
+      if (channel === 'WhatsApp') {
+        // Before the status changes: the refund only applies to a message that is still queued.
+        await new WalletService(this.getPrisma, this.env)
+          .refundLatestMessageCharge({
+            ...context,
+            expect: { status: 'queued' },
+            note: `Refund for unsent outbound WhatsApp message (${msg.id})`,
+          })
+          .catch((err: unknown) =>
+            logger.error({ ...context, err: reasonOf(err) }, 'Wallet refund failed for WhatsApp message')
+          );
+      }
+      const res = await prisma.message.updateMany({
+        where: { id: msg.id, customerId: msg.customerId, status: 'queued' },
+        data: {
+          status: 'failed',
+          errorReason: NOT_QUEUED_REASON,
+          externalMessageId: previousExternalMessageId,
+        },
+      });
+      if (res.count !== 1) return;
+      if (channel === 'WhatsApp') {
+        await this.quotaService.release(msg.id);
+        await syncCampaignRecipient(prisma, msg.id).catch((err: unknown) =>
+          logger.error({ ...context, err: reasonOf(err) }, 'Campaign recipient sync failed')
+        );
+      }
+      const failed = await prisma.message.findFirst({
+        where: { id: msg.id, customerId: msg.customerId },
+      });
+      if (failed) realtimeEmitter.emitToTenant(msg.customerId, 'conversation:message', failed);
+    } catch (err) {
+      logger.error({ ...context, err: reasonOf(err) }, 'Could not mark an unqueued message failed');
+    }
   }
 }
