@@ -419,4 +419,46 @@ describe('Inbox (Conversations & Messages) & Templates Integration', () => {
     expect(createdTpl?.title).toBe('Payment Received Receipt');
     expect(createdTpl?.body).toBe('Thank you {{1}}, payment of {{2}} received.');
   });
+
+  it('preserves default asc/limit=20 message ordering, puts null providerTimestamp last on desc, and sets providerTimestamp on notes', async () => {
+    const findManyCalls: Array<Record<string, unknown>> = [];
+    const origFindMany = mockStore.prisma.message.findMany;
+    mockStore.prisma.message.findMany = (async (args: Record<string, unknown>) => {
+      findManyCalls.push(args);
+      return origFindMany(args as never);
+    }) as typeof mockStore.prisma.message.findMany;
+
+    const defaultRes = await request(app)
+      .get(`/api/v1/conversations/${UUID_CONV_1}/messages`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(defaultRes.status).toBe(200);
+    expect(findManyCalls[0]).toMatchObject({
+      take: 20,
+      orderBy: [
+        { providerTimestamp: { sort: 'asc', nulls: 'first' } },
+        { createdAt: 'asc' },
+      ],
+    });
+
+    const descRes = await request(app)
+      .get(`/api/v1/conversations/${UUID_CONV_1}/messages?limit=100&order=desc`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(descRes.status).toBe(200);
+    expect(findManyCalls[1]).toMatchObject({
+      take: 100,
+      orderBy: [
+        { providerTimestamp: { sort: 'desc', nulls: 'last' } },
+        { createdAt: 'desc' },
+      ],
+    });
+
+    const noteRes = await request(app)
+      .patch(`/api/v1/conversations/${UUID_CONV_1}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ notes: 'Follow up tomorrow' });
+    expect(noteRes.status).toBe(200);
+    const createdNote = mockStore.messages.find((m) => m.isInternalNote === true);
+    expect(createdNote).toBeDefined();
+    expect(createdNote?.providerTimestamp).toBeInstanceOf(Date);
+  });
 });

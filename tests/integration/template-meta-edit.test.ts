@@ -209,4 +209,51 @@ describe('WhatsApp templates on Meta', () => {
     expect(s.tpl.deletedAt).toBe(deletedAt);
     expect(s.create).not.toHaveBeenCalled();
   });
+
+  it('sends HEADER/BODY/FOOTER/BUTTONS (never type: TEXT at components[0]) for Utility text-header templates', async () => {
+    const dto = createTemplateDtoSchema.parse({
+      name: 'utility_text_header_test',
+      title: 'Utility Text Header Test',
+      category: 'Utility',
+      language: 'en_US',
+      header: { type: 'TEXT', text: 'hello' },
+      body: 'Hi {{1}}, your order {{2}} is confirmed.',
+      footer: 'Reply STOP to opt out',
+      variables: ['Aarav', 'ORD-42'],
+      buttons: [{ type: 'QUICK_REPLY', text: 'View Details' }],
+    });
+
+    const s = setup(
+      {
+        id: 't-new',
+        name: dto.name,
+        title: dto.title,
+        category: dto.category,
+        language: dto.language,
+        header: dto.header,
+        body: dto.body,
+        footer: dto.footer,
+        variables: dto.variables,
+        buttons: dto.buttons,
+      },
+      [{ body: { id: 'meta-tpl-123', status: 'PENDING' } }]
+    );
+
+    await s.service.submit('t-new', actor);
+    const sentBody = s.calls[0]?.body;
+    console.log('META_SUBMIT_JSON:', JSON.stringify(sentBody));
+
+    const components = (sentBody?.components ?? []) as Array<Record<string, unknown>>;
+    expect(components[0]).toEqual({ type: 'HEADER', format: 'TEXT', text: 'hello' });
+    expect(components[1]).toEqual({
+      type: 'BODY',
+      text: 'Hi {{1}}, your order {{2}} is confirmed.',
+      example: { body_text: [['Aarav', 'ORD-42']] },
+    });
+    expect(components[2]).toEqual({ type: 'FOOTER', text: 'Reply STOP to opt out' });
+    expect(components[3]).toEqual({
+      type: 'BUTTONS',
+      buttons: [{ type: 'QUICK_REPLY', text: 'View Details' }],
+    });
+  });
 });

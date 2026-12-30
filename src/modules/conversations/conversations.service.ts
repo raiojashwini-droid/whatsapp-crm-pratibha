@@ -560,6 +560,7 @@ export class ConversationsService {
 
     let note;
     if (dto.notes !== undefined && dto.notes !== null && dto.notes.trim()) {
+      const noteNow = new Date();
       note = await prisma.message.create({
         data: {
           customerId: existing.customerId,
@@ -568,6 +569,7 @@ export class ConversationsService {
           senderType: 'Agent',
           messageType: 'note',
           body: dto.notes.trim(),
+          providerTimestamp: noteNow,
           status: 'sent',
           isInternalNote: true,
         },
@@ -600,7 +602,10 @@ export class ConversationsService {
         where,
         skip,
         take: query.limit,
-        orderBy: [{ providerTimestamp: order }, { createdAt: order }],
+        orderBy: [
+          { providerTimestamp: { sort: order, nulls: order === 'desc' ? 'last' : 'first' } },
+          { createdAt: order },
+        ],
         include: {
           senderUser: { select: { id: true, name: true, email: true } },
         },
