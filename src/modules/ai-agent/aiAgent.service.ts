@@ -27,6 +27,7 @@ import { decryptSecret } from '../../common/utils/crypto';
 import { isWhatsAppUserId } from '../../common/utils/whatsappRecipient';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
+import { createLogger } from '../../config/logger';
 import { realtimeEmitter } from '../../realtime/socket';
 import { upsertSharedLeadSafe } from '../leads/sharedLead.utils';
 import type { WhatsAppDispatchService } from '../whatsapp/whatsappDispatch.service';
@@ -35,6 +36,11 @@ import { AI_UNRESOLVED_THRESHOLD, HandoverService } from '../handover/handover.s
 
 export const HANDOVER_LIMIT_REPLY =
   'A team member will review your message and reply shortly.';
+
+export function maskOpenAiKeyInError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.replace(/sk-[A-Za-z0-9_\-*.]+/g, '[key hidden]');
+}
 
 export function isGreetingOrThanksMessage(userMessage: string): boolean {
   const text = userMessage
@@ -938,6 +944,21 @@ export class AiAgentService {
 
     const monthlyCap = Number(config?.monthlySpendCapUsd ?? 50);
     if (monthlyCap > 0 && spentThisMonth >= monthlyCap) {
+      if (typeof (prisma as unknown as { aiActivityLog?: { create?: unknown } }).aiActivityLog?.create === 'function') {
+        await prisma.aiActivityLog
+          .create({
+            data: {
+              customerId: params.customerId,
+              conversationId: params.conversationId ?? null,
+              provider: primaryProvider,
+              activityType: 'AutoReplySkipped',
+              details: `Monthly AI spend cap reached ($${monthlyCap})`,
+              status: 'Failed',
+              tokenCostUsd: '0.0000',
+            },
+          })
+          .catch(() => {});
+      }
       return { generated: false as const, reason: 'AI_SPEND_CAP_REACHED' };
     }
 
@@ -1379,17 +1400,43 @@ export class AiAgentService {
   private async generateWithHandoverTracking(
     customerId: string,
     conversationId: string | undefined,
-    userMessage: string
+    userMessage: string,
+    channel: 'WhatsApp' | 'Telegram' = 'WhatsApp'
   ) {
     let generated;
     try {
       generated = await this.generateReplyForCustomer({ customerId, conversationId, userMessage });
     } catch (err) {
+      const errorMessage = maskOpenAiKeyInError(err);
+      createLogger(this.env).error(
+        { channel, customerId, conversationId, error: errorMessage },
+        'AI generation failed'
+      );
+      const prisma = this.getPrisma();
+      if (typeof (prisma as unknown as { aiActivityLog?: { create?: unknown } }).aiActivityLog?.create === 'function') {
+        await prisma.aiActivityLog
+          .create({
+            data: {
+              customerId,
+              conversationId: conversationId ?? null,
+              provider: 'chatgpt',
+              activityType: 'AutoReply',
+              details: `${channel} AI generation error: ${errorMessage}`.slice(0, 500),
+              status: 'Failed',
+              tokenCostUsd: '0.0000',
+            },
+          })
+          .catch(() => {});
+      }
       await this.trackAiFailure(customerId, conversationId);
       throw err;
     }
 
     if (!generated.generated) {
+      createLogger(this.env).warn(
+        { channel, customerId, conversationId, reason: generated.reason },
+        'AI reply skipped'
+      );
       if (
         generated.reason === 'AI_API_KEY_NOT_CONFIGURED' ||
         generated.reason === 'AI_SPEND_CAP_REACHED'
@@ -1584,7 +1631,8 @@ export class AiAgentService {
     const generated = await this.generateWithHandoverTracking(
       payload.customerId,
       payload.conversationId,
-      payload.bodyText
+      payload.bodyText,
+      'WhatsApp'
     );
     if (!generated) return;
 
@@ -1667,6 +1715,16 @@ export class AiAgentService {
           .catch(() => {});
       }
     } catch (err) {
+      const errorMessage = maskOpenAiKeyInError(err);
+      createLogger(this.env).error(
+        {
+          channel: 'WhatsApp',
+          customerId: payload.customerId,
+          conversationId: payload.conversationId,
+          error: errorMessage,
+        },
+        'WhatsApp AI reply failed'
+      );
       if (hasLogTable) {
         await prisma.aiActivityLog
           .create({
@@ -1675,7 +1733,7 @@ export class AiAgentService {
               conversationId: payload.conversationId ?? null,
               provider: generated.provider,
               activityType: 'AutoReply',
-              details: `Delivery failed (${generated.model}) | Tokens: ${generated.promptTokens}+${generated.completionTokens} | ${err instanceof Error ? err.message : 'Unknown error'}`,
+              details: `Delivery failed (${generated.model}) | Tokens: ${generated.promptTokens}+${generated.completionTokens} | ${errorMessage}`,
               status: 'Failed',
               tokenCostUsd: generated.estimatedCostUsd.toFixed(4),
             },
@@ -1765,7 +1823,8 @@ export class AiAgentService {
     const generated = await this.generateWithHandoverTracking(
       payload.customerId,
       payload.conversationId,
-      payload.bodyText
+      payload.bodyText,
+      'Telegram'
     );
     if (!generated) return;
 
@@ -1826,7 +1885,6 @@ export class AiAgentService {
       return;
     }
 
-    const botToken = decryptSecret(account.botTokenEncrypted, this.env);
     const hasLogTable =
       typeof (prisma as unknown as { aiActivityLog?: { create?: unknown } }).aiActivityLog
         ?.create === 'function';
@@ -1835,6 +1893,7 @@ export class AiAgentService {
     const reply = disclosure ? `${disclosure}\n\n${generated.reply}` : generated.reply;
 
     try {
+      const botToken = decryptSecret(account.botTokenEncrypted, this.env);
       const sent = await this.telegramClient.sendMessage(botToken, payload.chatId, reply);
       await this.trackDeliveredTurn(payload.customerId, payload.conversationId, generated);
 
@@ -1891,6 +1950,16 @@ export class AiAgentService {
           .catch(() => {});
       }
     } catch (err) {
+      const errorMessage = maskOpenAiKeyInError(err);
+      createLogger(this.env).error(
+        {
+          channel: 'Telegram',
+          customerId: payload.customerId,
+          conversationId: payload.conversationId,
+          error: errorMessage,
+        },
+        'Telegram AI reply failed'
+      );
       if (hasLogTable) {
         await prisma.aiActivityLog
           .create({
@@ -1899,7 +1968,7 @@ export class AiAgentService {
               conversationId: payload.conversationId ?? null,
               provider: generated.provider,
               activityType: 'AutoReply',
-              details: `Telegram delivery failed (${generated.model}) | Tokens: ${generated.promptTokens}+${generated.completionTokens} | ${err instanceof Error ? err.message : 'Unknown error'}`,
+              details: `Telegram delivery failed (${generated.model}) | Tokens: ${generated.promptTokens}+${generated.completionTokens} | ${errorMessage}`,
               status: 'Failed',
               tokenCostUsd: generated.estimatedCostUsd.toFixed(4),
             },

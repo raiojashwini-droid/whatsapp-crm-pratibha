@@ -22,6 +22,7 @@ import { deriveTelegramWebhookSecret } from '../../common/utils/telegramWebhook'
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import { createLogger } from '../../config/logger';
+import { maskOpenAiKeyInError } from '../ai-agent/aiAgent.service';
 import { WalletService } from '../wallet/wallet.service';
 import { enqueueMetaWebhookEventJob } from '../../queues';
 import { realtimeEmitter } from '../../realtime/socket';
@@ -1599,7 +1600,17 @@ export class WebhooksService {
                   messageType: 'text',
                   aiPaused: Boolean((conversation as { aiPaused?: boolean }).aiPaused),
                   optedOut: Boolean((conversation as { optedOut?: boolean }).optedOut),
-                }).catch(() => {});
+                }).catch((err: unknown) => {
+                  createLogger(this.env).error(
+                    {
+                      channel: 'WhatsApp',
+                      customerId: channelAccount.customerId,
+                      conversationId: conversation.id,
+                      error: maskOpenAiKeyInError(err),
+                    },
+                    'Inbound WhatsApp AI handler failed'
+                  );
+                });
               if (workflowHeld) void workflowHeld.then((held) => (held ? undefined : askAi()));
               else askAi();
             }
@@ -2614,7 +2625,17 @@ export class WebhooksService {
               bodyText: text,
               aiPaused: Boolean(conversation.aiPaused),
               optedOut: Boolean(conversation.optedOut),
-            }).catch(() => {});
+            }).catch((err: unknown) => {
+              createLogger(this.env).error(
+                {
+                  channel: 'Telegram',
+                  customerId: channelAccount.customerId,
+                  conversationId: conversation.id,
+                  error: maskOpenAiKeyInError(err),
+                },
+                'Inbound Telegram AI handler failed'
+              );
+            });
           }
         }
       }
