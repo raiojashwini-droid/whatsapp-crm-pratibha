@@ -49,11 +49,10 @@ export const walletStatementQuerySchema = z.object({
 
 export const updateWalletAutomationDtoSchema = z
   .object({
-    autoRechargeEnabled: z.boolean().optional(),
-    autoRechargeThreshold: z.coerce.number().min(0).max(100000).optional(),
-    autoRechargeAmount: z.coerce.number().min(1).max(100000).optional(),
     monthlySpendCap: z.coerce.number().min(0).max(1000000).optional(),
     autoPauseOnZero: z.boolean().optional(),
+    // null turns the low-balance alert off
+    lowBalanceThreshold: z.union([z.null(), z.coerce.number().positive().max(100000)]).optional(),
   })
   .strict()
   .refine((val) => Object.keys(val).length > 0, {
@@ -64,7 +63,8 @@ export const rechargeIntentDtoSchema = z
   .object({
     amount: z.coerce.number().positive('Amount must be greater than 0').max(100000),
     paymentMethod: z.string().trim().min(2).max(64).default('Razorpay'),
-    currency: z.string().trim().min(3).max(8).default('INR'),
+    // Defaults to the wallet's own currency.
+    currency: z.string().trim().min(3).max(8).optional(),
   })
   .strict();
 
@@ -73,7 +73,8 @@ export const razorpayVerifyDtoSchema = z
     razorpayOrderId: z.string().trim().min(4).max(191),
     razorpayPaymentId: z.string().trim().min(4).max(191),
     razorpaySignature: z.string().trim().min(8).max(256),
-    amount: z.coerce.number().positive('Amount must be greater than 0').max(100000),
+    // The amount paid, which includes any GST added on top of the recharge.
+    amount: z.coerce.number().positive('Amount must be greater than 0').max(200000),
     currency: z.string().trim().min(3).max(8).default('INR'),
   })
   .strict();

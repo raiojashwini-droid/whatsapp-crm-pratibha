@@ -20,6 +20,7 @@ import {
 import { GoogleAdsError, type GoogleAdsClient } from '../../common/services/googleAdsClient';
 import { MetaGraphError, type MetaCampaignBudgetRow, type MetaGraphClient } from '../../common/services/metaGraphClient';
 import type { AdConnectionService, AdPlatform, ResolvedAdAccount } from './adConnections';
+import { createDetails } from './adCreate';
 import { fitsCurrency, metaFromMinor, metaToMinor } from './adMoney';
 
 export const CONFIRM_MINUTES = 10;
@@ -354,6 +355,18 @@ export class AdSpendService {
     return result;
   }
 
+  /** The caps that apply to this account and currency, if any are set. */
+  async limitFor(customerId: string, platform: AdPlatform, account: { accountId: string; currency: string }) {
+    return this.usableLimit(await this.findLimit(customerId, platform), account);
+  }
+
+  /** The record of a campaign the CRM created (or tried to), for this account. */
+  private createdBy(customerId: string, campaignId: string) {
+    return this.getPrisma().adOperation.findFirst({
+      where: { customerId, platform: 'meta', kind: 'CREATE', campaignId },
+    });
+  }
+
   // --- Prepare and confirm ---
 
   async prepare(
@@ -371,6 +384,10 @@ export class AdSpendService {
     const newDaily = action === 'SET_BUDGET' ? round(input.dailyBudget ?? 0) : target.daily;
     const limit = this.usableLimit(await this.findLimit(customerId, platform), live);
     assertAllowed({ kind: action, target, newDaily }, live.campaigns, platform, live.currency, limit);
+    const own = platform === 'meta' ? await this.createdBy(customerId, target.id) : null;
+    if (own && action === 'RESUME' && own.status !== 'SUCCEEDED') {
+      throw new BadRequestError(`"${target.name}" was not fully created, so it cannot be switched on here.`);
+    }
 
     const expiresAt = new Date(Date.now() + CONFIRM_MINUTES * 60 * 1000);
     const op = await this.getPrisma().adOperation.create({
@@ -412,6 +429,7 @@ export class AdSpendService {
       maxSpendInOneDay: round(newDaily * over.day),
       maxSpendPerPeriod: round(newDaily * over.period),
       period: over.periodName,
+      lifetimeSpendCap: (own && createDetails(own)?.spendCap) || null,
       runsAfterwards: action === 'RESUME' || target.active,
       caps: limit
         ? { maxDailyPerCampaign: Number(limit.maxDailyPerCampaign), maxTotalDaily: Number(limit.maxTotalDaily) }
@@ -503,7 +521,7 @@ export class AdSpendService {
   }
 
   /** Marks the operation as running. Only one change per workspace and platform runs at a time. */
-  private async claim(op: AdOperation): Promise<void> {
+  async claim(op: AdOperation): Promise<void> {
     await this.getPrisma().$transaction(async (tx) => {
       // Locks the caps row, so two confirmations cannot both fit under the same cap
       await tx.adSpendLimit.updateMany({
@@ -529,6 +547,7 @@ export class AdSpendService {
   private async apply(op: AdOperation, live: LiveAccount, target: LiveCampaign): Promise<void> {
     const amount = Number(op.newDailyBudget);
     if (op.platform === 'meta') {
+      if (op.kind === 'RESUME') await this.switchOnNewAd(op.customerId, live.accessToken, target.id);
       await this.meta.updateAdCampaign({
         campaignId: target.id,
         accessToken: live.accessToken,
@@ -547,6 +566,24 @@ export class AdSpendService {
       ...call,
       budgetResourceName: target.budgetKey ?? '',
       dailyBudgetAmount: amount,
+    });
+  }
+
+  /**
+   * A campaign the CRM created also has its ad set and ad paused. The first confirmed resume
+   * switches them on while the campaign is still paused, so nothing spends until the last step.
+   * Later resumes leave them alone, in case someone paused one on purpose.
+   */
+  private async switchOnNewAd(customerId: string, accessToken: string, campaignId: string): Promise<void> {
+    const own = await this.createdBy(customerId, campaignId);
+    const details = own && createDetails(own);
+    if (!own || !details || details.activatedAt) return;
+    for (const id of [details.ids.ad, details.ids.adSet]) {
+      if (id) await this.meta.updateAdCampaign({ campaignId: id, accessToken, status: 'ACTIVE' });
+    }
+    await this.getPrisma().adOperation.update({
+      where: { id: own.id },
+      data: { details: { ...details, activatedAt: new Date().toISOString() } as unknown as Prisma.InputJsonValue },
     });
   }
 
@@ -701,7 +738,8 @@ export class AdSpendService {
   ): Promise<void> {
     if (breaches.length === 0) return;
     const created = await this.getPrisma().adOperation.findMany({
-      where: { customerId, platform, accountId: live.accountId, kind: 'CREATE', status: 'SUCCEEDED' },
+      // Also half-created ones: they are ours, and someone may switch them on in Ads Manager
+      where: { customerId, platform, accountId: live.accountId, kind: 'CREATE', campaignId: { not: '' } },
       orderBy: { createdAt: 'desc' },
       select: { campaignId: true },
     });

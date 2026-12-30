@@ -9,6 +9,7 @@ import {
   walletStatementQuerySchema,
 } from './wallet.dto';
 import type { WalletService } from './wallet.service';
+import type { RefundService } from '../refunds/refund.service';
 
 function requireTenantId(req: Request): string {
   if (!req.user) {
@@ -28,6 +29,7 @@ interface RazorpayEntity {
   currency?: string;
   status?: string;
   error_description?: string;
+  notes?: unknown;
 }
 
 interface RazorpayEvent {
@@ -36,7 +38,10 @@ interface RazorpayEvent {
 }
 
 export class WalletController {
-  constructor(private readonly walletService: WalletService) {}
+  constructor(
+    private readonly walletService: WalletService,
+    private readonly refundService?: RefundService
+  ) {}
 
   getWallet = async (req: Request, res: Response): Promise<void> => {
     const customerId = requireTenantId(req);
@@ -137,6 +142,13 @@ export class WalletController {
             : `Razorpay webhook (${event})`,
       });
       return sendSuccess(res, result);
+    }
+
+    // Refunds approved here are already in the ledger; only others need a person.
+    const refund = body.payload?.refund?.entity;
+    if ((event === 'refund.processed' || event === 'refund.failed') && refund && this.refundService) {
+      const ours = await this.refundService.handleGatewayRefund(refund, event === 'refund.failed');
+      if (ours) return sendSuccess(res, { received: true, event });
     }
 
     if (event === 'refund.processed' || event === 'payment.dispute.created') {

@@ -38,7 +38,7 @@ export async function recordAdClick(
     sourceType?: string | null;
     clickedAt: Date;
   }
-): Promise<void> {
+): Promise<boolean> {
   try {
     // A repeated webhook for the same click changes nothing
     await prisma.adClick?.createMany({
@@ -52,8 +52,10 @@ export async function recordAdClick(
       ],
       skipDuplicates: true,
     });
+    return true;
   } catch (err) {
     warn({ err, customerId: click.customerId }, 'Could not record ad click');
+    return false;
   }
 }
 

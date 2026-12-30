@@ -257,6 +257,17 @@ enum WalletTransactionStatus {
   Released
 }
 
+enum SubscriptionPaymentStatus {
+  Pending
+  Approved
+  Rejected
+}
+
+enum SubscriptionPaymentMode {
+  Online
+  Offline
+}
+
 // ============================================================================
 // CORE TENANCY, RBAC, AUTH & AUDIT
 // ============================================================================
@@ -277,6 +288,8 @@ model Customer {
   country               String?        @db.VarChar(64)
   activeSeats           Int            @default(1)
   monthlyQuota          Int            @default(1000)
+  currency              String         @default("INR") @db.VarChar(3) // wallet currency
+  billingDetails        Json? // buyer details printed on tax invoices
   walletBalance         Decimal        @default(0.0000) @db.Decimal(12, 4)
   reservedBalance       Decimal        @default(0.0000) @db.Decimal(12, 4)
   monthlySpend          Decimal        @default(0.0000) @db.Decimal(12, 4)
@@ -285,6 +298,8 @@ model Customer {
   autoRechargeAmount    Decimal        @default(250.0000) @db.Decimal(12, 4)
   monthlySpendCap       Decimal        @default(1000.0000) @db.Decimal(12, 4)
   autoPauseOnZero       Boolean        @default(true)
+  lowBalanceThreshold   Decimal?       @db.Decimal(12, 4) // null = no alert
+  lowBalanceAlertedAt   DateTime? // set when alerted, cleared to arm the next alert
   resellingConfig       Json?
   brandingConfig        Json?
   // Subscription (all optional; NULL expiry = no subscription limit for legacy workspaces)
@@ -295,6 +310,7 @@ model Customer {
   subscriptionStatus            SubscriptionStatus?
   subscriptionReminderSentAt    DateTime?
   subscriptionExpiredNotifiedAt DateTime?
+  customSubscriptionPrices      Json? // per-business monthly price overrides by currency e.g. {"INR": 1499}
   createdAt             DateTime       @default(now())
   updatedAt             DateTime       @updatedAt
   deletedAt             DateTime?
@@ -307,6 +323,12 @@ model Customer {
   channelAccounts       ChannelAccount[]
   conversations         Conversation[]
   messages              Message[]
+  walletAlerts          WalletAlert[]
+  subscriptionPayments  SubscriptionPayment[]
+  taxDocuments          TaxDocument[]
+  refundRequests        RefundRequest[]
+  whatsappAlerts        WhatsAppAlert[]
+  rateCardVersions      RateCardVersion[]
   whatsappTemplates     WhatsAppTemplate[]
   audienceGroups        AudienceGroup[]
   audienceContacts      AudienceContact[]
@@ -711,6 +733,7 @@ model Message {
   providerTimestamp DateTime?
   status            MessageStatus     @default(queued)
   errorReason       String?           @db.VarChar(255)
+  chargeAttempt     Int               @default(1)
   isInternalNote    Boolean           @default(false)
   createdAt         DateTime          @default(now())
   updatedAt         DateTime          @updatedAt
@@ -1038,6 +1061,78 @@ model PaymentReminderRule {
 // WALLET & PRICING (IMMUTABLE LEDGER)
 // ============================================================================
 
+model RateCardVersion {
+  id              String          @id @default(uuid()) @db.Uuid
+  currency        String          @default("INR") @db.VarChar(3)
+  countryCode     String?         @db.VarChar(4) // null = global/default fallback; ISO-2 e.g. IN, US
+  category        PricingCategory
+  customerId      String?         @db.Uuid // null = standard rate
+  metaCost        Decimal?        @db.Decimal(10, 4) // informational when platformFeeOnly=true
+  margin          Decimal?        @db.Decimal(10, 4)
+  platformFeeOnly Boolean         @default(false) // false preserves legacy metaCost+margin; true charges margin only
+  isActive        Boolean         @default(true)
+  useStandard     Boolean         @default(false) // ends a custom rate
+  effectiveFrom   DateTime
+  createdByUserId String?         @db.Uuid
+  createdAt       DateTime        @default(now())
+  cancelledAt     DateTime?
+
+  customer Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([category, currency, countryCode, customerId, effectiveFrom])
+}
+
+model Coupon {
+  id         String    @id @default(uuid()) @db.Uuid
+  code       String    @unique @db.VarChar(32)
+  type       String    @db.VarChar(8) // PERCENT or FIXED
+  value      Decimal   @db.Decimal(12, 2)
+  currency   String?   @db.VarChar(3) // FIXED only
+  expiresAt  DateTime?
+  usageLimit Int?
+  usedCount  Int       @default(0)
+  active     Boolean   @default(true)
+  createdAt  DateTime  @default(now())
+
+  payments SubscriptionPayment[]
+}
+
+/// A subscription payment received outside the platform and recorded by the Super Admin.
+model SubscriptionPayment {
+  id               String                    @id @default(uuid()) @db.Uuid
+  customerId       String                    @db.Uuid
+  months           Int
+  currency         String                    @db.VarChar(3)
+  unitPrice        Decimal                   @db.Decimal(12, 2)
+  grossAmount      Decimal                   @db.Decimal(12, 2)
+  discountAmount   Decimal                   @db.Decimal(12, 2)
+  netAmount        Decimal                   @db.Decimal(12, 2)
+  couponId         String?                   @db.Uuid
+  couponCode       String?                   @db.VarChar(32)
+  method           String                    @db.VarChar(64)
+  reference        String                    @db.VarChar(128)
+  status           SubscriptionPaymentStatus @default(Approved)
+  paymentMode      SubscriptionPaymentMode   @default(Offline)
+  planTier         PlanTier?
+  orderReference   String?                   @unique @db.VarChar(191)
+  gatewayPaymentId String?                   @db.VarChar(191)
+  failedAttempts   Json                      @default("[]")
+  proofUrl         String?                   @db.VarChar(512)
+  proofNote        String?                   @db.VarChar(500)
+  reviewedByUserId String?                   @db.Uuid
+  reviewedAt       DateTime?
+  rejectionReason  String?                   @db.VarChar(500)
+  recordedByUserId String?                   @db.Uuid
+  createdAt        DateTime                  @default(now())
+  updatedAt        DateTime                  @updatedAt
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  coupon   Coupon?  @relation(fields: [couponId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@unique([customerId, reference])
+  @@index([customerId, status, createdAt])
+}
+
 model MessagePricing {
   category    PricingCategory @id
   unitPrice   Decimal         @db.Decimal(10, 4)
@@ -1089,12 +1184,15 @@ model WalletTransaction {
   /// What a debit, hold or release is for: a message, or another usage record.
   messageId        String?                 @db.Uuid
   usageReference   String?                 @db.VarChar(191)
+  rateSnapshot     Json?
 
   customer  Customer        @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   actorUser User?           @relation("WalletActorUser", fields: [actorUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   campaign  Campaign?       @relation(fields: [campaignId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   pricing   MessagePricing? @relation(fields: [category], references: [category], onDelete: Restrict, onUpdate: Restrict)
   rechargeOrder RechargeOrder?
+  taxDocument   TaxDocument?
+  refundItems   RefundItem[]
   message       Message?        @relation(fields: [messageId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
   @@index([customerId, createdAt])
@@ -1113,6 +1211,10 @@ model RechargeOrder {
   status         RechargeOrderStatus @default(Pending)
   failedAttempts Json                @default("[]")
   transactionId  String?             @unique @db.Uuid
+  /// What the wallet is credited, when it differs from the amount paid (GST added on top).
+  walletCredit   Decimal?            @db.Decimal(12, 4)
+  /// GST settings and amounts fixed when the order was made. NULL: no invoice for this order.
+  taxSnapshot    Json?
   /// Set when an admin handled the money by hand: no webhook may credit this order afterwards.
   settledManuallyAt DateTime?
   createdAt      DateTime            @default(now())
@@ -1532,6 +1634,25 @@ model MetaTechPartnerApplication {
   updatedAt             DateTime @updatedAt
 }
 
+model WalletAlert {
+  id                 String    @id @default(uuid()) @db.Uuid
+  customerId         String    @db.Uuid
+  balance            Decimal   @db.Decimal(12, 4)
+  threshold          Decimal   @db.Decimal(12, 4)
+  emailStatus        String    @db.VarChar(16) // Off, Pending, Sending, Sent, Failed
+  emailAttempts      Int       @default(0)
+  emailNextAttemptAt DateTime?
+  emailClaimedAt     DateTime?
+  emailSentAt        DateTime?
+  emailError         String?   @db.VarChar(500)
+  createdAt          DateTime  @default(now())
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([customerId, createdAt])
+  @@index([emailStatus, emailNextAttemptAt])
+}
+
 model Notification {
   id         String   @id @default(uuid()) @db.Uuid
   customerId String?  @db.Uuid
@@ -1703,6 +1824,8 @@ model MessageHold {
   status        MessageHoldStatus @default(Held)
   metaBillable  Boolean?
   releaseReason String?           @db.VarChar(64)
+  countryCode   String?           @db.VarChar(4)
+  rateSnapshot  Json?
   expiresAt     DateTime
   createdAt     DateTime          @default(now())
   updatedAt     DateTime          @updatedAt
@@ -1770,11 +1893,15 @@ model AdOperation {
   newDailyBudget Decimal?          @db.Decimal(18, 2)
   error          String?
   expiresAt      DateTime?
+  /// Campaign creation only: one per form submission, and the Meta objects made so far.
+  requestKey     String?           @db.VarChar(64)
+  details        Json?
   createdAt      DateTime          @default(now())
   updatedAt      DateTime          @updatedAt
 
   customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
 
+  @@unique([customerId, requestKey])
   @@index([customerId, platform, status])
   @@index([customerId, kind, campaignId])
 }
@@ -1842,4 +1969,106 @@ model WorkflowStepSend {
   createdAt DateTime @default(now())
 
   @@unique([runId, nodeId])
+}
+
+/// Last number used per series and financial year. Incremented in the transaction that issues.
+model InvoiceCounter {
+  series        String @db.VarChar(16)
+  financialYear String @db.VarChar(8)
+  last          Int
+
+  @@id([series, financialYear])
+}
+
+/// A GST invoice or credit note. Never changed or deleted once issued.
+model TaxDocument {
+  id                  String   @id @default(uuid()) @db.Uuid
+  type                String   @db.VarChar(16) // INVOICE | CREDIT_NOTE
+  number              String   @unique @db.VarChar(16)
+  financialYear       String   @db.VarChar(8)
+  customerId          String   @db.Uuid
+  walletTransactionId String?  @unique @db.Uuid
+  originalDocumentId  String?  @db.Uuid
+  refundItemId        String?  @unique @db.Uuid
+  currency            String   @db.VarChar(3)
+  taxableValue        Decimal  @db.Decimal(12, 2)
+  taxAmount           Decimal  @db.Decimal(12, 2)
+  total               Decimal  @db.Decimal(12, 2)
+  snapshot            Json
+  issuedAt            DateTime @default(now())
+
+  customer          Customer           @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  walletTransaction WalletTransaction? @relation(fields: [walletTransactionId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  originalDocument  TaxDocument?       @relation("CreditNotes", fields: [originalDocumentId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  creditNotes       TaxDocument[]      @relation("CreditNotes")
+  refundItem        RefundItem?        @relation(fields: [refundItemId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([customerId, issuedAt])
+  @@index([originalDocumentId])
+}
+
+/// A customer's request for unused wallet balance back. A Super Admin approves or rejects it.
+/// A partial unique index (migration 0036) allows one open request per workspace.
+model RefundRequest {
+  id                String    @id @default(uuid()) @db.Uuid
+  customerId        String    @db.Uuid
+  amount            Decimal   @db.Decimal(12, 2)
+  currency          String    @db.VarChar(3)
+  status            String    @default("Requested") @db.VarChar(16) // Requested|Rejected|Cancelled|Processing|Completed|PartiallyFailed|Failed
+  reason            String?   @db.VarChar(255)
+  requestedByUserId String    @db.Uuid
+  decidedByUserId   String?   @db.Uuid
+  decidedAt         DateTime?
+  decisionNote      String?   @db.VarChar(255)
+  createdAt         DateTime  @default(now())
+
+  customer Customer     @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  items    RefundItem[]
+
+  @@index([customerId, createdAt])
+}
+
+/// One gateway refund of one recharge. Its id is the gateway idempotency key.
+model RefundItem {
+  id                    String   @id @default(uuid()) @db.Uuid
+  refundRequestId       String   @db.Uuid
+  rechargeTransactionId String   @db.Uuid
+  paymentId             String   @db.VarChar(191)
+  walletAmount          Decimal  @db.Decimal(12, 2)
+  gatewayAmount         Decimal  @db.Decimal(12, 2)
+  status                String   @default("Pending") @db.VarChar(16) // Pending|Sent|Succeeded|Failed|Review
+  gatewayRefundId       String?  @unique @db.VarChar(191)
+  error                 String?  @db.VarChar(255)
+  attempts              Int      @default(0)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  request             RefundRequest     @relation(fields: [refundRequestId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  rechargeTransaction WalletTransaction @relation(fields: [rechargeTransactionId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  creditNote          TaxDocument?
+
+  @@index([refundRequestId])
+  @@index([rechargeTransactionId])
+  @@index([status])
+}
+
+/// A platform alert to a customer over WhatsApp, queued with the event and sent by the sweep.
+model WhatsAppAlert {
+  id                String    @id @default(uuid()) @db.Uuid
+  customerId        String    @db.Uuid
+  event             String    @db.VarChar(32) // LOW_BALANCE | PAYMENT_SUCCESS | PAYMENT_FAILED
+  dedupeKey         String    @unique @db.VarChar(191)
+  parameters        Json
+  status            String    @db.VarChar(16) // Off, Pending, Sending, Sent, Failed
+  attempts          Int       @default(0)
+  nextAttemptAt     DateTime?
+  claimedAt         DateTime?
+  sentAt            DateTime?
+  externalMessageId String?   @db.VarChar(191)
+  error             String?   @db.VarChar(500)
+  createdAt         DateTime  @default(now())
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([status, nextAttemptAt])
 }

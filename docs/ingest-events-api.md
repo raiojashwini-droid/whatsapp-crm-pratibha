@@ -53,3 +53,16 @@ time changed, and sends no second confirmation.
 `name`, `phone`, `externalId` and `planName` are required. Validation and saving match `memberships[]`
 in `/external/contacts`. The same `externalId` updates one plan. No lead or message is created by the
 event; renewal reminders follow the saved plan and need opt-in.
+
+## Google Ads lead forms
+
+`POST /ingest/google-ads/:customerId`, checked against the workspace's `google_key`.
+
+- A lead is `Consent_Pending` unless the form answers a WhatsApp consent question. The question is
+  recognised when its column id or name mentions WhatsApp together with "opt" or "consent", or when
+  the lead source's field mapping maps it to `whatsappOptIn`.
+- A test lead (`is_test`) creates nothing; it only marks the lead source as tested.
+- Success is `200` with `{}`, as
+  [Google's documentation](https://developers.google.com/google-ads/webhook/docs/implementation)
+  asks. Google does not retry a `4XX` and does retry a `5XX`.
+- A lead without a usable phone number is saved with an empty phone and no contact or message.

@@ -1,4 +1,4 @@
-# Ad spend controls (AD-5a)
+# Ad spend controls (AD-5a) and campaign creation (AD-5b)
 
 Applies to the connected Meta and Google Ads accounts.
 
@@ -47,3 +47,38 @@ and Google up to twice it. Set a spending limit on the ad account as the backsto
 Every prepared change is a row in `AdOperation`, and requests, results, pauses and cap changes are
 written to `AuditLog`. Automatic pauses have no user, so they are recorded in `AdOperation` only.
 The old `MetaAdsWorkspace.dailySpendCap` column is not used as a cap.
+
+## Creating a Click-to-WhatsApp campaign (AD-5b)
+
+Workspace admin only. One campaign (objective `OUTCOME_ENGAGEMENT`, campaign-level daily budget,
+lifetime `spend_cap`), one ad set (destination WhatsApp, optimised for conversations, countries and
+age), one image ad. All are created `PAUSED`. Caps must be set first.
+
+- `GET /meta-ads/campaign-creation` says whether creation is possible and why not.
+- `POST /meta-ads/campaign-creation` creates. `requestKey` identifies one submission.
+- `POST /meta-ads/campaign-creation/:id/resolve` checks an unknown result and deletes what exists.
+
+Resume uses the confirmation above. For a campaign created here, the first resume also switches on
+its ad and ad set, before the campaign. A campaign that was not fully created cannot be resumed here.
+
+Meta documents no idempotency key. After an unanswered request nothing is retried, and no further
+campaign can be created until the unknown one has been checked. Deleting a campaign is not
+documented to delete its ad sets and ads, so each is deleted by id.
+
+### Setup
+
+- The Meta app needs `ads_management`, `pages_manage_ads`, `pages_read_engagement` and
+  `pages_show_list` (advanced access through App Review for other businesses' accounts).
+- Existing ad connections keep working without the Page permissions. Only creation asks to reconnect.
+- The Facebook Page needs a linked WhatsApp number. It cannot be checked in advance; Meta refuses
+  the ad set if it is missing, and what was made is deleted.
+
+### Limits (from Meta's documentation)
+
+- Minimum campaign `spend_cap`: USD 100 or the local equivalent. Only the USD figure is checked here.
+- Minimum daily budget: per currency, read from `act_<id>/minimum_budgets`.
+
+### Not supported
+
+Cities, interests and custom audiences, video or carousel ads, EU and EEA targeting, and special
+ad categories.

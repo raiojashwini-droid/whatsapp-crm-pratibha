@@ -297,7 +297,17 @@ export class GoogleAdsClient {
     return rows.some((row) => String(row.campaign?.id ?? '') === campaignId);
   }
 
-  async searchCampaignMetrics(context: GoogleAdsCallContext): Promise<GoogleAdsCampaignMetric[]> {
+  /** Without a period, the last 30 days. Null asks for all time. */
+  async searchCampaignMetrics(
+    context: GoogleAdsCallContext,
+    window?: { since: string; until: string } | null
+  ): Promise<GoogleAdsCampaignMetric[]> {
+    const during =
+      window === undefined
+        ? ' WHERE segments.date DURING LAST_30_DAYS'
+        : window === null
+          ? ''
+          : ` WHERE segments.date BETWEEN '${window.since}' AND '${window.until}'`;
     const campaigns = await this.listCampaigns(context);
     const rows = await this.search<{
       campaign?: { id?: string };
@@ -308,7 +318,7 @@ export class GoogleAdsClient {
       };
     }>(
       context,
-      'SELECT campaign.id, metrics.cost_micros, metrics.impressions, metrics.clicks FROM campaign WHERE segments.date DURING LAST_30_DAYS'
+      `SELECT campaign.id, metrics.cost_micros, metrics.impressions, metrics.clicks FROM campaign${during}`
     );
     const metrics = new Map(rows.map((row) => [String(row.campaign?.id ?? ''), row.metrics]));
 

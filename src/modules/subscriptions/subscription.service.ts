@@ -1,8 +1,10 @@
-import type { PrismaClient } from '@prisma/client';
+import type { Prisma, PrismaClient } from '@prisma/client';
+import { getEnv } from '../../config/env';
 import { NotFoundError, SubscriptionExpiredError } from '../../common/errors/AppError';
 import { getPrismaClient } from '../../config/database';
 import {
   addMonthsUtc,
+  isSubscriptionBlocked,
   isSubscriptionExpired,
   startOfTodayUtc,
 } from './subscription.utils';
@@ -30,6 +32,71 @@ export interface ExpirySweepResult {
   sessionsRevoked: number;
 }
 
+/** Extends the subscription inside the caller's transaction. */
+export async function extendSubscription(
+  tx: Prisma.TransactionClient,
+  customerId: string,
+  input: RenewSubscriptionInput,
+  actor: SubscriptionActor,
+  now: Date = new Date()
+) {
+  if (typeof tx.$queryRaw === 'function') {
+    await tx.$queryRaw`SELECT "id" FROM "Customer" WHERE "id" = ${customerId}::uuid FOR UPDATE`;
+  }
+  const existing = await tx.customer.findFirst({ where: { id: customerId, deletedAt: null } });
+  if (!existing) throw new NotFoundError('Customer workspace not found');
+
+  const stillActive =
+    existing.subscriptionExpiresAt !== null &&
+    existing.subscriptionExpiresAt !== undefined &&
+    !isSubscriptionExpired(existing.subscriptionExpiresAt, now);
+
+  // Active: extend from the current expiry (no lost time). Expired/none: restart from today.
+  const start = stillActive ? existing.subscriptionStartDate ?? startOfTodayUtc(now) : startOfTodayUtc(now);
+  const baseExpiry = stillActive ? existing.subscriptionExpiresAt! : startOfTodayUtc(now);
+  const newExpiry = addMonthsUtc(baseExpiry, input.extendMonths);
+  const durationMonths = stillActive
+    ? (existing.subscriptionDurationMonths ?? 0) + input.extendMonths
+    : input.extendMonths;
+
+  const updated = await tx.customer.update({
+    where: { id: customerId },
+    data: {
+      subscriptionStartDate: start,
+      subscriptionDurationMonths: durationMonths,
+      subscriptionExpiresAt: newExpiry,
+      subscriptionStatus: 'Active',
+      // New expiry event => reminders/expiry notifications may fire again.
+      subscriptionReminderSentAt: null,
+      subscriptionExpiredNotifiedAt: null,
+      ...(input.contractAmount !== undefined ? { contractAmount: input.contractAmount } : {}),
+    },
+  });
+  await tx.auditLog.create({
+    data: {
+      customerId,
+      actorUserId: actor.userId,
+      action: 'CUSTOMER_SUBSCRIPTION_RENEW',
+      resourceType: 'Customer',
+      resourceId: customerId,
+      ipAddress: actor.ipAddress?.slice(0, 64),
+      userAgent: actor.userAgent?.slice(0, 255),
+      beforeState: {
+        subscriptionExpiresAt: existing.subscriptionExpiresAt?.toISOString() ?? null,
+        subscriptionDurationMonths: existing.subscriptionDurationMonths ?? null,
+        contractAmount: existing.contractAmount?.toString() ?? null,
+      },
+      afterState: {
+        extendMonths: input.extendMonths,
+        subscriptionExpiresAt: newExpiry.toISOString(),
+        subscriptionDurationMonths: durationMonths,
+        contractAmount: updated.contractAmount?.toString() ?? null,
+      },
+    },
+  });
+  return updated;
+}
+
 export class SubscriptionService {
   constructor(private readonly getPrisma: () => PrismaClient = getPrismaClient) {}
 
@@ -39,69 +106,13 @@ export class SubscriptionService {
       where: { id: customerId },
       select: { subscriptionExpiresAt: true },
     });
-    if (customer && isSubscriptionExpired(customer.subscriptionExpiresAt, now)) {
+    if (customer && isSubscriptionBlocked(customer.subscriptionExpiresAt, now)) {
       throw new SubscriptionExpiredError();
     }
   }
 
   async renew(customerId: string, input: RenewSubscriptionInput, actor: SubscriptionActor, now: Date = new Date()) {
-    const prisma = this.getPrisma();
-    const existing = await prisma.customer.findFirst({
-      where: { id: customerId, deletedAt: null },
-    });
-    if (!existing) throw new NotFoundError('Customer workspace not found');
-
-    const stillActive =
-      existing.subscriptionExpiresAt !== null &&
-      existing.subscriptionExpiresAt !== undefined &&
-      !isSubscriptionExpired(existing.subscriptionExpiresAt, now);
-
-    // Active: extend from the current expiry (no lost time). Expired/none: restart from today.
-    const start = stillActive ? existing.subscriptionStartDate ?? startOfTodayUtc(now) : startOfTodayUtc(now);
-    const baseExpiry = stillActive ? existing.subscriptionExpiresAt! : startOfTodayUtc(now);
-    const newExpiry = addMonthsUtc(baseExpiry, input.extendMonths);
-    const durationMonths = stillActive
-      ? (existing.subscriptionDurationMonths ?? 0) + input.extendMonths
-      : input.extendMonths;
-
-    return prisma.$transaction(async (tx) => {
-      const updated = await tx.customer.update({
-        where: { id: customerId },
-        data: {
-          subscriptionStartDate: start,
-          subscriptionDurationMonths: durationMonths,
-          subscriptionExpiresAt: newExpiry,
-          subscriptionStatus: 'Active',
-          // New expiry event => reminders/expiry notifications may fire again.
-          subscriptionReminderSentAt: null,
-          subscriptionExpiredNotifiedAt: null,
-          ...(input.contractAmount !== undefined ? { contractAmount: input.contractAmount } : {}),
-        },
-      });
-      await tx.auditLog.create({
-        data: {
-          customerId,
-          actorUserId: actor.userId,
-          action: 'CUSTOMER_SUBSCRIPTION_RENEW',
-          resourceType: 'Customer',
-          resourceId: customerId,
-          ipAddress: actor.ipAddress?.slice(0, 64),
-          userAgent: actor.userAgent?.slice(0, 255),
-          beforeState: {
-            subscriptionExpiresAt: existing.subscriptionExpiresAt?.toISOString() ?? null,
-            subscriptionDurationMonths: existing.subscriptionDurationMonths ?? null,
-            contractAmount: existing.contractAmount?.toString() ?? null,
-          },
-          afterState: {
-            extendMonths: input.extendMonths,
-            subscriptionExpiresAt: newExpiry.toISOString(),
-            subscriptionDurationMonths: durationMonths,
-            contractAmount: updated.contractAmount?.toString() ?? null,
-          },
-        },
-      });
-      return updated;
-    });
+    return this.getPrisma().$transaction((tx) => extendSubscription(tx, customerId, input, actor, now));
   }
 
   async history(customerId: string) {
@@ -137,11 +148,13 @@ export class SubscriptionService {
         where: { id: c.id, OR: [{ subscriptionStatus: null }, { subscriptionStatus: 'Active' }] },
         data: { subscriptionStatus: 'Expired' },
       });
-      const revoked = await prisma.refreshToken.updateMany({
-        where: { revokedAt: null, user: { customerId: c.id } },
-        data: { revokedAt: now },
-      });
-      result.sessionsRevoked += revoked.count;
+      if (getEnv().SUBSCRIPTION_ENFORCEMENT_ENABLED) {
+        const revoked = await prisma.refreshToken.updateMany({
+          where: { revokedAt: null, user: { customerId: c.id } },
+          data: { revokedAt: now },
+        });
+        result.sessionsRevoked += revoked.count;
+      }
 
       const claim = await prisma.customer.updateMany({
         where: { id: c.id, subscriptionExpiredNotifiedAt: null },
@@ -155,7 +168,7 @@ export class SubscriptionService {
               targetRole: 'SUPER_ADMIN',
               type: 'SUBSCRIPTION_EXPIRED',
               title: 'Subscription expired',
-              message: `${c.companyName} subscription expired on ${c.subscriptionExpiresAt!.toISOString().slice(0, 10)}. Access has been blocked until renewed.`,
+              message: `${c.companyName} subscription expired on ${c.subscriptionExpiresAt!.toISOString().slice(0, 10)}. ${getEnv().SUBSCRIPTION_ENFORCEMENT_ENABLED ? 'Access has been blocked until renewed.' : 'Services stay on; record the renewal payment.'}`,
               route: '/admin/customers',
             },
           });

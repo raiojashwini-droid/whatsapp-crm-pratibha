@@ -93,8 +93,9 @@ export function createIngestRouter(options: CreateIngestRouterOptions = {}): Rou
     asyncHandler(async (req, res) => {
       const { customerId } = customerIdParamsSchema.parse(req.params);
       const payload = googleAdsLeadWebhookDtoSchema.parse(req.body);
-      const result = await service.ingestGoogleAdsWebhook(customerId, payload);
-      sendSuccess(res, result, 201);
+      await service.ingestGoogleAdsWebhook(customerId, payload);
+      // Google's webhook documentation asks for 200 with an empty object on success.
+      res.status(200).json({});
     })
   );
 
