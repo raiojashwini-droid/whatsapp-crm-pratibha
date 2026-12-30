@@ -12,6 +12,7 @@ import { SENDING_MARKER } from '../../common/constants/outbound';
 import { createLogger } from '../../config/logger';
 import { realtimeEmitter } from '../../realtime/socket';
 import { readCampaignLink, syncCampaignRecipient } from '../campaigns/campaignRecipientSync';
+import { NO_RATE_MESSAGE } from '../rates/rateCard';
 import { QuotaService, quotaExhaustedMessage } from '../quota/quota.service';
 import { WalletService, messageChargeKey } from '../wallet/wallet.service';
 
@@ -269,13 +270,16 @@ export class WhatsAppDispatchService {
         template?.category ??
         campaign.pricingCategory ??
         (msg.messageType === 'template' ? 'Utility' : 'Service');
+      const msgChargeAttempt = (msg as { chargeAttempt?: number }).chargeAttempt ?? 1;
+      const attemptKey = messageChargeKey(msg.id, msgChargeAttempt);
       const deduction = await this.walletService.deductForMessage({
         customerId: msg.customerId,
         category: pricingCategory,
         quantity: 1,
-        idempotencyKey: messageChargeKey(msg.id),
+        idempotencyKey: attemptKey,
         messageId: msg.id,
         campaignId: campaign.campaignId ?? null,
+        recipientPhone: msg.conversation.externalContactId,
         note: `Outbound WhatsApp message (${msg.id})`,
       });
 
@@ -284,11 +288,13 @@ export class WhatsAppDispatchService {
         await failMessage(
           deduction.reason === 'INSUFFICIENT_BALANCE'
             ? 'Insufficient wallet balance'
-            : 'Monthly spend cap exceeded'
+            : deduction.reason === 'NO_RATE'
+              ? NO_RATE_MESSAGE
+              : 'Monthly spend cap exceeded'
         );
         return;
       }
-      const chargeKey = deduction.chargeKey ?? messageChargeKey(msg.id);
+      const chargeKey = deduction.chargeKey ?? attemptKey;
 
       try {
         const msgType = template
@@ -530,8 +536,9 @@ export class WhatsAppDispatchService {
       category,
       quantity: 1,
       campaignId: params.campaignId ?? null,
-      idempotencyKey: messageChargeKey(msgRecord.id),
+      idempotencyKey: messageChargeKey(msgRecord.id, 1),
       messageId: msgRecord.id,
+      recipientPhone: normalizedPhone,
       note: params.note ?? `WhatsApp ${params.type} message to ${normalizedPhone}`,
     });
 
@@ -539,7 +546,9 @@ export class WhatsAppDispatchService {
       const reason =
         deduction.reason === 'INSUFFICIENT_BALANCE'
           ? 'Insufficient wallet balance'
-          : 'Monthly spend cap exceeded';
+          : deduction.reason === 'NO_RATE'
+            ? NO_RATE_MESSAGE
+            : 'Monthly spend cap exceeded';
       await this.quotaService.release(msgRecord.id);
       await prisma.message.update({
         where: { id: msgRecord.id },

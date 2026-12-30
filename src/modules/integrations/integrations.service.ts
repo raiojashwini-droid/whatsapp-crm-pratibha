@@ -1,6 +1,14 @@
 import { applyNewLeadSettings } from '../leads/leadAutomation';
 import crypto from 'node:crypto';
 import {
+  adWindow,
+  platformOf,
+  reportedWindow,
+  spendBounds,
+  type AdPlatformKey,
+  type Bounds,
+} from './adWindow';
+import {
   SHEETS_WRITE_SCOPE,
   SHEET_ROW_STATUS,
   SHEET_STATE_KEY,
@@ -20,6 +28,7 @@ import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError, UnauthorizedError } from '../../common/errors/AppError';
 import { AdConnectionService, EXPIRY_WARNING_DAYS, type AdPlatform, type ResolvedAdAccount } from './adConnections';
 import { metaFromMinor } from './adMoney';
+import { AdCreateService, type CreateAdCampaignInput } from './adCreate';
 import { AdSpendService, type LiveCampaign, type LiveRead } from './adSpend';
 import { ConversionSender, listConversionEvents, resolveClickCampaigns } from './conversions';
 import { GoogleAdsClient, GoogleAdsError } from '../../common/services/googleAdsClient';
@@ -268,6 +277,7 @@ export class IntegrationsService {
   private readonly adConnections: AdConnectionService;
 
   private readonly adSpend: AdSpendService;
+  private readonly adCreate: AdCreateService;
 
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
@@ -280,6 +290,7 @@ export class IntegrationsService {
     this.googleAdsClient = googleAdsClient ?? new GoogleAdsClient(env, fetchImpl);
     this.adConnections = new AdConnectionService(getPrisma, env, this.metaClient, this.googleAdsClient);
     this.adSpend = new AdSpendService(getPrisma, this.adConnections, this.metaClient, this.googleAdsClient);
+    this.adCreate = new AdCreateService(getPrisma, this.adConnections, this.metaClient, this.adSpend);
   }
 
   private requireCustomerId(actor: IntegrationActorContext): string {
@@ -635,21 +646,36 @@ export class IntegrationsService {
       .filter((id): id is string => Boolean(id));
 
     const adSources = ['Click-to-WhatsApp', 'Meta Ads', 'Google Ads', 'meta_ads', 'google_ads', 'Meta', 'Google'];
-    const createdAtFilter =
+    // Leads, replies and bookings cover the same days as the spend they are compared with.
+    const asked =
       filters?.startDate || filters?.endDate
         ? {
-            createdAt: {
-              ...(filters.startDate ? { gte: filters.startDate } : {}),
-              ...(filters.endDate ? { lte: filters.endDate } : {}),
-            },
+            gte: filters.startDate ?? new Date(0),
+            lt: filters.endDate ? new Date(filters.endDate.getTime() + 1) : new Date(8.64e15),
           }
-        : {};
+        : null;
+    const synced = spendBounds(campaigns);
+    const boundsFor = (platform: AdPlatformKey) => asked ?? synced[platform] ?? null;
+    const all = asked ? [asked] : [boundsFor('meta'), boundsFor('google')];
+    // One database filter wide enough for both platforms; each lead is then checked against its own.
+    const outer = all.every((b) => b !== null)
+      ? {
+          createdAt: {
+            gte: new Date(Math.min(...all.map((b) => b!.gte.getTime()))),
+            ...(asked && !filters?.endDate
+              ? {}
+              : { lt: new Date(Math.max(...all.map((b) => b!.lt.getTime()))) }),
+          },
+        }
+      : {};
+    const within = (at: Date, b: Bounds | null) => !b || (at >= b.gte && at < b.lt);
+    const platformByCampaign = new Map(campaigns.map((c) => [String(c.id), platformOf(c.platform)]));
 
-    const leads = await prisma.lead.findMany({
+    const found = await prisma.lead.findMany({
       where: {
         customerId,
         deletedAt: null,
-        ...createdAtFilter,
+        ...outer,
         ...(filters?.campaignId
           ? { externalCampaignId: filters.campaignId }
           : {
@@ -666,7 +692,16 @@ export class IntegrationsService {
         phoneNormalized: true,
         externalCampaignId: true,
         externalCampaignName: true,
+        createdAt: true,
       },
+    });
+    const boundsOfLead = new Map<string, Bounds | null>();
+    const leads = found.filter((lead) => {
+      const platform =
+        platformByCampaign.get(String(lead.externalCampaignId)) ?? platformOf(lead.source);
+      const bounds = boundsFor(platform);
+      boundsOfLead.set(lead.id, bounds);
+      return within(lead.createdAt, bounds);
     });
 
     const leadIds = leads.map((l) => l.id);
@@ -679,16 +714,34 @@ export class IntegrationsService {
     );
 
     const [repliedConversations, bookedAppointments] = await Promise.all([
-      leadIds.length > 0
-        ? prisma.conversation.findMany({
-            where: {
-              customerId,
-              leadId: { in: leadIds },
-              lastInboundAt: { not: null },
-            },
-            select: { leadId: true },
-          })
-        : Promise.resolve([]),
+      leadIds.length === 0
+        ? Promise.resolve([])
+        : 'createdAt' in outer
+          ? prisma.message
+              .findMany({
+                where: {
+                  customerId,
+                  senderType: 'Customer',
+                  createdAt: outer.createdAt,
+                  conversation: { leadId: { in: leadIds } },
+                },
+                select: { createdAt: true, conversation: { select: { leadId: true } } },
+              })
+              .then((messages) =>
+                messages
+                  .filter((m) =>
+                    within(m.createdAt, boundsOfLead.get(m.conversation.leadId ?? '') ?? null)
+                  )
+                  .map((m) => ({ leadId: m.conversation.leadId }))
+              )
+          : prisma.conversation.findMany({
+              where: {
+                customerId,
+                leadId: { in: leadIds },
+                lastInboundAt: { not: null },
+              },
+              select: { leadId: true },
+            }),
       leadPhones.length > 0
         ? prisma.appointment.findMany({
             where: {
@@ -696,7 +749,7 @@ export class IntegrationsService {
               phone: { in: leadPhones },
               status: { not: 'Cancelled' },
             },
-            select: { phone: true },
+            select: { phone: true, createdAt: true },
           })
         : Promise.resolve([]),
     ]);
@@ -704,16 +757,17 @@ export class IntegrationsService {
     const repliedLeadIds = new Set(
       repliedConversations.map((c) => c.leadId).filter((id): id is string => Boolean(id))
     );
-    const bookedPhones = new Set(bookedAppointments.map((a) => a.phone));
 
     const byCampaign: Record<string, { leadsCount: number; repliedCount: number; bookedCount: number }> = {};
     let bookedLeadsCount = 0;
 
     for (const lead of leads) {
       const isReplied = repliedLeadIds.has(lead.id);
-      const isBooked =
-        bookedPhones.has(lead.phone) ||
-        (lead.phoneNormalized ? bookedPhones.has(lead.phoneNormalized) : false);
+      const isBooked = bookedAppointments.some(
+        (a) =>
+          (a.phone === lead.phone || a.phone === lead.phoneNormalized) &&
+          within(a.createdAt, boundsOfLead.get(lead.id) ?? null)
+      );
       if (isBooked) bookedLeadsCount += 1;
 
       if (lead.externalCampaignId) {
@@ -783,7 +837,12 @@ export class IntegrationsService {
       connected: Boolean(meta || google),
       adAccountId: meta?.accountId ?? null,
       dailySpendCap: ws && ws.dailySpendCap !== null ? Number(ws.dailySpendCap) : null,
-      campaigns,
+      campaigns: campaigns.map((c) => {
+        const crm = attribution.byCampaign[String(c.id)]?.leadsCount ?? 0;
+        const leadsCount = Math.max(Number(c.metaLeads ?? c.leadsCount ?? 0), crm);
+        const spend = Number(c.spend ?? 0);
+        return { ...c, leadsCount, cpl: leadsCount > 0 ? Number((spend / leadsCount).toFixed(2)) : 0 };
+      }),
       connections,
       attribution,
       spendGuard: await this.adSpend.overview(customerId).catch(() => null),
@@ -1085,6 +1144,7 @@ export class IntegrationsService {
               leadsCount: metaLeads,
               ctr: impressions > 0 ? Number(((clicks / impressions) * 100).toFixed(2)) : 0,
               cpl,
+              window: reportedWindow(adWindow(options, meta.timeZone), insight),
               ...(insight?.date_start ? { dateStart: insight.date_start } : {}),
               ...(insight?.date_stop ? { dateStop: insight.date_stop } : {}),
               syncedAt: new Date().toISOString(),
@@ -1118,7 +1178,12 @@ export class IntegrationsService {
             loginCustomerId: google.loginCustomerId,
             accessToken: await this.adConnections.accessToken(customerId, google),
           };
-          const googleCampaigns = await this.googleAdsClient.searchCampaignMetrics(call);
+          const googleWindow = adWindow(options, google.timeZone);
+          const isDefault = !options?.datePreset && !(options?.startDate && options?.endDate);
+          const googleCampaigns = await this.googleAdsClient.searchCampaignMetrics(
+            call,
+            isDefault ? undefined : googleWindow
+          );
           const liveById = byId((await readLive(google))?.campaigns);
           for (const c of googleCampaigns) {
             syncedCampaigns.push({
@@ -1138,6 +1203,7 @@ export class IntegrationsService {
               leadsCount: 0,
               ctr: c.impressions > 0 ? Number(((c.clicks / c.impressions) * 100).toFixed(2)) : 0,
               cpl: 0,
+              window: googleWindow,
               syncedAt: new Date().toISOString(),
             });
           }
@@ -1271,6 +1337,7 @@ export class IntegrationsService {
                 cpl: metaLeads > 0 ? Number((spend / metaLeads).toFixed(2)) : 0,
                 dateStart: row.date_start,
                 dateStop: row.date_stop,
+                window: reportedWindow(adWindow(query, meta.timeZone), row),
               });
             }
             campaigns = Array.from(byId.values());
@@ -1434,6 +1501,21 @@ export class IntegrationsService {
   ) {
     await this.adSpend.confirm(this.spendActor(actor), operationId, dto);
     return this.getMetaAds(actor);
+  }
+
+  async getAdCreateOptions(actor: IntegrationActorContext) {
+    return this.adCreate.options(this.spendActor(actor));
+  }
+
+  async createAdCampaign(dto: CreateAdCampaignInput, actor: IntegrationActorContext) {
+    const result = await this.adCreate.create(this.spendActor(actor), dto);
+    // Lists the new campaign. The campaign exists even if this read fails.
+    await this.syncAdsCampaigns(actor).catch(() => null);
+    return result;
+  }
+
+  async resolveAdCampaignCreation(operationId: string, actor: IntegrationActorContext) {
+    return this.adCreate.resolve(this.spendActor(actor), operationId);
   }
 
   async listConversionEvents(actor: IntegrationActorContext) {

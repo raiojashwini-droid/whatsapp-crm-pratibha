@@ -247,7 +247,10 @@ export async function confirmProposal(params: {
   });
   const sent = recent.findIndex((message) => message.senderType !== 'Customer');
   if (sent < 1) return null;
-  if (recent[sent]!.body !== proposal.text || recent[sent]!.status === 'failed') return null;
+  // The AI disclosure may be written above the first proposal of a conversation.
+  const body = recent[sent]!.body;
+  const isProposal = body === proposal.text || body.endsWith(`\n\n${proposal.text}`);
+  if (!isProposal || recent[sent]!.status === 'failed') return null;
   if (!recent.slice(0, sent).every((message) => isClearYes(message.body))) return null;
 
   const repeated = (claimedAt = 0): Confirmation =>

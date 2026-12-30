@@ -197,7 +197,13 @@ describe('Meta Ads Analytics, Insights Pagination, Retries & Tenant Uniqueness',
       appointment: {
         findMany: async ({ where }: { where: { customerId: string; phone: { in: string[] } } }) =>
           where.customerId === CUST_A && where.phone.in.includes('919999000001')
-            ? [{ phone: '919999000001' }]
+            ? [{ phone: '919999000001', createdAt: new Date('2026-02-11T10:00:00.000Z') }]
+            : [],
+      },
+      message: {
+        findMany: async ({ where }: { where: { customerId: string; conversation: { leadId: { in: string[] } } } }) =>
+          where.customerId === CUST_A && where.conversation.leadId.in.includes('lead-1')
+            ? [{ createdAt: new Date('2026-02-11T09:00:00.000Z'), conversation: { leadId: 'lead-1' } }]
             : [],
       },
     } as unknown as PrismaClient;

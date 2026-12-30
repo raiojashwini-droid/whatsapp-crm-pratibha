@@ -1067,6 +1067,64 @@ export class MetaGraphClient {
     );
   }
 
+  private adAccountPath(adAccountId: string): string {
+    return `/${adAccountId.startsWith('act_') ? adAccountId : `act_${adAccountId}`}`;
+  }
+
+  /** Creates one campaign, ad set, creative or ad. POSTs are never retried. */
+  async createAdObject(params: {
+    adAccountId: string;
+    edge: string;
+    accessToken: string;
+    body: Record<string, unknown>;
+  }): Promise<{ id?: string }> {
+    return this.requestJson<{ id?: string }>(
+      this.buildUrl(`${this.adAccountPath(params.adAccountId)}/${params.edge}`),
+      params.accessToken,
+      { method: 'POST', body: JSON.stringify(params.body) }
+    );
+  }
+
+  async uploadAdImage(params: { adAccountId: string; accessToken: string; base64: string }): Promise<{ hash: string }> {
+    const res = await this.requestJson<{ images?: Record<string, { hash?: string }> }>(
+      this.buildUrl(`${this.adAccountPath(params.adAccountId)}/adimages`),
+      params.accessToken,
+      { method: 'POST', body: JSON.stringify({ bytes: params.base64 }) }
+    );
+    const hash = Object.values(res.images ?? {})[0]?.hash;
+    if (!hash) throw new MetaGraphError('Meta returned no image hash', 502);
+    return { hash };
+  }
+
+  async deleteAdObject(params: { id: string; accessToken: string }): Promise<void> {
+    await this.requestJson(this.buildUrl(`/${encodeURIComponent(params.id)}`), params.accessToken, { method: 'DELETE' });
+  }
+
+  async listCampaignChildren(params: { campaignId: string; accessToken: string }): Promise<{ adSets: string[]; ads: string[] }> {
+    const list = async (edge: string) =>
+      (
+        await this.requestPaginated<{ id: string }>(
+          this.buildUrl(`/${encodeURIComponent(params.campaignId)}/${edge}?fields=id&limit=50`),
+          params.accessToken,
+          10,
+          true
+        )
+      ).map((row) => row.id);
+    return { adSets: await list('adsets'), ads: await list('ads') };
+  }
+
+  async getMinimumBudgets(params: {
+    adAccountId: string;
+    accessToken: string;
+  }): Promise<Array<{ currency?: string; min_daily_budget_imp?: number }>> {
+    return this.requestPaginated(this.buildUrl(`${this.adAccountPath(params.adAccountId)}/minimum_budgets`), params.accessToken);
+  }
+
+  /** Pages of this login with what it may do on each. */
+  async listAdPages(params: { accessToken: string }): Promise<Array<{ id: string; name: string; tasks?: string[] }>> {
+    return this.requestPaginated(this.buildUrl('/me/accounts?fields=id,name,tasks&limit=100'), params.accessToken);
+  }
+
   /** The ad account a campaign belongs to, without the act_ prefix. */
   async getCampaignAccountId(params: { campaignId: string; accessToken: string }): Promise<string> {
     const res = await this.requestJson<{ account_id?: string }>(

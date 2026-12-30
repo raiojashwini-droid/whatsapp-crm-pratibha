@@ -40,7 +40,32 @@ export const envSchema = z.object({
     .union([z.boolean(), z.enum(['true', 'false'])])
     .default('false')
     .transform((val) => val === true || val === 'true'),
+  // Days of notice before a price change starts.
+  RATE_CARD_NOTICE_DAYS: z.coerce.number().int().min(0).max(90).default(15),
+  // Off until the client asks for it: an expired subscription then blocks nothing.
+  SUBSCRIPTION_ENFORCEMENT_ENABLED: z
+    .union([z.boolean(), z.enum(['true', 'false'])])
+    .default('false')
+    .transform((val) => val === true || val === 'true'),
   WALLET_HOLD_EXPIRY_DAYS: z.coerce.number().int().min(1).max(90).default(30),
+  // Lowest low-balance alert level a workspace may set, per wallet currency. 0: no minimum.
+  LOW_BALANCE_MIN_INR: z.coerce.number().min(0).default(100),
+  LOW_BALANCE_MIN_USD: z.coerce.number().min(0).default(0),
+  LOW_BALANCE_MIN_GBP: z.coerce.number().min(0).default(0),
+  LOW_BALANCE_MIN_EUR: z.coerce.number().min(0).default(0),
+  // Platform alerts over WhatsApp: off until the sender and the event's approved template are set.
+  PLATFORM_WHATSAPP_PHONE_NUMBER_ID: z.string().trim().optional(),
+  PLATFORM_WHATSAPP_ACCESS_TOKEN: z.string().trim().optional(),
+  WHATSAPP_TEMPLATE_LOW_BALANCE: z.string().trim().optional(),
+  WHATSAPP_TEMPLATE_PAYMENT_SUCCESS: z.string().trim().optional(),
+  WHATSAPP_TEMPLATE_PAYMENT_FAILED: z.string().trim().optional(),
+  WHATSAPP_TEMPLATE_LANGUAGE: z.string().trim().min(2).default('en'),
+  // Email is off until SMTP_HOST and SMTP_FROM are both set.
+  SMTP_HOST: z.string().trim().min(1).optional(),
+  SMTP_PORT: z.coerce.number().int().min(1).max(65535).default(587),
+  SMTP_USER: z.string().trim().min(1).optional(),
+  SMTP_PASS: z.string().min(1).optional(),
+  SMTP_FROM: z.string().trim().min(3).optional(),
   TELEGRAM_WEBHOOK_SECRET: z.string().trim().min(16).optional(),
   ENCRYPTION_KEY: z.string().trim().min(32).optional(),
   INBOUND_SIGNATURE_TOLERANCE_SEC: z.coerce.number().int().min(30).max(3600).default(300),

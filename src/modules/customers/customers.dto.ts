@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { WALLET_CURRENCIES } from '../../common/constants/currency';
 import { paginationQuerySchema } from '../../common/utils/pagination';
 
 const isoDateField = z
@@ -39,6 +40,7 @@ export const createCustomerDtoSchema = z
     country: z.string().trim().max(64).optional(),
     activeSeats: z.coerce.number().int().min(1).max(1000).default(1),
     monthlyQuota: z.coerce.number().int().min(100).max(10000000).default(1000),
+    currency: z.enum(WALLET_CURRENCIES).default('INR'),
     subscriptionStartDate: isoDateField.optional(),
     subscriptionDurationMonths: z.coerce.number().int().min(1).max(120).optional(),
     contractAmount: z.coerce.number().min(0).max(9999999999).optional(),
@@ -62,6 +64,7 @@ export const updateCustomerDtoSchema = z
     country: z.string().trim().max(64).nullable().optional(),
     activeSeats: z.coerce.number().int().min(1).max(1000).optional(),
     monthlyQuota: z.coerce.number().int().min(100).max(10000000).optional(),
+    currency: z.enum(WALLET_CURRENCIES).optional(),
     subscriptionStartDate: isoDateField.optional(),
     subscriptionDurationMonths: z.coerce.number().int().min(1).max(120).optional(),
     contractAmount: z.coerce.number().min(0).max(9999999999).optional(),

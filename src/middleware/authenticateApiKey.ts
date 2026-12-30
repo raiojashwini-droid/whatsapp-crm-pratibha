@@ -2,7 +2,7 @@ import type { NextFunction, Request, Response } from 'express';
 import type { PrismaClient } from '@prisma/client';
 import { ForbiddenError, SubscriptionExpiredError, UnauthorizedError } from '../common/errors/AppError';
 import { getPrismaClient } from '../config/database';
-import { isSubscriptionExpired } from '../modules/subscriptions/subscription.utils';
+import { isSubscriptionBlocked } from '../modules/subscriptions/subscription.utils';
 import { getEnv, type AppEnv } from '../config/env';
 import { keyHasScope, licenseBlockReason } from '../modules/ingest/apiKeyAccess';
 import { enforceInboundSignature, hashApiKey } from '../modules/ingest/ingest.service';
@@ -81,7 +81,7 @@ export function createAuthenticateApiKey(
         return;
       }
 
-      if (isSubscriptionExpired(customer.subscriptionExpiresAt)) {
+      if (isSubscriptionBlocked(customer.subscriptionExpiresAt)) {
         next(new SubscriptionExpiredError());
         return;
       }

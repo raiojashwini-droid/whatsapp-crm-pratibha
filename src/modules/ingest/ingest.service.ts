@@ -89,8 +89,13 @@ export const googleAdsLeadWebhookDtoSchema = z
     name: z.string().optional(),
     phone: z.string().optional(),
     email: z.string().optional(),
+    /** Set by Google's "Send test data" button. */
+    is_test: z.union([z.boolean(), z.string()]).optional(),
   })
   .passthrough();
+
+/** A form answer counts as WhatsApp consent only when the question is plainly about that. */
+const GOOGLE_CONSENT_COLUMN = /whatsapp.*(opt|consent)|(opt|consent).*whatsapp/i;
 
 const PUBLIC_FORM_OPT_IN_TEXT = 'I agree to receive WhatsApp messages about my enquiry.';
 
@@ -1399,6 +1404,22 @@ export class IngestService {
       throw new UnauthorizedError('Invalid Google Ads webhook key');
     }
 
+    // A test from Google Ads proves the connection. It creates nothing and messages nobody.
+    if (payload.is_test === true || payload.is_test === 'true') {
+      await prisma.leadSource
+        ?.update({
+          where: { customerId_sourceKey: { customerId, sourceKey: 'google_ads' } },
+          data: { lastTestStatus: 'Success', connected: true },
+        })
+        .catch(() => {});
+      return {
+        source: 'Google Ads',
+        test: true,
+        leadCreated: false,
+        receivedFields: (payload.user_column_data ?? []).map((c) => c.column_id || c.column_name || ''),
+      };
+    }
+
     const externalEventId = `gads_${payload.lead_id}`;
     const hasReceiptModel =
       typeof (prisma as unknown as { inboundEventReceipt?: { findUnique?: unknown } })
@@ -1455,8 +1476,42 @@ export class IngestService {
         ? mappedColumns.country.trim()
         : null;
 
-    if (!rawPhone) {
-      throw new BadRequestError('Google Ads payload missing phone number');
+    const consentColumn = columns.find((c) =>
+      GOOGLE_CONSENT_COLUMN.test(`${c.column_id ?? ''} ${c.column_name ?? ''}`)
+    );
+    const consentAnswer = mappedColumns.whatsappOptIn ?? consentColumn?.string_value;
+    const consentStatus = parseExplicitConsent(consentAnswer);
+    const attribution: LeadAttributionPayload = {
+      externalLeadId: payload.lead_id,
+      externalCampaignId: payload.campaign_id !== undefined ? String(payload.campaign_id) : null,
+      externalFormId: payload.form_id !== undefined ? String(payload.form_id) : null,
+      adgroupId: payload.adgroup_id !== undefined ? String(payload.adgroup_id) : null,
+      platform: 'Google Ads',
+      ...(consentStatus
+        ? {
+            rawMeta: {
+              consentEvidence: {
+                status: consentStatus,
+                rawValue: String(consentAnswer),
+                receivedAt: new Date().toISOString(),
+                source: 'Google Ads',
+              },
+            },
+          }
+        : {}),
+    };
+
+    if (!normalizePhoneE164(rawPhone)) {
+      return this.saveGoogleLeadWithoutPhone({
+        customerId,
+        externalEventId,
+        leadSourceId: googleAdsSource?.id ?? null,
+        name,
+        email,
+        country,
+        rawPhone,
+        attribution,
+      });
     }
 
     const result = await this.upsertContactAndLead({
@@ -1468,14 +1523,9 @@ export class IngestService {
       source: 'Google Ads',
       leadSourceId: googleAdsSource?.id ?? null,
       triggerLeadAutomation: true,
-      attribution: {
-        externalLeadId: payload.lead_id,
-        externalCampaignId:
-          payload.campaign_id !== undefined ? String(payload.campaign_id) : null,
-        externalFormId: payload.form_id !== undefined ? String(payload.form_id) : null,
-        adgroupId: payload.adgroup_id !== undefined ? String(payload.adgroup_id) : null,
-        platform: 'Google Ads',
-      },
+      consentStatus,
+      defaultConsent: 'Consent_Pending',
+      attribution,
     });
 
     if (
@@ -1534,6 +1584,66 @@ export class IngestService {
       leadCreated: result.leadCreated,
       dedupeAction: result.dedupeAction,
     };
+  }
+
+  /**
+   * A lead with no usable phone number is kept for the team to follow up. It gets no contact and no
+   * message. The receipt and the lead are saved together, so a retry cannot add it twice.
+   */
+  private async saveGoogleLeadWithoutPhone(input: {
+    customerId: string;
+    externalEventId: string;
+    leadSourceId: string | null;
+    name: string;
+    email: string | null;
+    country: string | null;
+    rawPhone: string;
+    attribution: LeadAttributionPayload;
+  }) {
+    const prisma = this.getPrisma();
+    const { customerId, externalEventId, attribution } = input;
+    let lead;
+    try {
+      lead = await prisma.$transaction(async (tx) => {
+        await tx.inboundEventReceipt.create({
+          data: { customerId, externalEventId, eventType: 'lead.created', status: 'Success' },
+        });
+        return tx.lead.create({
+          data: {
+            customerId,
+            leadSourceId: input.leadSourceId,
+            name: input.name,
+            phone: '',
+            email: input.email,
+            country: input.country,
+            source: 'Google Ads',
+            stage: 'New',
+            consentStatus: 'Consent_Pending',
+            externalLeadId: attribution.externalLeadId ?? null,
+            externalCampaignId: attribution.externalCampaignId ?? null,
+            externalFormId: attribution.externalFormId ?? null,
+            attributionMeta: {
+              missingPhone: true,
+              ...(input.rawPhone ? { unusablePhone: input.rawPhone } : {}),
+              ...(attribution.rawMeta ? { latestMeta: attribution.rawMeta as Prisma.InputJsonValue } : {}),
+            },
+          },
+        });
+      });
+    } catch (err) {
+      if ((err as { code?: string }).code === 'P2002') {
+        return { duplicate: true, source: 'Google Ads', externalEventId };
+      }
+      throw err;
+    }
+    realtimeEmitter.emitToTenant(customerId, 'lead:created', lead);
+    await prisma.leadSource
+      ?.update({
+        where: { customerId_sourceKey: { customerId, sourceKey: 'google_ads' } },
+        data: { receivedCount: { increment: 1 }, lastSyncAt: new Date(), connected: true },
+      })
+      .catch(() => {});
+    return { source: 'Google Ads', leadId: lead.id, contactId: null, leadCreated: true, missingPhone: true };
   }
 
   async ingestPublicLead(dto: z.infer<typeof publicLeadDtoSchema>) {

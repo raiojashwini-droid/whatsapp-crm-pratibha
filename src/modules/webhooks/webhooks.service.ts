@@ -10,6 +10,7 @@ import {
 } from './telegramCommands';
 import { replyAction, type WriteBack } from '../integrations/writeBack';
 import { recordAdClick } from '../integrations/conversions';
+import { pauseFields } from '../wallet/walletAlerts';
 import crypto from 'node:crypto';
 import type { Prisma, PrismaClient, TemplateCategory, TemplateStatus } from '@prisma/client';
 import { z } from 'zod';
@@ -851,6 +852,116 @@ export class WebhooksService {
     }
   }
 
+  /**
+   * Saves the lead and ad click behind a Click-to-WhatsApp message. Throws when either could not
+   * be saved. Returns the lead when this call created it.
+   */
+  private async captureAdLead(
+    prisma: PrismaClient,
+    account: { id: string; customerId: string },
+    conversation: { id: string; leadId?: string | null },
+    msg: MetaWhatsAppRawMessage,
+    details: {
+      fromPhone: string | null;
+      senderProfileName: string | null;
+      bodyText: string;
+      now: Date;
+    }
+  ): Promise<NewLead | null> {
+    const { fromPhone, senderProfileName, bodyText, now } = details;
+    const referral = msg.referral;
+    if (!fromPhone || !referral) return null;
+    if (!(referral.ctwa_clid || referral.source_id || referral.source_url)) return null;
+    if (typeof (prisma as unknown as { lead?: { findFirst?: unknown } }).lead?.findFirst !== 'function') {
+      return null;
+    }
+
+    const digits = fromPhone.replace(/\D/g, '');
+    const normalizedPhone = digits ? `+${digits}` : fromPhone;
+    const rawMeta: Record<string, unknown> = {
+      channel: 'Click-to-WhatsApp',
+      ...(referral.ctwa_clid ? { ctwaClid: referral.ctwa_clid } : {}),
+      ...(referral.source_id ? { externalAdId: referral.source_id } : {}),
+      ...(referral.source_type ? { sourceType: referral.source_type } : {}),
+      ...(referral.source_url ? { sourceUrl: referral.source_url } : {}),
+      ...(referral.headline ? { headline: referral.headline } : {}),
+      ...(referral.body ? { body: referral.body } : {}),
+      capturedAt: now.toISOString(),
+    };
+    const saved = await upsertSharedLeadSafe(
+      prisma,
+      {
+        customerId: account.customerId,
+        name: senderProfileName ? senderProfileName.slice(0, 191) : normalizedPhone,
+        phone: normalizedPhone,
+        source: 'Click-to-WhatsApp',
+        attribution: {
+          externalAdId: referral.source_id ?? null,
+          platform: 'Click-to-WhatsApp',
+          inquiryMessage: referral.headline || bodyText || null,
+          rawMeta,
+        },
+      },
+      'merge_preserve'
+    );
+
+    if (referral.ctwa_clid) {
+      const recorded = await recordAdClick(prisma, {
+        customerId: account.customerId,
+        leadId: saved.lead.id,
+        channelAccountId: account.id,
+        ctwaClid: referral.ctwa_clid,
+        adId: referral.source_id,
+        sourceType: referral.source_type,
+        clickedAt: now,
+      });
+      if (!recorded) {
+        // The lead is saved; its new-lead settings must not be lost with the retry
+        if (saved.leadCreated) {
+          await applyNewLeadSettings(prisma, saved.lead, { source: 'Click-to-WhatsApp' });
+        }
+        throw new Error('The ad click could not be saved');
+      }
+    }
+
+    if (!conversation.leadId && typeof prisma.conversation?.update === 'function') {
+      await prisma.conversation
+        .update({ where: { id: conversation.id }, data: { leadId: saved.lead.id } })
+        .catch(() => {});
+    }
+    return saved.leadCreated ? saved.lead : null;
+  }
+
+  /** A retried event whose message was stored but whose ad lead was not. */
+  private async retryAdLead(
+    prisma: PrismaClient,
+    account: { id: string; customerId: string },
+    message: { id: string; conversationId: string; metadata: unknown },
+    msg: MetaWhatsAppRawMessage,
+    senderProfileName: string | null
+  ): Promise<void> {
+    const conversation = await prisma.conversation.findFirst({
+      where: { id: message.conversationId, customerId: account.customerId },
+      select: { id: true, leadId: true, externalContactId: true },
+    });
+    if (!conversation) return;
+    const newLead = await this.captureAdLead(prisma, account, conversation, msg, {
+      fromPhone: isWhatsAppUserId(conversation.externalContactId)
+        ? null
+        : conversation.externalContactId,
+      senderProfileName,
+      bodyText: extractWhatsAppMessageContent(msg).bodyText,
+      now: parseMetaTimestamp(msg.timestamp) ?? new Date(),
+    });
+    const metadata = { ...((message.metadata as Record<string, unknown> | null) ?? {}) };
+    delete metadata.adLeadPending;
+    await prisma.message.update({
+      where: { id: message.id },
+      data: { metadata: metadata as Prisma.InputJsonValue },
+    });
+    if (newLead) await applyNewLeadSettings(prisma, newLead, { source: 'Click-to-WhatsApp' });
+  }
+
   async processMetaWebhook(payload: MetaWebhookPayload) {
     const prisma = this.getPrisma();
     let processedMessages = 0;
@@ -1330,9 +1441,19 @@ export class WebhooksService {
 
             const existingMsg = await prisma.message.findUnique({
               where: { externalMessageId: msg.id },
-              select: { id: true },
+              select: { id: true, conversationId: true, metadata: true },
             });
-            if (existingMsg) continue;
+            if (existingMsg) {
+              const stored = existingMsg.metadata as Record<string, unknown> | null;
+              if (stored?.adLeadPending) {
+                try {
+                  await this.retryAdLead(prisma, channelAccount, existingMsg, msg, senderProfileName);
+                } catch (err) {
+                  deferredError = deferredError ?? err;
+                }
+              }
+              continue;
+            }
 
             const extracted = extractWhatsAppMessageContent(msg);
             const bodyText = extracted.bodyText;
@@ -1436,64 +1557,19 @@ export class WebhooksService {
 
             // LD-4: handled after the reply hook below, so this message does not cancel it
             let newAdLead: NewLead | null = null;
-            if (fromPhone && msg.referral && (msg.referral.ctwa_clid || msg.referral.source_id || msg.referral.source_url)) {
-              const digits = fromPhone.replace(/\D/g, '');
-              const normalizedPhone = digits ? `+${digits}` : fromPhone;
-              const ctwaRawMeta: Record<string, unknown> = {
-                channel: 'Click-to-WhatsApp',
-                ...(msg.referral.ctwa_clid ? { ctwaClid: msg.referral.ctwa_clid } : {}),
-                ...(msg.referral.source_id ? { externalAdId: msg.referral.source_id } : {}),
-                ...(msg.referral.source_type ? { sourceType: msg.referral.source_type } : {}),
-                ...(msg.referral.source_url ? { sourceUrl: msg.referral.source_url } : {}),
-                ...(msg.referral.headline ? { headline: msg.referral.headline } : {}),
-                ...(msg.referral.body ? { body: msg.referral.body } : {}),
-                capturedAt: now.toISOString(),
-              };
-
-              if (typeof (prisma as unknown as { lead?: { findFirst?: unknown } }).lead?.findFirst === 'function') {
-                const upsertedLead = await upsertSharedLeadSafe(
-                  prisma,
-                  {
-                    customerId: channelAccount.customerId,
-                    name: senderProfileName ? senderProfileName.slice(0, 191) : normalizedPhone,
-                    phone: normalizedPhone,
-                    source: 'Click-to-WhatsApp',
-                    attribution: {
-                      externalAdId: msg.referral.source_id ?? null,
-                      platform: 'Click-to-WhatsApp',
-                      inquiryMessage: msg.referral.headline || bodyText || null,
-                      rawMeta: ctwaRawMeta,
-                    },
-                  },
-                  'merge_preserve'
-                ).catch(() => null);
-                if (upsertedLead?.leadCreated) newAdLead = upsertedLead.lead;
-
-                if (upsertedLead?.lead?.id && msg.referral.ctwa_clid) {
-                  await recordAdClick(prisma, {
-                    customerId: channelAccount.customerId,
-                    leadId: upsertedLead.lead.id,
-                    channelAccountId: channelAccount.id,
-                    ctwaClid: msg.referral.ctwa_clid,
-                    adId: msg.referral.source_id,
-                    sourceType: msg.referral.source_type,
-                    clickedAt: now,
-                  });
-                }
-
-                if (
-                  upsertedLead?.lead?.id &&
-                  !conversation.leadId &&
-                  typeof prisma.conversation?.update === 'function'
-                ) {
-                  await prisma.conversation
-                    .update({
-                      where: { id: conversation.id },
-                      data: { leadId: upsertedLead.lead.id },
-                    })
-                    .catch(() => {});
-                }
-              }
+            // The message is stored either way. A failed lead save is noted on it and the event
+            // fails, so the retry saves the lead without repeating the message.
+            let adLeadPending = false;
+            try {
+              newAdLead = await this.captureAdLead(prisma, channelAccount, conversation, msg, {
+                fromPhone,
+                senderProfileName,
+                bodyText,
+                now,
+              });
+            } catch (err) {
+              adLeadPending = true;
+              deferredError = deferredError ?? err;
             }
 
             let createdMsg;
@@ -1510,8 +1586,9 @@ export class WebhooksService {
                   mediaUrl: extracted.mediaUrl,
                   mediaMimeType: extracted.mediaMimeType,
                   metadata:
-                    extracted.metadata || waUserId
+                    extracted.metadata || waUserId || adLeadPending
                       ? ({
+                          ...(adLeadPending ? { adLeadPending: true } : {}),
                           ...(extracted.metadata ?? {}),
                           // Links the user ID to this conversation once the phone number is hidden
                           ...(waUserId ? { waUserId } : {}),
@@ -1782,6 +1859,10 @@ export class WebhooksService {
                       : sent > 0
                       ? 'Completed'
                       : undefined;
+                  const current = await prisma.campaign.findUnique?.({
+                    where: { id: campId },
+                    select: { stats: true },
+                  });
                   const nextStats = {
                     sent,
                     delivered,
@@ -1789,6 +1870,7 @@ export class WebhooksService {
                     failed,
                     pending,
                     ...(outcome ? { outcome } : {}),
+                    ...pauseFields(current?.stats),
                   };
                   const updatedCampaign = await prisma.campaign
                     .update({

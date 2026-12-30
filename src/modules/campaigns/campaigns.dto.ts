@@ -43,6 +43,11 @@ export const campaignIdParamsSchema = z.object({
   id: z.string().uuid('Valid campaign ID is required'),
 });
 
+export const resumeCampaignDtoSchema = z.object({
+  // Needed to resume a campaign whose scheduled time passed while it was paused
+  scheduledFor: z.coerce.date().optional(),
+});
+
 export const campaignSegmentFilterSchema = z
   .object({
     source: z

@@ -6,6 +6,7 @@ import {
   NotFoundError,
   UnauthorizedError,
 } from '../../common/errors/AppError';
+import { totalsByCustomer } from '../billing/ledgerTotals';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
@@ -20,7 +21,14 @@ import type {
   WalletWebhookDto,
 } from './wallet.dto';
 import { createLogger } from '../../config/logger';
-import { HISTORY_FILTER, ledgerEntryType } from './ledgerEntry';
+import { HISTORY_FILTER, REFUND_PAYOUT_METHOD, ledgerEntryType } from './ledgerEntry';
+import { rearmLowBalanceAlert } from './walletAlerts';
+import { currencyOf, resolveRate } from '../rates/rateCard';
+import { currencySymbol, formatMoney } from '../../common/constants/currency';
+import { queueWhatsAppAlert } from '../notifications/whatsappAlerts';
+import { quoteRecharge, readGstSettings } from '../invoices/gst';
+import { TaxDocumentService } from '../invoices/taxDocument.service';
+import { SubscriptionBillingService } from '../subscriptions/subscriptionBilling.service';
 
 /** A gateway payment result. Razorpay webhooks name no workspace: the order does. */
 export type GatewayPayment = Omit<WalletWebhookDto, 'customerId'> & { customerId?: string };
@@ -65,6 +73,8 @@ export interface DeductForMessageInput {
   messageId?: string;
   /** What a non-message debit is for, e.g. `google_search:<id>`. */
   usageReference?: string;
+  recipientPhone?: string | null;
+  countryCode?: string | null;
 }
 
 export type DeductForMessageResult =
@@ -81,7 +91,7 @@ export type DeductForMessageResult =
     }
   | {
       ok: false;
-      reason: 'INSUFFICIENT_BALANCE' | 'SPEND_CAP_EXCEEDED' | 'WORKSPACE_NOT_FOUND';
+      reason: 'INSUFFICIENT_BALANCE' | 'SPEND_CAP_EXCEEDED' | 'WORKSPACE_NOT_FOUND' | 'NO_RATE';
       required: number;
       availableBalance: number;
     };
@@ -110,9 +120,9 @@ export interface RefundLatestMessageChargeInput {
   note: string;
 }
 
-/** Charge key of a WhatsApp message. Later charges of the same message add :r1, :r2, ... */
-export function messageChargeKey(messageId: string): string {
-  return `wa_msg_${messageId}`;
+/** Charge key of a WhatsApp message. Manual retries increment chargeAttempt; BullMQ retries reuse the same key. */
+export function messageChargeKey(messageId: string, chargeAttempt = 1): string {
+  return chargeAttempt > 1 ? `wa_msg_${messageId}:attempt_${chargeAttempt}` : `wa_msg_${messageId}`;
 }
 
 const MAX_CHARGES_PER_KEY = 1000;
@@ -146,21 +156,20 @@ export class WalletService {
 
   async getWalletSummary(customerId: string) {
     const prisma = this.getPrisma();
-    const [customer, pricing] = await Promise.all([
+    const [customer, pricingRows] = await Promise.all([
       prisma.customer.findFirst({
         where: { id: customerId, deletedAt: null },
         select: {
           id: true,
           companyName: true,
+          currency: true,
           walletBalance: true,
           reservedBalance: true,
           monthlySpend: true,
           monthlyQuota: true,
-          autoRechargeEnabled: true,
-          autoRechargeThreshold: true,
-          autoRechargeAmount: true,
           monthlySpendCap: true,
           autoPauseOnZero: true,
+          lowBalanceThreshold: true,
         },
       }),
       prisma.messagePricing.findMany({
@@ -172,6 +181,15 @@ export class WalletService {
       throw new NotFoundError('Customer workspace not found');
     }
 
+    // The customer's own prices today, and the ones already announced.
+    const pricing = await Promise.all(
+      pricingRows.map(async (p) => ({
+        ...p,
+        unitPrice: (await resolveRate(prisma, { category: p.category, customerId }))?.price ?? null, // null: no rate set
+      }))
+    );
+    const upcomingRates = await this.upcomingRates(customerId);
+
     const walletBalance = Number(customer.walletBalance);
     const reservedBalance = Number(customer.reservedBalance);
     const availableBalance = Number((walletBalance - reservedBalance).toFixed(4));
@@ -179,81 +197,80 @@ export class WalletService {
     const messagesSent = usageMap.get(customer.id) ?? 0;
     const quota = await new QuotaService(this.getPrisma).getUsage(customer.id).catch(() => null);
 
-    let totalRecharged = 0;
-    let totalRefunds = 0;
-    let totalDeductions = 0;
-    let billedMessages = 0;
-    let completedTopupsCount = 0;
-    const categoryTotals = new Map<string, { quantity: number; totalCost: number }>();
-    const whatsappCategories = new Set(['Marketing', 'Utility', 'Authentication', 'Service']);
-
-    if (typeof prisma.walletTransaction?.findMany === 'function') {
-      const ledgerRows = await prisma.walletTransaction.findMany({
-        where: { customerId: customer.id, status: 'Success' },
-        select: {
-          type: true,
-          category: true,
-          quantity: true,
-          amount: true,
-        },
-      });
-      for (const row of ledgerRows) {
-        const amt = Number(row.amount ?? 0);
-        const qty = Number(row.quantity ?? 1);
-        if (row.type === 'Recharge') {
-          totalRecharged += amt;
-          completedTopupsCount += 1;
-        } else if (row.type === 'Credit') {
-          totalRefunds += amt;
-        } else if (row.type === 'Deduction' || row.type === 'Debit') {
-          totalDeductions += amt;
-          if (row.category) {
-            const entry = categoryTotals.get(row.category) ?? { quantity: 0, totalCost: 0 };
-            entry.quantity += qty;
-            entry.totalCost += amt;
-            categoryTotals.set(row.category, entry);
-            if (row.type === 'Deduction' && whatsappCategories.has(row.category)) {
-              billedMessages += qty;
-            }
-          }
-        }
-      }
-    }
+    const totals = (await totalsByCustomer(prisma, customer.id)).get(customer.id);
+    const {
+      totalRecharged = 0,
+      totalRefunds = 0,
+      totalDeductions = 0,
+      totalRefundedOut = 0,
+      billedMessages = 0,
+      completedTopupsCount = 0,
+    } = totals ?? {};
 
     return {
       customerId: customer.id,
       companyName: customer.companyName,
-      currency: 'INR',
-      currencySymbol: '₹',
+      currency: customer.currency ?? 'INR',
+      currencySymbol: currencySymbol(customer.currency ?? 'INR'),
       walletBalance,
       reservedBalance,
       availableBalance,
       totalRecharged: Number(totalRecharged.toFixed(4)),
       totalRefunds: Number(totalRefunds.toFixed(4)),
       totalDeductions: Number(totalDeductions.toFixed(4)),
+      totalRefundedOut: Number(totalRefundedOut.toFixed(4)),
       billedMessages,
       completedTopupsCount,
       monthlySpend: Number(customer.monthlySpend),
       monthlyQuota: Number((customer as { monthlyQuota?: number }).monthlyQuota ?? 1000),
       messagesSent,
       quota,
-      autoRechargeEnabled: customer.autoRechargeEnabled,
-      autoRechargeThreshold: Number(customer.autoRechargeThreshold),
-      autoRechargeAmount: Number(customer.autoRechargeAmount),
       monthlySpendCap: Number(customer.monthlySpendCap),
       autoPauseOnZero: customer.autoPauseOnZero,
+      lowBalanceThreshold:
+        customer.lowBalanceThreshold == null ? null : Number(customer.lowBalanceThreshold),
+      lowBalanceMinimum: this.lowBalanceMinimum(customer.currency ?? 'INR'),
       razorpayConfigured: Boolean(this.env.RAZORPAY_KEY_ID && this.env.RAZORPAY_KEY_SECRET),
+      upcomingRates,
       pricing: pricing.map((p) => {
-        const catStat = categoryTotals.get(p.category) ?? { quantity: 0, totalCost: 0 };
+        const catStat = totals?.categories.get(p.category) ?? { quantity: 0, totalCost: 0 };
         return {
           category: p.category,
-          unitPrice: Number(p.unitPrice),
+          unitPrice: p.unitPrice === null ? null : Number(p.unitPrice),
           description: p.description,
           quantity: catStat.quantity,
           totalCost: Number(catStat.totalCost.toFixed(4)),
         };
       }),
     };
+  }
+
+  /** Price changes announced for this workspace that have not started. */
+  private async upcomingRates(customerId: string, now = new Date()) {
+    const prisma = this.getPrisma();
+    if (typeof prisma.rateCardVersion?.findMany !== 'function') return [];
+    const versions = await prisma.rateCardVersion.findMany({
+      where: {
+        cancelledAt: null,
+        effectiveFrom: { gt: now },
+        currency: await currencyOf(prisma, customerId),
+        OR: [{ customerId: null }, { customerId }],
+      },
+      orderBy: { effectiveFrom: 'asc' },
+    });
+    const changes: Array<{ category: PricingCategory; effectiveFrom: Date; unitPrice: number }> = [];
+    for (const { category, effectiveFrom } of versions) {
+      const next = await resolveRate(prisma, { category, customerId, at: effectiveFrom });
+      const before = await resolveRate(prisma, {
+        category,
+        customerId,
+        at: new Date(effectiveFrom.getTime() - 1),
+      });
+      if (next && next.price !== before?.price) {
+        changes.push({ category, effectiveFrom, unitPrice: next.price });
+      }
+    }
+    return changes;
   }
 
   private parseStatementDateBounds(dateFrom?: string, dateTo?: string) {
@@ -309,13 +326,15 @@ export class WalletService {
         skip,
         take: query.limit,
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        include: { taxDocument: { select: { id: true, number: true } } },
       }),
       prisma.walletTransaction.count({ where }),
     ]);
 
     return {
-      items: items.map((tx) => ({
+      items: items.map(({ taxDocument, ...tx }) => ({
         ...tx,
+        ...(taxDocument ? { invoiceNumber: taxDocument.number, taxDocumentId: taxDocument.id } : {}),
         unitPrice: tx.unitPrice !== null ? Number(tx.unitPrice) : null,
         amount: Number(tx.amount),
         balanceAfter: Number(tx.balanceAfter),
@@ -335,6 +354,7 @@ export class WalletService {
         id: true,
         companyName: true,
         workspaceCode: true,
+        currency: true,
         email: true,
         adminEmail: true,
         walletBalance: true,
@@ -374,12 +394,15 @@ export class WalletService {
     let totalRecharged = 0;
     let totalDeductions = 0;
     let totalRefunds = 0;
+    let totalRefundedOut = 0;
 
     const entries = inRangeRows.map((row) => {
       const amount = Number(row.amount);
       const balanceAfter = Number(row.balanceAfter);
       if (row.status === 'Success') {
-        if (row.type === 'Recharge') totalRecharged += amount;
+        if (row.paymentMethod === REFUND_PAYOUT_METHOD) {
+          totalRefundedOut += row.type === 'Credit' ? -amount : amount;
+        } else if (row.type === 'Recharge') totalRecharged += amount;
         else if (row.type === 'Credit') totalRefunds += amount;
         else if (row.type === 'Deduction' || row.type === 'Debit') totalDeductions += amount;
       }
@@ -409,24 +432,27 @@ export class WalletService {
       totalRecharged: Number(totalRecharged.toFixed(4)),
       totalDeductions: Number(totalDeductions.toFixed(4)),
       totalRefunds: Number(totalRefunds.toFixed(4)),
+      totalRefundedOut: Number(totalRefundedOut.toFixed(4)),
       closingBalance: Number(closingBalance.toFixed(4)),
       transactionCount: entries.length,
     };
 
+    const currency = customer.currency ?? 'INR';
     let csv: string | undefined;
     if (query.format === 'csv') {
       const lines = [
         ['Wallet Transaction Statement'],
         ['Company', customer.companyName],
         ['Workspace Code', customer.workspaceCode],
-        ['Currency', 'INR'],
+        ['Currency', currency],
         ['Date From', query.dateFrom || 'Beginning'],
         ['Date To', query.dateTo || 'Present'],
-        ['Opening Balance (INR)', summary.openingBalance.toFixed(2)],
-        ['Total Recharged (INR)', summary.totalRecharged.toFixed(2)],
-        ['Total Deductions (INR)', summary.totalDeductions.toFixed(2)],
-        ['Total Refunds/Credits (INR)', summary.totalRefunds.toFixed(2)],
-        ['Closing Balance (INR)', summary.closingBalance.toFixed(2)],
+        [`Opening Balance (${currency})`, summary.openingBalance.toFixed(2)],
+        [`Total Recharged (${currency})`, summary.totalRecharged.toFixed(2)],
+        [`Total Deductions (${currency})`, summary.totalDeductions.toFixed(2)],
+        [`Total Refunds/Credits (${currency})`, summary.totalRefunds.toFixed(2)],
+        [`Refunded to Payment Method (${currency})`, summary.totalRefundedOut.toFixed(2)],
+        [`Closing Balance (${currency})`, summary.closingBalance.toFixed(2)],
         [],
         [
           'Date (UTC)',
@@ -436,8 +462,8 @@ export class WalletService {
           'Description',
           'Payment Method',
           'Reference',
-          'Amount (INR)',
-          'Balance After (INR)',
+          `Amount (${currency})`,
+          `Balance After (${currency})`,
           'Status',
         ],
         ...entries.map((e) => [
@@ -463,8 +489,8 @@ export class WalletService {
         workspaceCode: customer.workspaceCode,
         email: customer.adminEmail || customer.email,
       },
-      currency: 'INR',
-      currencySymbol: '₹',
+      currency,
+      currencySymbol: currencySymbol(currency),
       dateRange: {
         dateFrom: query.dateFrom ?? null,
         dateTo: query.dateTo ?? null,
@@ -475,6 +501,10 @@ export class WalletService {
     };
   }
 
+  private lowBalanceMinimum(currency: string): number {
+    return this.env[`LOW_BALANCE_MIN_${currency}` as 'LOW_BALANCE_MIN_INR'] ?? 0;
+  }
+
   async updateAutomationSettings(
     customerId: string,
     dto: UpdateWalletAutomationDto,
@@ -483,31 +513,32 @@ export class WalletService {
     const prisma = this.getPrisma();
     const existing = await prisma.customer.findFirst({
       where: { id: customerId, deletedAt: null },
-      select: { id: true },
+      select: { id: true, currency: true },
     });
     if (!existing) {
       throw new NotFoundError('Customer workspace not found');
+    }
+    const minimum = this.lowBalanceMinimum(existing.currency ?? 'INR');
+    if (dto.lowBalanceThreshold != null && dto.lowBalanceThreshold < minimum) {
+      throw new BadRequestError(
+        `The alert level must be at least ${formatMoney(minimum, existing.currency ?? 'INR')}`
+      );
     }
 
     await prisma.$transaction(async (tx) => {
       await tx.customer.update({
         where: { id: customerId },
         data: {
-          ...(dto.autoRechargeEnabled !== undefined
-            ? { autoRechargeEnabled: dto.autoRechargeEnabled }
-            : {}),
-          ...(dto.autoRechargeThreshold !== undefined
-            ? { autoRechargeThreshold: dto.autoRechargeThreshold.toFixed(4) }
-            : {}),
-          ...(dto.autoRechargeAmount !== undefined
-            ? { autoRechargeAmount: dto.autoRechargeAmount.toFixed(4) }
-            : {}),
           ...(dto.monthlySpendCap !== undefined
             ? { monthlySpendCap: dto.monthlySpendCap.toFixed(4) }
             : {}),
           ...(dto.autoPauseOnZero !== undefined ? { autoPauseOnZero: dto.autoPauseOnZero } : {}),
+          ...(dto.lowBalanceThreshold !== undefined
+            ? { lowBalanceThreshold: dto.lowBalanceThreshold?.toFixed(4) ?? null }
+            : {}),
         },
       });
+      if (dto.lowBalanceThreshold !== undefined) await rearmLowBalanceAlert(tx, customerId);
 
       await tx.auditLog.create({
         data: {
@@ -530,7 +561,7 @@ export class WalletService {
     const prisma = this.getPrisma();
     const customer = await prisma.customer.findFirst({
       where: { id: customerId, deletedAt: null },
-      select: { id: true, status: true, companyName: true, walletBalance: true },
+      select: { id: true, status: true, companyName: true, walletBalance: true, currency: true },
     });
     if (!customer) {
       throw new NotFoundError('Customer workspace not found');
@@ -539,8 +570,10 @@ export class WalletService {
       throw new ForbiddenError('Workspace is not active for wallet recharge');
     }
 
-    if (dto.currency.toUpperCase() !== 'INR') {
-      throw new BadRequestError('The wallet can only be recharged in INR');
+    const walletCurrency = (customer.currency ?? 'INR').toUpperCase();
+    const currency = (dto.currency ?? walletCurrency).toUpperCase();
+    if (currency !== 'INR' || walletCurrency !== 'INR') {
+      throw new BadRequestError('New wallet recharges are supported in INR only');
     }
     // Gateways charge whole paise, so a recharge amount cannot carry a fraction of one.
     const paise = toPaise(dto.amount);
@@ -562,11 +595,23 @@ export class WalletService {
       );
     }
 
+    // Fixed now: a later change of the GST settings does not alter what this order costs or credits.
+    const quote = quoteRecharge(await readGstSettings(prisma), currency, Number(dto.amount.toFixed(4)));
+    const taxFields = quote.snapshot
+      ? {
+          walletCredit: quote.walletCredit.toFixed(4),
+          taxSnapshot: quote.snapshot as unknown as Prisma.InputJsonValue,
+        }
+      : {};
+    const taxView = quote.snapshot
+      ? { walletCredit: quote.walletCredit, taxAmount: quote.snapshot.taxAmount }
+      : {};
+
     if (hasRazorpay && this.env.RAZORPAY_KEY_ID && this.env.RAZORPAY_KEY_SECRET) {
       const auth = Buffer.from(
         `${this.env.RAZORPAY_KEY_ID}:${this.env.RAZORPAY_KEY_SECRET}`
       ).toString('base64');
-      const amountSubunits = paise;
+      const amountSubunits = toPaise(quote.payable);
       const receipt = `rcg_${customerId.slice(0, 8)}_${Date.now()}`;
 
       const res = await this.fetchImpl('https://api.razorpay.com/v1/orders', {
@@ -578,7 +623,7 @@ export class WalletService {
         },
         body: JSON.stringify({
           amount: amountSubunits,
-          currency: dto.currency.toUpperCase(),
+          currency,
           receipt,
           notes: { customerId, companyName: customer.companyName },
         }),
@@ -597,8 +642,8 @@ export class WalletService {
         );
       }
 
-      const normalizedCurrency = (orderPayload.currency || dto.currency).toUpperCase();
-      const normalizedAmount = Number(dto.amount.toFixed(4));
+      const normalizedCurrency = (orderPayload.currency || currency).toUpperCase();
+      const normalizedAmount = quote.payable;
 
       await prisma.rechargeOrder.create({
         data: {
@@ -607,6 +652,7 @@ export class WalletService {
           amount: normalizedAmount.toFixed(4),
           currency: normalizedCurrency,
           paymentMethod: 'Razorpay',
+          ...taxFields,
         },
       });
 
@@ -617,6 +663,7 @@ export class WalletService {
         gatewayReference: orderPayload.id,
         customerId,
         amount: normalizedAmount,
+        ...taxView,
         amountSubunits: orderPayload.amount ?? amountSubunits,
         currency: normalizedCurrency,
         paymentMethod: 'Razorpay',
@@ -626,8 +673,8 @@ export class WalletService {
     }
 
     const simRef = `rcg_${crypto.randomUUID()}`;
-    const simAmount = Number(dto.amount.toFixed(4));
-    const simCurrency = dto.currency.toUpperCase();
+    const simAmount = quote.payable;
+    const simCurrency = currency;
     await prisma.rechargeOrder.create({
       data: {
         customerId,
@@ -635,11 +682,13 @@ export class WalletService {
         amount: simAmount.toFixed(4),
         currency: simCurrency,
         paymentMethod: dto.paymentMethod,
+        ...taxFields,
       },
     });
 
     return {
       gateway: 'simulated',
+      ...taxView,
       gatewayReference: simRef,
       customerId,
       amount: simAmount,
@@ -885,6 +934,18 @@ export class WalletService {
       });
 
     if (!owner) {
+      if (typeof prisma.subscriptionPayment?.findUnique === 'function') {
+        const subResult = await new SubscriptionBillingService(this.getPrisma, this.env).processWebhook({
+          orderId: dto.orderId,
+          gatewayReference: dto.gatewayReference,
+          status: success ? 'Success' : 'Failed',
+          amount: dto.amount,
+          currency: dto.currency,
+        });
+        if (subResult) {
+          return { ...subResult, transaction: null };
+        }
+      }
       return success ? followUp(prisma, 'UnknownOrder') : ignored;
     }
 
@@ -897,7 +958,8 @@ export class WalletService {
       },
     });
 
-    return prisma.$transaction(async (tx) => {
+    let invoiceDue = false;
+    const result = await prisma.$transaction(async (tx) => {
       // Every recharge decision for a workspace happens under this lock.
       let balance: number | null = null;
       if (typeof tx.$queryRaw === 'function') {
@@ -988,6 +1050,17 @@ export class WalletService {
             },
           });
         }
+        if (!seen) {
+          const amount = formatMoney(order.amount, order.currency);
+          await this.notifyPayment(tx, {
+            customerId: owner,
+            event: 'PAYMENT_FAILED',
+            dedupeKey: `failed:${dto.gatewayReference}`,
+            values: [amount],
+            title: 'Payment failed',
+            message: `A wallet recharge payment of ${amount} did not go through. Your balance has not changed.`,
+          });
+        }
         return { idempotent: seen, recorded: true, transaction: null };
       }
 
@@ -998,11 +1071,13 @@ export class WalletService {
         return followUp(tx, 'CurrencyMismatch');
       }
 
-      const nextBalance = Number((balance + order.amount).toFixed(4));
+      const walletCredit = Number(order.record?.walletCredit ?? order.amount);
+      const nextBalance = Number((balance + walletCredit).toFixed(4));
       await tx.customer.update({
         where: { id: owner },
         data: { walletBalance: nextBalance.toFixed(4) },
       });
+      await rearmLowBalanceAlert(tx, owner);
 
       // The marker must survive the column limit: it is what stops a second credit.
       const baseNote = dto.note ?? `Wallet recharge via ${dto.paymentMethod}`;
@@ -1015,13 +1090,14 @@ export class WalletService {
           customerId: owner,
           type: 'Recharge',
           entryType: 'Recharge',
-          amount: order.amount.toFixed(4),
+          amount: walletCredit.toFixed(4),
           balanceAfter: nextBalance.toFixed(4),
           status: 'Success',
           paymentMethod: dto.paymentMethod,
           // An old row may already hold this reference, and old rows are never renamed.
           gatewayReference: samePayment ? `${dto.gatewayReference}:paid` : dto.gatewayReference,
-          invoiceNumber: dto.invoiceNumber ?? `INV-${Date.now().toString().slice(-6)}`,
+          // GST invoice numbers live in TaxDocument; the ledger row is not edited later.
+          invoiceNumber: dto.invoiceNumber ?? null,
           note,
         },
       });
@@ -1040,20 +1116,85 @@ export class WalletService {
         },
       });
 
+      invoiceDue = Boolean(order.record?.taxSnapshot);
+      const paid = formatMoney(order.amount, order.currency);
+      await this.notifyPayment(tx, {
+        customerId: owner,
+        event: 'PAYMENT_SUCCESS',
+        dedupeKey: `paid:${created.id}`,
+        values: [paid, dto.gatewayReference],
+        title: 'Payment received',
+        message: `We received ${paid} and added ${formatMoney(walletCredit, order.currency)} to your wallet. Reference ${dto.gatewayReference}.`,
+      });
       return { ...asResult(created), idempotent: false };
     });
+
+    if (invoiceDue) {
+      // The money is credited either way; the sweep retries an invoice that fails here.
+      await new TaxDocumentService(this.getPrisma)
+        .issueForOrder(orderReference)
+        .catch((err) => createLogger(this.env).error({ err, orderReference }, 'Invoice not issued'));
+    }
+    return result;
+  }
+
+  /** In-app notice and queued WhatsApp alert, saved with the payment they report. */
+  private async notifyPayment(
+    tx: Prisma.TransactionClient,
+    input: {
+      customerId: string;
+      event: 'PAYMENT_SUCCESS' | 'PAYMENT_FAILED';
+      dedupeKey: string;
+      values: string[];
+      title: string;
+      message: string;
+    }
+  ) {
+    const { customerId, event, dedupeKey, values, title, message } = input;
+    await tx.notification?.create({
+      data: {
+        customerId,
+        userId: null,
+        targetRole: 'CUSTOMER_ADMIN',
+        type: `WALLET_${event}`,
+        title,
+        message,
+        route: '/wallet',
+      },
+    });
+    await queueWhatsAppAlert(tx, this.env, { customerId, event, dedupeKey, values });
   }
 
   async deductForMessage(input: DeductForMessageInput): Promise<DeductForMessageResult> {
     const prisma = this.getPrisma();
     const quantity = Math.max(1, input.quantity ?? 1);
 
-    const pricingRow =
-      (await prisma.messagePricing.findUnique({ where: { category: input.category } })) ??
-      (await prisma.messagePricing.findUnique({ where: { category: 'Service' } }));
+    const walletCurrency = await currencyOf(prisma, input.customerId);
+    if (walletCurrency.toUpperCase() !== 'INR') {
+      return { ok: false, reason: 'NO_RATE', required: 0, availableBalance: 0 };
+    }
 
-    const unitPrice = pricingRow ? Number(pricingRow.unitPrice) : 0;
+    const rate = await resolveRate(prisma, {
+      category: input.category,
+      customerId: input.customerId,
+      currency: 'INR',
+      countryCode: input.countryCode,
+      recipientPhone: input.recipientPhone,
+    });
+
+    // No rate in this currency: refuse, rather than send for free or at another currency's price.
+    if (!rate) return { ok: false, reason: 'NO_RATE', required: 0, availableBalance: 0 };
+    const unitPrice = rate.price;
     const totalCost = Number((unitPrice * quantity).toFixed(4));
+    const rateSnapshot = {
+      platformFee: rate.margin ?? unitPrice,
+      metaCostInfo: rate.metaCost,
+      platformFeeOnly: rate.platformFeeOnly,
+      countryCode: rate.countryCode,
+      rateSource: rate.source,
+      rateVersionId: rate.versionId,
+      currency: 'INR',
+    } as unknown as Prisma.InputJsonValue;
 
     if (totalCost <= 0 && !input.idempotencyKey) {
       const cust = await prisma.customer.findFirst({
@@ -1209,6 +1350,7 @@ export class WalletService {
             balanceAfter: walletBalance.toFixed(4),
             status: 'Held',
             gatewayReference: `${chargeKey}:hold`,
+            rateSnapshot,
             note: input.note ?? `Held for ${input.category} WhatsApp message`,
           },
         });
@@ -1218,6 +1360,8 @@ export class WalletService {
             messageId: input.messageId,
             chargeKey,
             amount: totalCost.toFixed(4),
+            countryCode: rate.countryCode,
+            rateSnapshot,
             expiresAt: new Date(Date.now() + this.env.WALLET_HOLD_EXPIRY_DAYS * 86_400_000),
           },
         });
@@ -1257,6 +1401,7 @@ export class WalletService {
           ...(chargeKey ? { gatewayReference: chargeKey } : {}),
           messageId: input.messageId ?? null,
           usageReference: input.usageReference ?? null,
+          rateSnapshot,
           note: input.note ?? `${input.category} WhatsApp message deduction`,
         },
       });
@@ -1623,6 +1768,7 @@ export class WalletService {
         balanceAfter: nextBalance.toFixed(4),
         status: 'Success',
         gatewayReference: hold.chargeKey,
+        rateSnapshot: (hold.rateSnapshot ?? held?.rateSnapshot ?? undefined) as Prisma.InputJsonValue | undefined,
         note: `Delivered WhatsApp message (${hold.messageId})`,
       },
     });

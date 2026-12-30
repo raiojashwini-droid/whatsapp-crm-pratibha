@@ -140,6 +140,18 @@ function createWalletHarness(envOverride = testEnv) {
     rechargeOrder: fakeRechargeOrders(),
     paymentFollowUp: fakeFollowUps(),
     walletTransaction: {
+      groupBy: async ({ by, where }: { by: string[]; where: { customerId?: string } }) => {
+        const groups = new Map<string, Record<string, unknown> & { _sum: { amount: number; quantity: number }; _count: { _all: number } }>();
+        for (const t of txs.filter((t) => !where.customerId || t.customerId === where.customerId)) {
+          const keys = Object.fromEntries(by.map((k) => [k, t[k as keyof typeof t] ?? null]));
+          const group = groups.get(JSON.stringify(keys)) ?? { ...keys, _sum: { amount: 0, quantity: 0 }, _count: { _all: 0 } };
+          group._sum.amount += Number(t.amount ?? 0);
+          group._sum.quantity += Number(t.quantity ?? 1);
+          group._count._all += 1;
+          groups.set(JSON.stringify(keys), group);
+        }
+        return [...groups.values()];
+      },
       findMany: async ({
         where = {},
         skip = 0,

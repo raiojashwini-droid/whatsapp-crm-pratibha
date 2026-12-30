@@ -1,6 +1,11 @@
 import type { PrismaClient } from '@prisma/client';
+// Blocking is off by default (WL-4); these tests cover it switched on.
+vi.hoisted(() => {
+  process.env.SUBSCRIPTION_ENFORCEMENT_ENABLED = 'true';
+});
+
 import request from 'supertest';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/app';
 import { ACTIVE_ROLES, DASHBOARD_TIERS } from '../../src/common/constants/roles';
 import { signAccessToken } from '../../src/common/utils/jwt';

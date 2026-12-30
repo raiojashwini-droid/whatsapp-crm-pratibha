@@ -1,5 +1,4 @@
 import { z } from 'zod';
-import { pricingCategoryEnum } from '../wallet/wallet.dto';
 
 export const adjustBillingDtoSchema = z
   .object({
@@ -24,13 +23,4 @@ export const resolveFollowUpDtoSchema = z
 
 export type ResolveFollowUpDto = z.infer<typeof resolveFollowUpDtoSchema>;
 
-export const updatePricingDtoSchema = z
-  .object({
-    category: pricingCategoryEnum,
-    unitPrice: z.coerce.number().min(0).max(1000),
-    description: z.string().trim().min(2).max(255).optional(),
-  })
-  .strict();
-
 export type AdjustBillingDto = z.infer<typeof adjustBillingDtoSchema>;
-export type UpdatePricingDto = z.infer<typeof updatePricingDtoSchema>;

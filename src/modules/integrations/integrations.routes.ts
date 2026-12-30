@@ -40,6 +40,7 @@ import {
   upsertLeadSourceDtoSchema,
   upsertMetaAdsDtoSchema,
 } from './integrations.service';
+import { createAdCampaignDtoSchema } from './adCreate';
 
 const uuidParamsSchema = z.object({ id: z.string().uuid() });
 const sourceKeyParamsSchema = z.object({ sourceKey: z.string().trim().min(2).max(64) });
@@ -238,6 +239,17 @@ export function createMetaAdsRouter(options: CreateIntegrationsRouterOptions = {
     const id = z.string().uuid().parse(req.params.id);
     const dto = confirmAdActionDtoSchema.parse(req.body);
     sendSuccess(res, await service.confirmAdAction(id, dto, getActor(req)));
+  }));
+  router.get('/campaign-creation', asyncHandler(async (req, res) => {
+    sendSuccess(res, await service.getAdCreateOptions(getActor(req)));
+  }));
+  router.post('/campaign-creation', asyncHandler(async (req, res) => {
+    const dto = createAdCampaignDtoSchema.parse(req.body);
+    sendSuccess(res, await service.createAdCampaign(dto, getActor(req)), 201);
+  }));
+  router.post('/campaign-creation/:id/resolve', asyncHandler(async (req, res) => {
+    const id = z.string().uuid().parse(req.params.id);
+    sendSuccess(res, await service.resolveAdCampaignCreation(id, getActor(req)));
   }));
   router.get('/conversion-events', asyncHandler(async (req, res) => {
     sendSuccess(res, await service.listConversionEvents(getActor(req)));
