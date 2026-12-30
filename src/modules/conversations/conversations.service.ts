@@ -835,6 +835,7 @@ export class ConversationsService {
           status: 'queued',
           errorReason: null,
           externalMessageId: null,
+          chargeAttempt: { increment: 1 },
           ...(link
             ? {
                 metadata: {

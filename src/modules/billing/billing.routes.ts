@@ -32,6 +32,7 @@ export function createBillingRouter(options: CreateBillingRouterOptions = {}): R
   router.use(authenticate, requireRoles(ACTIVE_ROLES.SUPER_ADMIN));
 
   router.get('/overview', asyncHandler(controller.overview));
+  router.get('/reports', asyncHandler(controller.reports));
   router.post('/adjust', asyncHandler(controller.adjust));
   router.get('/rate-card', asyncHandler(rates.overview));
   router.post('/rate-card', asyncHandler(rates.publish));

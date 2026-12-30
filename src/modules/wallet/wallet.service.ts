@@ -28,6 +28,7 @@ import { currencySymbol, formatMoney } from '../../common/constants/currency';
 import { queueWhatsAppAlert } from '../notifications/whatsappAlerts';
 import { quoteRecharge, readGstSettings } from '../invoices/gst';
 import { TaxDocumentService } from '../invoices/taxDocument.service';
+import { SubscriptionBillingService } from '../subscriptions/subscriptionBilling.service';
 
 /** A gateway payment result. Razorpay webhooks name no workspace: the order does. */
 export type GatewayPayment = Omit<WalletWebhookDto, 'customerId'> & { customerId?: string };
@@ -72,6 +73,8 @@ export interface DeductForMessageInput {
   messageId?: string;
   /** What a non-message debit is for, e.g. `google_search:<id>`. */
   usageReference?: string;
+  recipientPhone?: string | null;
+  countryCode?: string | null;
 }
 
 export type DeductForMessageResult =
@@ -117,9 +120,9 @@ export interface RefundLatestMessageChargeInput {
   note: string;
 }
 
-/** Charge key of a WhatsApp message. Later charges of the same message add :r1, :r2, ... */
-export function messageChargeKey(messageId: string): string {
-  return `wa_msg_${messageId}`;
+/** Charge key of a WhatsApp message. Manual retries increment chargeAttempt; BullMQ retries reuse the same key. */
+export function messageChargeKey(messageId: string, chargeAttempt = 1): string {
+  return chargeAttempt > 1 ? `wa_msg_${messageId}:attempt_${chargeAttempt}` : `wa_msg_${messageId}`;
 }
 
 const MAX_CHARGES_PER_KEY = 1000;
@@ -567,10 +570,10 @@ export class WalletService {
       throw new ForbiddenError('Workspace is not active for wallet recharge');
     }
 
-    const walletCurrency = customer.currency ?? 'INR';
+    const walletCurrency = (customer.currency ?? 'INR').toUpperCase();
     const currency = (dto.currency ?? walletCurrency).toUpperCase();
-    if (currency !== walletCurrency) {
-      throw new BadRequestError(`This wallet can only be recharged in ${walletCurrency}`);
+    if (currency !== 'INR' || walletCurrency !== 'INR') {
+      throw new BadRequestError('New wallet recharges are supported in INR only');
     }
     // Gateways charge whole paise, so a recharge amount cannot carry a fraction of one.
     const paise = toPaise(dto.amount);
@@ -931,6 +934,18 @@ export class WalletService {
       });
 
     if (!owner) {
+      if (typeof prisma.subscriptionPayment?.findUnique === 'function') {
+        const subResult = await new SubscriptionBillingService(this.getPrisma, this.env).processWebhook({
+          orderId: dto.orderId,
+          gatewayReference: dto.gatewayReference,
+          status: success ? 'Success' : 'Failed',
+          amount: dto.amount,
+          currency: dto.currency,
+        });
+        if (subResult) {
+          return { ...subResult, transaction: null };
+        }
+      }
       return success ? followUp(prisma, 'UnknownOrder') : ignored;
     }
 
@@ -1154,15 +1169,32 @@ export class WalletService {
     const prisma = this.getPrisma();
     const quantity = Math.max(1, input.quantity ?? 1);
 
+    const walletCurrency = await currencyOf(prisma, input.customerId);
+    if (walletCurrency.toUpperCase() !== 'INR') {
+      return { ok: false, reason: 'NO_RATE', required: 0, availableBalance: 0 };
+    }
+
     const rate = await resolveRate(prisma, {
       category: input.category,
       customerId: input.customerId,
+      currency: 'INR',
+      countryCode: input.countryCode,
+      recipientPhone: input.recipientPhone,
     });
 
     // No rate in this currency: refuse, rather than send for free or at another currency's price.
     if (!rate) return { ok: false, reason: 'NO_RATE', required: 0, availableBalance: 0 };
     const unitPrice = rate.price;
     const totalCost = Number((unitPrice * quantity).toFixed(4));
+    const rateSnapshot = {
+      platformFee: rate.margin ?? unitPrice,
+      metaCostInfo: rate.metaCost,
+      platformFeeOnly: rate.platformFeeOnly,
+      countryCode: rate.countryCode,
+      rateSource: rate.source,
+      rateVersionId: rate.versionId,
+      currency: 'INR',
+    } as unknown as Prisma.InputJsonValue;
 
     if (totalCost <= 0 && !input.idempotencyKey) {
       const cust = await prisma.customer.findFirst({
@@ -1318,6 +1350,7 @@ export class WalletService {
             balanceAfter: walletBalance.toFixed(4),
             status: 'Held',
             gatewayReference: `${chargeKey}:hold`,
+            rateSnapshot,
             note: input.note ?? `Held for ${input.category} WhatsApp message`,
           },
         });
@@ -1327,6 +1360,8 @@ export class WalletService {
             messageId: input.messageId,
             chargeKey,
             amount: totalCost.toFixed(4),
+            countryCode: rate.countryCode,
+            rateSnapshot,
             expiresAt: new Date(Date.now() + this.env.WALLET_HOLD_EXPIRY_DAYS * 86_400_000),
           },
         });
@@ -1366,6 +1401,7 @@ export class WalletService {
           ...(chargeKey ? { gatewayReference: chargeKey } : {}),
           messageId: input.messageId ?? null,
           usageReference: input.usageReference ?? null,
+          rateSnapshot,
           note: input.note ?? `${input.category} WhatsApp message deduction`,
         },
       });
@@ -1732,6 +1768,7 @@ export class WalletService {
         balanceAfter: nextBalance.toFixed(4),
         status: 'Success',
         gatewayReference: hold.chargeKey,
+        rateSnapshot: (hold.rateSnapshot ?? held?.rateSnapshot ?? undefined) as Prisma.InputJsonValue | undefined,
         note: `Delivered WhatsApp message (${hold.messageId})`,
       },
     });

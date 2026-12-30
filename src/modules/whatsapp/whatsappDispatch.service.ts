@@ -270,13 +270,16 @@ export class WhatsAppDispatchService {
         template?.category ??
         campaign.pricingCategory ??
         (msg.messageType === 'template' ? 'Utility' : 'Service');
+      const msgChargeAttempt = (msg as { chargeAttempt?: number }).chargeAttempt ?? 1;
+      const attemptKey = messageChargeKey(msg.id, msgChargeAttempt);
       const deduction = await this.walletService.deductForMessage({
         customerId: msg.customerId,
         category: pricingCategory,
         quantity: 1,
-        idempotencyKey: messageChargeKey(msg.id),
+        idempotencyKey: attemptKey,
         messageId: msg.id,
         campaignId: campaign.campaignId ?? null,
+        recipientPhone: msg.conversation.externalContactId,
         note: `Outbound WhatsApp message (${msg.id})`,
       });
 
@@ -291,7 +294,7 @@ export class WhatsAppDispatchService {
         );
         return;
       }
-      const chargeKey = deduction.chargeKey ?? messageChargeKey(msg.id);
+      const chargeKey = deduction.chargeKey ?? attemptKey;
 
       try {
         const msgType = template
@@ -533,8 +536,9 @@ export class WhatsAppDispatchService {
       category,
       quantity: 1,
       campaignId: params.campaignId ?? null,
-      idempotencyKey: messageChargeKey(msgRecord.id),
+      idempotencyKey: messageChargeKey(msgRecord.id, 1),
       messageId: msgRecord.id,
+      recipientPhone: normalizedPhone,
       note: params.note ?? `WhatsApp ${params.type} message to ${normalizedPhone}`,
     });
 

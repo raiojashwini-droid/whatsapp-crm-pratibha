@@ -283,4 +283,194 @@ export class BillingService {
       return { id, status: 'Resolved' as const };
     });
   }
+
+  /**
+   * Super Admin financial breakdown separating:
+   * - Subscription revenue (Approved SubscriptionPayment)
+   * - Wallet recharges (client liability/funds received, not platform revenue)
+   * - Platform fee revenue (deducted per message)
+   * - Refunds & released holds
+   * - Category-wise, country-wise, and business-wise breakdowns
+   */
+  async getReports(query: { startDate?: string; endDate?: string; customerId?: string } = {}) {
+    const prisma = this.getPrisma();
+    const createdAtFilter: { gte?: Date; lte?: Date } = {};
+    if (query.startDate) createdAtFilter.gte = new Date(`${query.startDate}T00:00:00.000Z`);
+    if (query.endDate) createdAtFilter.lte = new Date(`${query.endDate}T23:59:59.999Z`);
+    const hasDate = Object.keys(createdAtFilter).length > 0;
+
+    const txWhere = {
+      ...(query.customerId ? { customerId: query.customerId } : {}),
+      ...(hasDate ? { createdAt: createdAtFilter } : {}),
+    };
+    const subWhere = {
+      status: 'Approved' as const,
+      ...(query.customerId ? { customerId: query.customerId } : {}),
+      ...(hasDate ? { createdAt: createdAtFilter } : {}),
+    };
+
+    const [customers, transactions, subscriptionPayments, releasedHolds, failedRecharges] =
+      await Promise.all([
+        prisma.customer.findMany({
+          where: { deletedAt: null, ...(query.customerId ? { id: query.customerId } : {}) },
+          select: { id: true, companyName: true, currency: true, walletBalance: true, reservedBalance: true },
+        }),
+        prisma.walletTransaction.findMany({
+          where: txWhere,
+          orderBy: { createdAt: 'desc' },
+          take: 2000,
+          select: {
+            id: true,
+            customerId: true,
+            type: true,
+            entryType: true,
+            category: true,
+            quantity: true,
+            amount: true,
+            status: true,
+            messageId: true,
+            rateSnapshot: true,
+            createdAt: true,
+          },
+        }),
+        prisma.subscriptionPayment.findMany({
+          where: subWhere,
+          select: { id: true, customerId: true, netAmount: true, currency: true, months: true, paymentMode: true },
+        }),
+        prisma.messageHold.findMany({
+          where: {
+            status: 'Released',
+            ...(query.customerId ? { customerId: query.customerId } : {}),
+            ...(hasDate ? { updatedAt: createdAtFilter } : {}),
+          },
+          select: { customerId: true, amount: true, countryCode: true, releaseReason: true },
+        }),
+        prisma.rechargeOrder.findMany({
+          where: {
+            ...(query.customerId ? { customerId: query.customerId } : {}),
+            ...(hasDate ? { createdAt: createdAtFilter } : {}),
+          },
+          select: { customerId: true, orderReference: true, amount: true, currency: true, status: true, failedAttempts: true },
+        }),
+      ]);
+
+    const customerNameMap = new Map(customers.map((c) => [c.id, c.companyName]));
+    const round4 = (n: number) => Number(n.toFixed(4));
+
+    let subscriptionRevenue = 0;
+    let walletRecharges = 0;
+    let platformFeeRevenue = 0;
+    let informationalMetaCost = 0;
+    let refundsTotal = 0;
+    let releasedHoldsTotal = 0;
+
+    const categoryEarnings = new Map<string, { quantity: number; platformFee: number }>();
+    const countryEarnings = new Map<string, { quantity: number; platformFee: number }>();
+    const businessMap = new Map<
+      string,
+      {
+        customerId: string;
+        companyName: string;
+        walletBalance: number;
+        subscriptionRevenue: number;
+        walletRecharges: number;
+        platformFeeRevenue: number;
+        refunds: number;
+        releasedHolds: number;
+        billedMessages: number;
+      }
+    >();
+
+    for (const c of customers) {
+      businessMap.set(c.id, {
+        customerId: c.id,
+        companyName: c.companyName,
+        walletBalance: Number(c.walletBalance),
+        subscriptionRevenue: 0,
+        walletRecharges: 0,
+        platformFeeRevenue: 0,
+        refunds: 0,
+        releasedHolds: 0,
+        billedMessages: 0,
+      });
+    }
+
+    for (const sub of subscriptionPayments) {
+      const amt = Number(sub.netAmount);
+      subscriptionRevenue = round4(subscriptionRevenue + amt);
+      const b = businessMap.get(sub.customerId);
+      if (b) b.subscriptionRevenue = round4(b.subscriptionRevenue + amt);
+    }
+
+    for (const hold of releasedHolds) {
+      const amt = Number(hold.amount);
+      releasedHoldsTotal = round4(releasedHoldsTotal + amt);
+      const b = businessMap.get(hold.customerId);
+      if (b) b.releasedHolds = round4(b.releasedHolds + amt);
+    }
+
+    for (const tx of transactions) {
+      if (tx.status !== 'Success') continue;
+      const amt = Number(tx.amount);
+      const qty = tx.quantity ?? 1;
+      const snap = (tx.rateSnapshot as { platformFee?: number; metaCostInfo?: number; countryCode?: string } | null) ?? null;
+      const b = businessMap.get(tx.customerId);
+
+      if (tx.type === 'Recharge') {
+        walletRecharges = round4(walletRecharges + amt);
+        if (b) b.walletRecharges = round4(b.walletRecharges + amt);
+      } else if (tx.type === 'Credit' || tx.entryType === 'Refund') {
+        refundsTotal = round4(refundsTotal + amt);
+        if (b) b.refunds = round4(b.refunds + amt);
+      } else if (tx.type === 'Deduction' || tx.type === 'Debit') {
+        const fee = typeof snap?.platformFee === 'number' ? round4(snap.platformFee * qty) : amt;
+        const metaInfo = typeof snap?.metaCostInfo === 'number' ? round4(snap.metaCostInfo * qty) : 0;
+        platformFeeRevenue = round4(platformFeeRevenue + fee);
+        informationalMetaCost = round4(informationalMetaCost + metaInfo);
+        if (b) {
+          b.platformFeeRevenue = round4(b.platformFeeRevenue + fee);
+          b.billedMessages += qty;
+        }
+        const cat = tx.category ?? 'Other';
+        const catEntry = categoryEarnings.get(cat) ?? { quantity: 0, platformFee: 0 };
+        categoryEarnings.set(cat, {
+          quantity: catEntry.quantity + qty,
+          platformFee: round4(catEntry.platformFee + fee),
+        });
+        const cc = snap?.countryCode ?? 'GLOBAL';
+        const ccEntry = countryEarnings.get(cc) ?? { quantity: 0, platformFee: 0 };
+        countryEarnings.set(cc, {
+          quantity: ccEntry.quantity + qty,
+          platformFee: round4(ccEntry.platformFee + fee),
+        });
+      }
+    }
+
+    const failedPaymentReports = failedRecharges
+      .filter((r) => Array.isArray(r.failedAttempts) && r.failedAttempts.length > 0)
+      .map((r) => ({
+        customerId: r.customerId,
+        companyName: customerNameMap.get(r.customerId) ?? 'Unknown',
+        orderReference: r.orderReference,
+        amount: Number(r.amount),
+        currency: r.currency,
+        status: r.status,
+        failedAttempts: r.failedAttempts,
+      }));
+
+    return {
+      summary: {
+        subscriptionRevenue,
+        walletRechargesLiability: walletRecharges,
+        platformFeeRevenue,
+        refundsTotal,
+        releasedHoldsTotal,
+        informationalMetaCost,
+      },
+      byCategory: Array.from(categoryEarnings.entries()).map(([category, v]) => ({ category, ...v })),
+      byCountry: Array.from(countryEarnings.entries()).map(([countryCode, v]) => ({ countryCode, ...v })),
+      byBusiness: Array.from(businessMap.values()),
+      failedPaymentReports,
+    };
+  }
 }

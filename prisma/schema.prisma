@@ -257,6 +257,17 @@ enum WalletTransactionStatus {
   Released
 }
 
+enum SubscriptionPaymentStatus {
+  Pending
+  Approved
+  Rejected
+}
+
+enum SubscriptionPaymentMode {
+  Online
+  Offline
+}
+
 // ============================================================================
 // CORE TENANCY, RBAC, AUTH & AUDIT
 // ============================================================================
@@ -299,6 +310,7 @@ model Customer {
   subscriptionStatus            SubscriptionStatus?
   subscriptionReminderSentAt    DateTime?
   subscriptionExpiredNotifiedAt DateTime?
+  customSubscriptionPrices      Json? // per-business monthly price overrides by currency e.g. {"INR": 1499}
   createdAt             DateTime       @default(now())
   updatedAt             DateTime       @updatedAt
   deletedAt             DateTime?
@@ -721,6 +733,7 @@ model Message {
   providerTimestamp DateTime?
   status            MessageStatus     @default(queued)
   errorReason       String?           @db.VarChar(255)
+  chargeAttempt     Int               @default(1)
   isInternalNote    Boolean           @default(false)
   createdAt         DateTime          @default(now())
   updatedAt         DateTime          @updatedAt
@@ -1051,10 +1064,13 @@ model PaymentReminderRule {
 model RateCardVersion {
   id              String          @id @default(uuid()) @db.Uuid
   currency        String          @default("INR") @db.VarChar(3)
+  countryCode     String?         @db.VarChar(4) // null = global/default fallback; ISO-2 e.g. IN, US
   category        PricingCategory
   customerId      String?         @db.Uuid // null = standard rate
-  metaCost        Decimal?        @db.Decimal(10, 4) // null on a custom rate = the standard cost
+  metaCost        Decimal?        @db.Decimal(10, 4) // informational when platformFeeOnly=true
   margin          Decimal?        @db.Decimal(10, 4)
+  platformFeeOnly Boolean         @default(false) // false preserves legacy metaCost+margin; true charges margin only
+  isActive        Boolean         @default(true)
   useStandard     Boolean         @default(false) // ends a custom rate
   effectiveFrom   DateTime
   createdByUserId String?         @db.Uuid
@@ -1063,7 +1079,7 @@ model RateCardVersion {
 
   customer Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
 
-  @@index([category, currency, customerId, effectiveFrom])
+  @@index([category, currency, countryCode, customerId, effectiveFrom])
 }
 
 model Coupon {
@@ -1083,25 +1099,38 @@ model Coupon {
 
 /// A subscription payment received outside the platform and recorded by the Super Admin.
 model SubscriptionPayment {
-  id               String   @id @default(uuid()) @db.Uuid
-  customerId       String   @db.Uuid
+  id               String                    @id @default(uuid()) @db.Uuid
+  customerId       String                    @db.Uuid
   months           Int
-  currency         String   @db.VarChar(3)
-  unitPrice        Decimal  @db.Decimal(12, 2)
-  grossAmount      Decimal  @db.Decimal(12, 2)
-  discountAmount   Decimal  @db.Decimal(12, 2)
-  netAmount        Decimal  @db.Decimal(12, 2)
-  couponId         String?  @db.Uuid
-  couponCode       String?  @db.VarChar(32)
-  method           String   @db.VarChar(64)
-  reference        String   @db.VarChar(128)
-  recordedByUserId String?  @db.Uuid
-  createdAt        DateTime @default(now())
+  currency         String                    @db.VarChar(3)
+  unitPrice        Decimal                   @db.Decimal(12, 2)
+  grossAmount      Decimal                   @db.Decimal(12, 2)
+  discountAmount   Decimal                   @db.Decimal(12, 2)
+  netAmount        Decimal                   @db.Decimal(12, 2)
+  couponId         String?                   @db.Uuid
+  couponCode       String?                   @db.VarChar(32)
+  method           String                    @db.VarChar(64)
+  reference        String                    @db.VarChar(128)
+  status           SubscriptionPaymentStatus @default(Approved)
+  paymentMode      SubscriptionPaymentMode   @default(Offline)
+  planTier         PlanTier?
+  orderReference   String?                   @unique @db.VarChar(191)
+  gatewayPaymentId String?                   @db.VarChar(191)
+  failedAttempts   Json                      @default("[]")
+  proofUrl         String?                   @db.VarChar(512)
+  proofNote        String?                   @db.VarChar(500)
+  reviewedByUserId String?                   @db.Uuid
+  reviewedAt       DateTime?
+  rejectionReason  String?                   @db.VarChar(500)
+  recordedByUserId String?                   @db.Uuid
+  createdAt        DateTime                  @default(now())
+  updatedAt        DateTime                  @updatedAt
 
   customer Customer @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   coupon   Coupon?  @relation(fields: [couponId], references: [id], onDelete: Restrict, onUpdate: Cascade)
 
   @@unique([customerId, reference])
+  @@index([customerId, status, createdAt])
 }
 
 model MessagePricing {
@@ -1155,6 +1184,7 @@ model WalletTransaction {
   /// What a debit, hold or release is for: a message, or another usage record.
   messageId        String?                 @db.Uuid
   usageReference   String?                 @db.VarChar(191)
+  rateSnapshot     Json?
 
   customer  Customer        @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   actorUser User?           @relation("WalletActorUser", fields: [actorUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
@@ -1794,6 +1824,8 @@ model MessageHold {
   status        MessageHoldStatus @default(Held)
   metaBillable  Boolean?
   releaseReason String?           @db.VarChar(64)
+  countryCode   String?           @db.VarChar(4)
+  rateSnapshot  Json?
   expiresAt     DateTime
   createdAt     DateTime          @default(now())
   updatedAt     DateTime          @updatedAt

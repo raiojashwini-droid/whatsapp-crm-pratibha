@@ -28,6 +28,17 @@ export class BillingController {
     sendSuccess(res, data);
   };
 
+  reports = async (req: Request, res: Response): Promise<void> => {
+    const query = z
+      .object({
+        startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        customerId: z.string().uuid().optional(),
+      })
+      .parse(req.query);
+    sendSuccess(res, await this.billingService.getReports(query));
+  };
+
   adjust = async (req: Request, res: Response): Promise<void> => {
     const actor = getBillingActor(req);
     const dto = adjustBillingDtoSchema.parse(req.body);

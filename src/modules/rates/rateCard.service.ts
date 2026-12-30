@@ -3,6 +3,7 @@ import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import type { BillingActorContext } from '../billing/billing.service';
+import { normalizeCountryCode } from '../../common/utils/phoneCountry';
 import { DEFAULT_MARGINS_INR, resolveRate } from './rateCard';
 
 export const RATE_CATEGORIES: PricingCategory[] = [
@@ -17,9 +18,12 @@ export const RATE_CATEGORIES: PricingCategory[] = [
 export interface PublishRateInput {
   category: PricingCategory;
   currency: string;
+  countryCode?: string | null;
   customerId?: string | null;
   metaCost?: number | null;
   margin?: number | null;
+  platformFeeOnly?: boolean;
+  isActive?: boolean;
   /** Ends a custom rate: the client goes back to the standard one. */
   useStandard?: boolean;
   /** YYYY-MM-DD, starting at midnight India time. Empty means now, for a first rate only. */
@@ -43,37 +47,59 @@ export class RateCardService {
     return dateStartIst(date) >= earliest ? date : dateIst(new Date(earliest.getTime() + DAY_MS));
   }
 
-  async overview(currency: string, customerId: string | null, now = new Date()) {
+  async overview(
+    currency: string,
+    customerId: string | null,
+    now = new Date(),
+    countryCode: string | null = null
+  ) {
     const prisma = this.getPrisma();
+    const normalizedCountry = normalizeCountryCode(countryCode);
     const current = await Promise.all(
       RATE_CATEGORIES.map(async (category) => {
-        const rate = await resolveRate(prisma, { category, currency, customerId, at: now });
+        const rate = await resolveRate(prisma, {
+          category,
+          currency,
+          customerId,
+          countryCode: normalizedCountry,
+          at: now,
+        });
         return {
           category,
           price: rate?.price ?? null,
           source: rate?.source ?? null,
           metaCost: rate?.metaCost ?? null,
           margin: rate?.margin ?? null,
+          platformFeeOnly: rate?.platformFeeOnly ?? false,
+          countryCode: rate?.countryCode ?? normalizedCountry,
           defaultMargin: currency === 'INR' ? DEFAULT_MARGINS_INR[category] ?? 0 : 0,
         };
       })
     );
     const versions = await prisma.rateCardVersion.findMany({
-      where: { currency, customerId },
+      where: {
+        currency,
+        customerId,
+        ...(normalizedCountry ? { countryCode: normalizedCountry } : {}),
+      },
       orderBy: [{ effectiveFrom: 'desc' }, { createdAt: 'desc' }],
       take: 200,
     });
     return {
       currency,
       customerId,
+      countryCode: normalizedCountry,
       noticeDays: this.env.RATE_CARD_NOTICE_DAYS,
       earliestEffectiveDate: this.earliestDate(now),
       current,
       versions: versions.map((v) => ({
         id: v.id,
         category: v.category,
+        countryCode: v.countryCode ?? null,
         metaCost: v.metaCost === null ? null : Number(v.metaCost),
         margin: v.margin === null ? null : Number(v.margin),
+        platformFeeOnly: v.platformFeeOnly,
+        isActive: v.isActive,
         useStandard: v.useStandard,
         effectiveFrom: v.effectiveFrom,
         createdAt: v.createdAt,
@@ -87,14 +113,19 @@ export class RateCardService {
     const prisma = this.getPrisma();
     const { category, currency } = input;
     const customerId = input.customerId ?? null;
+    const countryCode = normalizeCountryCode(input.countryCode);
+    const platformFeeOnly = input.platformFeeOnly ?? true;
+    const isActive = input.isActive ?? true;
     const useStandard = Boolean(input.useStandard);
 
     if (category === 'AI_Chat') throw new BadRequestError('AI usage is free and has no rate.');
     if (useStandard && !customerId) {
       throw new BadRequestError('Only a custom client rate can go back to the standard rate.');
     }
-    if (!useStandard && input.margin == null) throw new BadRequestError('Enter the margin.');
-    if (!useStandard && !customerId && input.metaCost == null) {
+    if (!useStandard && input.margin == null) {
+      throw new BadRequestError('Enter the platform fee.');
+    }
+    if (!useStandard && !platformFeeOnly && !customerId && input.metaCost == null) {
       throw new BadRequestError('Enter the Meta cost.');
     }
     if (customerId) {
@@ -106,9 +137,9 @@ export class RateCardService {
       if (customer.currency !== currency) {
         throw new BadRequestError(`This client's wallet is in ${customer.currency}.`);
       }
-      if (!useStandard && input.metaCost == null) {
+      if (!useStandard && !platformFeeOnly && input.metaCost == null) {
         const standard = await prisma.rateCardVersion.findFirst({
-          where: { category, currency, customerId: null, cancelledAt: null },
+          where: { category, currency, countryCode, customerId: null, cancelledAt: null },
         });
         if (!standard) {
           throw new BadRequestError('There is no standard rate to take the Meta cost from. Enter it.');
@@ -117,11 +148,17 @@ export class RateCardService {
     }
 
     // A price that already applies to someone changes only with notice.
-    const existing = await resolveRate(prisma, { category, currency, customerId, at: now });
+    const existing = await resolveRate(prisma, {
+      category,
+      currency,
+      customerId,
+      countryCode,
+      at: now,
+    });
     let effectiveFrom = now;
     if (input.effectiveFrom) effectiveFrom = dateStartIst(input.effectiveFrom);
     if (Number.isNaN(effectiveFrom.getTime())) throw new BadRequestError('Invalid effective date');
-    if (existing) {
+    if (existing && (!countryCode || existing.countryCode === countryCode)) {
       const earliest = this.earliestDate(now);
       if (!input.effectiveFrom || input.effectiveFrom < earliest) {
         throw new BadRequestError(
@@ -137,9 +174,12 @@ export class RateCardService {
         data: {
           category,
           currency,
+          countryCode,
           customerId,
           metaCost: useStandard ? null : input.metaCost ?? null,
           margin: useStandard ? null : input.margin ?? null,
+          platformFeeOnly,
+          isActive,
           useStandard,
           effectiveFrom,
           createdByUserId: actor.userId,
@@ -147,13 +187,16 @@ export class RateCardService {
       });
       const after = await this.prices(tx, targets, category, currency, effectiveFrom);
       await this.notify(tx, category, currency, before, after, (from, to) =>
-        `Your ${category} rate changes from ${from} to ${to} ${currency} per message on ${dateIst(effectiveFrom)}.`
+        `Your ${category} platform fee${countryCode ? ` (${countryCode})` : ''} changes from ${from} to ${to} ${currency} per message on ${dateIst(effectiveFrom)}.`
       );
       await this.audit(tx, actor, 'RATE_CARD_PUBLISH', customerId, version.id, {
         category,
         currency,
+        countryCode,
         metaCost: input.metaCost ?? null,
         margin: input.margin ?? null,
+        platformFeeOnly,
+        isActive,
         useStandard,
         effectiveFrom: effectiveFrom.toISOString(),
       });
