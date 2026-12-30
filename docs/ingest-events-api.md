@@ -61,5 +61,8 @@ event; renewal reminders follow the saved plan and need opt-in.
 - A lead is `Consent_Pending` unless the form answers a WhatsApp consent question. The question is
   recognised when its column id or name mentions WhatsApp together with "opt" or "consent", or when
   the lead source's field mapping maps it to `whatsappOptIn`.
-- A test lead (`is_test`) creates nothing; the response lists the columns received.
+- A test lead (`is_test`) creates nothing; it only marks the lead source as tested.
+- Success is `200` with `{}`, as
+  [Google's documentation](https://developers.google.com/google-ads/webhook/docs/implementation)
+  asks. Google does not retry a `4XX` and does retry a `5XX`.
 - A lead without a usable phone number is saved with an empty phone and no contact or message.

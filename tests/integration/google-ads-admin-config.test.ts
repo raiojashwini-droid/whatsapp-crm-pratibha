@@ -279,7 +279,7 @@ describe('Google Ads Lead Forms — Admin Configuration Flow', () => {
           { column_id: 'PHONE_NUMBER', string_value: '+15550002222' },
         ],
       });
-    expect(newWebhookRes.status).toBe(201);
+    expect(newWebhookRes.status).toBe(200);
     expect(prisma._state.leads.some((l) => l.name === 'Rotated Key Lead' && l.source === 'Google Ads')).toBe(true);
   });
 });

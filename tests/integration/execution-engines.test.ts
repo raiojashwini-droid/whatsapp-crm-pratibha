@@ -993,8 +993,8 @@ describe('Execution Engines Integration (WhatsApp, Wallet, OpenAI, Automations, 
           { column_id: 'EMAIL', string_value: 'vikram@example.com' },
         ],
       });
-    expect(gadsRes.status).toBe(201);
-    expect(gadsRes.body.data.source).toBe('Google Ads');
+    expect(gadsRes.status).toBe(200);
+    expect(gadsRes.body).toEqual({});
 
     const importRes = await request(app)
       .post('/api/v1/contacts/import')
