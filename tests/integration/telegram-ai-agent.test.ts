@@ -560,7 +560,7 @@ describe('Telegram Bot + F7 Sales AI Agent Integration', () => {
     expect(conv().aiPaused).toBe(false);
     expect(conv().aiFailureCount).toBe(1);
 
-    // 2. Second consecutive fallback reply -> triggers ai_unresolved handover & notifies admin once
+    // 2. Second & third consecutive fallback replies -> still in AI mode (aiFailureCount = 2, 3)
     replyText = "Sorry, I couldn't understand your message.";
     await ai.handleInboundTelegramMessage({
       customerId: CUST_1,
@@ -568,6 +568,31 @@ describe('Telegram Bot + F7 Sales AI Agent Integration', () => {
       conversationId: conv().id,
       chatId: '9100',
       bodyText: 'qwerty!!',
+      aiPaused: conv().aiPaused,
+      optedOut: false,
+    });
+    expect(conv().aiFailureCount).toBe(2);
+    expect(conv().handoverStatus).toBe('None');
+
+    await ai.handleInboundTelegramMessage({
+      customerId: CUST_1,
+      channelAccountId: CHAN_1,
+      conversationId: conv().id,
+      chatId: '9100',
+      bodyText: 'zxcvb??',
+      aiPaused: conv().aiPaused,
+      optedOut: false,
+    });
+    expect(conv().aiFailureCount).toBe(3);
+    expect(conv().handoverStatus).toBe('None');
+
+    // 4. Fourth message -> triggers ai_unresolved handover & notifies admin once without calling AI
+    await ai.handleInboundTelegramMessage({
+      customerId: CUST_1,
+      channelAccountId: CHAN_1,
+      conversationId: conv().id,
+      chatId: '9100',
+      bodyText: 'still gibberish',
       aiPaused: conv().aiPaused,
       optedOut: false,
     });

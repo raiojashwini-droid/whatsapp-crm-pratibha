@@ -256,4 +256,65 @@ describe('WhatsApp templates on Meta', () => {
       buttons: [{ type: 'QUICK_REPLY', text: 'View Details' }],
     });
   });
+
+  it('uses header.sample for header_text, sends dynamic URL button example, and enforces body variable placement & length limits on submit', async () => {
+    const s = setup(
+      {
+        id: 't-samples',
+        header: { type: 'TEXT', text: 'Hello {{1}}', sample: 'HeaderPerson' },
+        body: 'Order {{1}} is confirmed.',
+        footer: 'Thanks',
+        variables: ['ORD-99'],
+        buttons: [
+          { type: 'URL', text: 'Track Order', url: 'https://example.com/{{1}}', example: ['https://example.com/ORD-99'] },
+          { type: 'URL', text: 'Home', url: 'https://example.com', example: ['should-strip'] },
+        ],
+      },
+      [{ body: { id: 'm-samples', status: 'PENDING' } }]
+    );
+
+    await s.service.submit('t-samples', actor);
+    const comps = (s.calls[0]?.body?.components ?? []) as Array<Record<string, unknown>>;
+    expect(comps[0]).toEqual({
+      type: 'HEADER',
+      format: 'TEXT',
+      text: 'Hello {{1}}',
+      example: { header_text: ['HeaderPerson'] },
+    });
+    expect(comps[3]).toEqual({
+      type: 'BUTTONS',
+      buttons: [
+        { type: 'URL', text: 'Track Order', url: 'https://example.com/{{1}}', example: ['https://example.com/ORD-99'] },
+        { type: 'URL', text: 'Home', url: 'https://example.com' },
+      ],
+    });
+
+    // Reject missing dynamic URL button example
+    await expect(
+      setup({ buttons: [{ type: 'URL', text: 'Track', url: 'https://example.com/{{1}}' }] }, []).service.submit('t1', actor)
+    ).rejects.toThrow(/example URL/i);
+
+    // Reject body starting, ending, or having adjacent variables (except Authentication)
+    await expect(setup({ body: '{{1}} is ready.' }, []).service.submit('t1', actor)).rejects.toThrow(/cannot start/i);
+    await expect(setup({ body: 'Ready for {{1}}' }, []).service.submit('t1', actor)).rejects.toThrow(/cannot end/i);
+    await expect(setup({ body: 'Hi {{1}}{{2}}!' }, []).service.submit('t1', actor)).rejects.toThrow(/adjacent/i);
+
+    // Authentication category still works even though body starts with {{1}}
+    const authSetup = setup(
+      { category: 'Authentication', body: '{{1}} is your verification code.', footer: 'Expires in 5 minutes', buttons: [{ type: 'OTP', text: 'Copy' }] },
+      [{ body: { id: 'm-auth', status: 'PENDING' } }]
+    );
+    await expect(authSetup.service.submit('t1', actor)).resolves.toBeDefined();
+
+    // Enforce length limits: header 60, footer 60, button text 25
+    await expect(
+      setup({ header: { type: 'TEXT', text: 'a'.repeat(61) } }, []).service.submit('t1', actor)
+    ).rejects.toThrow(/60 characters/);
+    await expect(
+      setup({ footer: 'b'.repeat(61) }, []).service.submit('t1', actor)
+    ).rejects.toThrow(/60 characters/);
+    await expect(
+      setup({ buttons: [{ type: 'QUICK_REPLY', text: 'c'.repeat(26) }] }, []).service.submit('t1', actor)
+    ).rejects.toThrow(/25 characters/);
+  });
 });

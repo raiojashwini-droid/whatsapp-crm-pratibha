@@ -6,7 +6,9 @@ import { ACTIVE_ROLES, DASHBOARD_TIERS } from '../../src/common/constants/roles'
 import { signAccessToken } from '../../src/common/utils/jwt';
 import { parseEnv } from '../../src/config/env';
 import { resetInMemoryRateLimiters } from '../../src/middleware/rateLimit';
-import { AiAgentService, isExplicitHumanHandoverRequest } from '../../src/modules/ai-agent/aiAgent.service';
+import { AiAgentService, HANDOVER_LIMIT_REPLY, isExplicitHumanHandoverRequest } from '../../src/modules/ai-agent/aiAgent.service';
+import { AiProviderRegistry } from '../../src/modules/ai-agent/providers/aiProvider.registry';
+import { encryptSecret } from '../../src/common/utils/crypto';
 import {
   AI_FAILURE_THRESHOLD,
   AI_UNRESOLVED_THRESHOLD,
@@ -125,10 +127,11 @@ describe('handover service', () => {
     expect(m.notifications.some((n) => n.userId === AGENT_A1 && n.type === 'HANDOVER_ASSIGNED')).toBe(true);
   });
 
-  it(`hands over after ${AI_UNRESOLVED_THRESHOLD} unresolved AI answers (not before)`, async () => {
-    for (let i = 1; i < AI_UNRESOLVED_THRESHOLD; i += 1) {
+  it(`allows ${AI_UNRESOLVED_THRESHOLD} unresolved AI answers and hands over on the 4th`, async () => {
+    for (let i = 0; i < AI_UNRESOLVED_THRESHOLD; i += 1) {
       expect(await svc.recordAiProblem(CUST_A, CONV_A, 'unresolved')).toBeNull();
       expect(conv().handoverStatus).toBe('None');
+      expect(conv().aiFailureCount).toBe(i + 1);
     }
     const out = await svc.recordAiProblem(CUST_A, CONV_A, 'unresolved');
     expect(out?.created).toBe(true);
@@ -269,5 +272,169 @@ describe('AI stops replying after handover', () => {
     expect(isExplicitHumanHandoverRequest('What does your AI agent cost?')).toBe(false);
     expect(isExplicitHumanHandoverRequest('I work as a sales manager at Acme')).toBe(false);
     expect(isExplicitHumanHandoverRequest('Tell me about human resources software')).toBe(false);
+  });
+
+  it('WhatsApp: strips [OFF_TOPIC]/[GREETING], greets without resetting count, resets on business answer, and hands over on 4th message without calling AI', async () => {
+    const m = createMock();
+    const conv = () => m.conversations.find((c) => c.id === CONV_A)!;
+    const prisma: any = {
+      ...m.prisma,
+      aiAgentConfig: { findUnique: async () => ({ customerId: CUST_A, agentEnabled: true, selectedProvider: 'chatgpt', monthlySpendCapUsd: 50, settings: {} }) },
+      aiKnowledgeItem: { findMany: async () => [{ type: 'faq', title: 'Hours', content: 'Open 9-5' }] },
+      customer: { findFirst: async () => ({ companyName: 'Acme', industry: 'SaaS' }) },
+      message: { findMany: async () => [] },
+      aiActivityLog: { findFirst: async () => null, findMany: async () => [], create: async () => ({}) },
+    };
+    const replies = [
+      'I can only help with Acme questions. [OFF_TOPIC]',
+      'Thanks for reaching out! [GREETING]',
+      'Our hours are 9-5.',
+      'Sorry, I do not have that info. [UNRESOLVED]',
+      'I can only help with Acme questions. [OFF_TOPIC]',
+      'I can only help with Acme questions. [OFF_TOPIC]',
+    ];
+    const generateCompletion = vi.fn(async () => ({
+      reply: replies.shift()!,
+      model: 'gpt-4o-mini',
+      provider: 'chatgpt' as const,
+      promptTokens: 10,
+      completionTokens: 10,
+      estimatedCostUsd: 0.0001,
+    }));
+    const registry = new AiProviderRegistry('gpt-4o-mini');
+    registry.register({ id: 'chatgpt', generateCompletion });
+    const sendDirectMessage = vi.fn(async () => ({ ok: true, messageId: 'm-out' }));
+    const ai = new AiAgentService(() => prisma, { ...testEnv, OPENAI_API_KEY: 'sk-test-123' }, registry, { sendDirectMessage } as never);
+
+    const inbound = (bodyText: string) =>
+      ai.handleInboundWhatsAppMessage({
+        customerId: CUST_A,
+        conversationId: CONV_A,
+        fromPhone: '+15550100001',
+        bodyText,
+        aiPaused: conv().aiPaused,
+        optedOut: false,
+      } as never);
+
+    // 1. Off-topic -> count = 1, [OFF_TOPIC] stripped
+    await inbound('Who won the cricket match?');
+    expect(conv().aiFailureCount).toBe(1);
+    expect(sendDirectMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        body: expect.stringContaining('I can only help with Acme questions.'),
+      })
+    );
+    expect(sendDirectMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        body: expect.not.stringContaining('[OFF_TOPIC]'),
+      })
+    );
+
+    // 2. Greeting -> must NOT increment or reset count (stays 1)
+    await inbound('Thanks!');
+    expect(conv().aiFailureCount).toBe(1);
+    expect(sendDirectMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        body: expect.stringContaining('Thanks for reaching out!'),
+      })
+    );
+    expect(sendDirectMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        body: expect.not.stringContaining('[GREETING]'),
+      })
+    );
+
+    // 3. Answered business question -> resets count to 0
+    await inbound('What are your hours?');
+    expect(conv().aiFailureCount).toBe(0);
+
+    // 4-6. Three consecutive unresolved/off-topic replies -> count 1, 2, 3 (still in AI mode)
+    await inbound('Unknown question');
+    await inbound('Tell me a joke');
+    await inbound('2+2?');
+    expect(conv().aiFailureCount).toBe(3);
+    expect(conv().handoverStatus).toBe('None');
+    expect(generateCompletion).toHaveBeenCalledTimes(6);
+
+    // 7. 4th message -> switches to human mode WITHOUT calling AI and sends fixed notice once
+    await inbound('Another unrelated question');
+    expect(generateCompletion).toHaveBeenCalledTimes(6);
+    expect(conv()).toMatchObject({ handoverStatus: 'Pending', handoverReason: 'ai_unresolved', aiPaused: true });
+    expect(sendDirectMessage).toHaveBeenLastCalledWith(expect.objectContaining({ body: HANDOVER_LIMIT_REPLY }));
+    expect(sendDirectMessage).toHaveBeenCalledTimes(7);
+
+    // Resume AI -> count starts from 0
+    await new HandoverService(() => prisma).resumeAi(CONV_A, {
+      userId: ADMIN_A, role: ACTIVE_ROLES.CUSTOMER_ADMIN, dashboardTier: DASHBOARD_TIERS.CUSTOMER_ADMIN, tenantCustomerId: CUST_A,
+    });
+    expect(conv().aiFailureCount).toBe(0);
+  });
+
+  it('Telegram: allows 3 off-topic/unresolved replies and hands over on 4th message without calling AI', async () => {
+    const m = createMock();
+    const conv = () => m.conversations.find((c) => c.id === CONV_A)!;
+    conv().channel = 'Telegram';
+    conv().externalContactId = '998877';
+    const createdMsgs: any[] = [];
+    const prisma: any = {
+      ...m.prisma,
+      aiAgentConfig: { findUnique: async () => ({ customerId: CUST_A, agentEnabled: true, selectedProvider: 'chatgpt', monthlySpendCapUsd: 50, settings: {} }) },
+      aiKnowledgeItem: { findMany: async () => [] },
+      customer: { findFirst: async () => ({ companyName: 'Acme', industry: 'SaaS' }) },
+      channelAccount: {
+        findFirst: async () => ({ botTokenEncrypted: encryptSecret('123456:ABC-DEF', testEnv) }),
+      },
+      message: {
+        findMany: async () => [],
+        create: async ({ data }: any) => {
+          createdMsgs.push(data);
+          return { id: `tg-${createdMsgs.length}`, ...data };
+        },
+      },
+      aiActivityLog: { findFirst: async () => null, findMany: async () => [], create: async () => ({}) },
+    };
+    const generateCompletion = vi.fn(async () => ({
+      reply: 'I can only help with Acme questions. [OFF_TOPIC]',
+      model: 'gpt-4o-mini',
+      provider: 'chatgpt' as const,
+      promptTokens: 10,
+      completionTokens: 10,
+      estimatedCostUsd: 0.0001,
+    }));
+    const registry = new AiProviderRegistry('gpt-4o-mini');
+    registry.register({ id: 'chatgpt', generateCompletion });
+    const tgSend = vi.fn(async () => ({ messageId: 101 }));
+    const ai = new AiAgentService(
+      () => prisma,
+      { ...testEnv, OPENAI_API_KEY: 'sk-test-123' },
+      registry,
+      undefined,
+      { sendMessage: tgSend } as never
+    );
+
+    const inboundTg = (bodyText: string) =>
+      ai.handleInboundTelegramMessage({
+        customerId: CUST_A,
+        channelAccountId: 'chan-tg-1',
+        conversationId: CONV_A,
+        chatId: '998877',
+        bodyText,
+        aiPaused: conv().aiPaused,
+        optedOut: false,
+      });
+
+    await inboundTg('Off-topic 1');
+    await inboundTg('Off-topic 2');
+    await inboundTg('Off-topic 3');
+    expect(conv().aiFailureCount).toBe(3);
+    expect(conv().handoverStatus).toBe('None');
+    expect(generateCompletion).toHaveBeenCalledTimes(3);
+
+    // 4th message -> hands over without calling AI and sends fixed notice once
+    await inboundTg('Off-topic 4');
+    expect(generateCompletion).toHaveBeenCalledTimes(3);
+    expect(conv()).toMatchObject({ handoverStatus: 'Pending', handoverReason: 'ai_unresolved', aiPaused: true });
+    expect(tgSend).toHaveBeenCalledTimes(4);
+    expect(tgSend).toHaveBeenLastCalledWith('123456:ABC-DEF', '998877', HANDOVER_LIMIT_REPLY);
   });
 });

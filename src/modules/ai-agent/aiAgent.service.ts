@@ -31,7 +31,23 @@ import { realtimeEmitter } from '../../realtime/socket';
 import { upsertSharedLeadSafe } from '../leads/sharedLead.utils';
 import type { WhatsAppDispatchService } from '../whatsapp/whatsappDispatch.service';
 import type { InboundMessageHookPayload } from '../webhooks/webhooks.service';
-import { HandoverService } from '../handover/handover.service';
+import { AI_UNRESOLVED_THRESHOLD, HandoverService } from '../handover/handover.service';
+
+export const HANDOVER_LIMIT_REPLY =
+  'A team member will review your message and reply shortly.';
+
+export function isGreetingOrThanksMessage(userMessage: string): boolean {
+  const text = userMessage
+    .trim()
+    .toLowerCase()
+    .replace(/[!.,?~]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return false;
+  return /^(hi+|hello+|hey+|hlo|namaste|good\s+(morning|afternoon|evening|night)|thanks|thank\s+you|thx|ty|ok\s+thanks|okay\s+thanks|bye|goodbye|see\s+you|have\s+a\s+nice\s+day)(\s+(there|team|sir|madam|maam))?$/.test(
+    text
+  );
+}
 
 export function isExplicitHumanHandoverRequest(userMessage: string): boolean {
   const text = userMessage.trim();
@@ -211,7 +227,7 @@ const DEFAULT_SYSTEM_INSTRUCTIONS =
 /** Removes control markers and prompt delimiters from text written by customers or uploaded files. */
 function neutralizeUntrustedText(text: string): string {
   return String(text ?? '')
-    .replace(/\[\s*(HANDOVER_NEEDED|UNRESOLVED|LEAD_QUALIFIED)[^\]]*\]/gi, '')
+    .replace(/\[\s*(HANDOVER_NEEDED|UNRESOLVED|OFF_TOPIC|GREETING|LEAD_QUALIFIED)[^\]]*\]/gi, '')
     .replace(/<\/?\s*knowledge_base\s*>/gi, '');
 }
 
@@ -952,8 +968,8 @@ export class AiAgentService {
         '- For business-specific questions (products, services, pricing, working hours, policies, FAQs), answer directly and accurately using ONLY the Business Knowledge Base below.',
         '- NEVER invent or guess business-specific prices, discounts, policies, working hours, availability, or product/service details that are not in the Business Knowledge Base.',
         '- If a business-specific detail is missing from the Business Knowledge Base, honestly say you do not have that exact business detail yet and politely offer to connect them with a human team member if they would like (do NOT trigger handover automatically for missing info).',
-        '- Greetings, thanks, goodbyes and "what can you help with" are welcome: reply briefly and warmly and offer help with this business.',
-        '- For anything unrelated to this business (general knowledge, news, coding, maths, opinions), do NOT answer it. Politely say you can only help with questions about this business. Do not add any marker.',
+        '- Greetings, thanks, goodbyes and "what can you help with" are welcome: reply briefly and warmly and offer help with this business, and append [GREETING] at the very end.',
+        '- For anything unrelated to this business (general knowledge, news, coding, maths, opinions), do NOT answer it. Politely say you can only help with questions about this business and append [OFF_TOPIC] at the very end.',
         '- ONLY when the customer explicitly asks to speak with a human, agent, manager, or requests a callback/human assistance, confirm that a human team member will assist them and append [HANDOVER_NEEDED] at the very end.',
         '- ALSO append [HANDOVER_NEEDED] (and tell the customer a human will follow up) when the situation clearly needs a person: an angry or distressed customer, a formal complaint, a legal threat, a refund or payment dispute, or a safety/medical emergency.',
         '- If you cannot answer the customer\'s question from the Business Knowledge Base OR cannot understand an unrecognized/gibberish message, append [UNRESOLVED] at the very end. Do not append it for greetings, unrelated topics or questions you answered.',
@@ -1050,11 +1066,17 @@ export class AiAgentService {
     const cleanReply = rawReply
       .replace(/\[HANDOVER_NEEDED\]/gi, '')
       .replace(/\[UNRESOLVED\]/gi, '')
+      .replace(/\[OFF_TOPIC\]/gi, '')
+      .replace(/\[GREETING\]/gi, '')
       .replace(/\[LEAD_QUALIFIED:[^\]]*\]/gi, '')
       .trim();
 
+    const isGreetingOrThanks = /\[GREETING\]/i.test(rawReply);
+    const offTopic = /\[OFF_TOPIC\]/i.test(rawReply);
     const unresolved =
-      /\[UNRESOLVED\]/i.test(rawReply) || isUnrecognizedOrFallbackReply(cleanReply);
+      /\[UNRESOLVED\]/i.test(rawReply) ||
+      offTopic ||
+      (!isGreetingOrThanks && isUnrecognizedOrFallbackReply(cleanReply));
 
     if (
       !params.conversationId &&
@@ -1086,6 +1108,7 @@ export class AiAgentService {
       handoverNeeded,
       explicitHumanRequest,
       unresolved,
+      isGreetingOrThanks,
       qualifiedRequirement,
     };
   }
@@ -1444,18 +1467,54 @@ export class AiAgentService {
   private async trackDeliveredTurn(
     customerId: string,
     conversationId: string | undefined,
-    generated: { handoverNeeded: boolean; unresolved: boolean }
+    generated: { handoverNeeded: boolean; unresolved: boolean; isGreetingOrThanks?: boolean }
   ): Promise<void> {
     if (!conversationId || generated.handoverNeeded) return;
     const handover = new HandoverService(this.getPrisma);
     try {
       if (generated.unresolved) {
         await handover.recordAiProblem(customerId, conversationId, 'unresolved');
-      } else {
+      } else if (!generated.isGreetingOrThanks) {
         await handover.resetAiProblems(customerId, conversationId);
       }
     } catch {
       // handover tracking must never break message processing
+    }
+  }
+
+  /**
+   * When the conversation has already reached 3 consecutive unresolved/off-topic replies,
+   * the 4th customer message switches to human mode without calling the AI and sends one
+   * short fixed notice (only once, gated by requestHandover's atomic claim).
+   */
+  private async tryUnresolvedLimitHandover(
+    customerId: string,
+    conversationId: string | undefined
+  ): Promise<{ handled: boolean; shouldNotify: boolean }> {
+    if (!conversationId) return { handled: false, shouldNotify: false };
+    const prisma = this.getPrisma();
+    if (typeof prisma.conversation?.findFirst !== 'function') {
+      return { handled: false, shouldNotify: false };
+    }
+    const conv = await prisma.conversation
+      .findFirst({
+        where: { id: conversationId, customerId },
+        select: { aiFailureCount: true, handoverStatus: true },
+      })
+      .catch(() => null);
+    if (!conv || conv.handoverStatus !== 'None' || (conv.aiFailureCount ?? 0) < AI_UNRESOLVED_THRESHOLD) {
+      return { handled: false, shouldNotify: false };
+    }
+    try {
+      const outcome = await new HandoverService(this.getPrisma).requestHandover({
+        customerId,
+        conversationId,
+        reason: 'ai_unresolved',
+      });
+      return { handled: true, shouldNotify: outcome.created };
+    } catch {
+      await this.legacyPauseAi(customerId, conversationId);
+      return { handled: true, shouldNotify: false };
     }
   }
 
@@ -1501,6 +1560,26 @@ export class AiAgentService {
 
   async handleInboundWhatsAppMessage(payload: InboundMessageHookPayload): Promise<void> {
     if (payload.aiPaused || payload.optedOut) return;
+
+    const limitHandover = await this.tryUnresolvedLimitHandover(
+      payload.customerId,
+      payload.conversationId
+    );
+    if (limitHandover.handled) {
+      if (limitHandover.shouldNotify && this.whatsappDispatch) {
+        await this.whatsappDispatch
+          .sendDirectMessage({
+            customerId: payload.customerId,
+            phone: payload.fromPhone,
+            type: 'text',
+            body: HANDOVER_LIMIT_REPLY,
+            pricingCategory: 'Service',
+            note: 'AI Handover Notice',
+          })
+          .catch(() => {});
+      }
+      return;
+    }
 
     const generated = await this.generateWithHandoverTracking(
       payload.customerId,
@@ -1610,6 +1689,78 @@ export class AiAgentService {
 
   async handleInboundTelegramMessage(payload: InboundTelegramMessageHookPayload): Promise<void> {
     if (payload.aiPaused || payload.optedOut) return;
+
+    const limitHandover = await this.tryUnresolvedLimitHandover(
+      payload.customerId,
+      payload.conversationId
+    );
+    if (limitHandover.handled) {
+      if (limitHandover.shouldNotify) {
+        const prisma = this.getPrisma();
+        const account =
+          typeof (prisma as unknown as { channelAccount?: { findFirst?: unknown } }).channelAccount
+            ?.findFirst === 'function'
+            ? await prisma.channelAccount.findFirst({
+                where: {
+                  id: payload.channelAccountId,
+                  customerId: payload.customerId,
+                  channelType: 'Telegram',
+                  status: 'connected',
+                },
+                select: { botTokenEncrypted: true },
+              })
+            : null;
+        if (account?.botTokenEncrypted) {
+          try {
+            const botToken = decryptSecret(account.botTokenEncrypted, this.env);
+            const sent = await this.telegramClient.sendMessage(
+              botToken,
+              payload.chatId,
+              HANDOVER_LIMIT_REPLY
+            );
+            if (
+              typeof (prisma as unknown as { message?: { create?: unknown } }).message?.create ===
+              'function'
+            ) {
+              const now = new Date();
+              const createdMsg = await prisma.message
+                .create({
+                  data: {
+                    customerId: payload.customerId,
+                    conversationId: payload.conversationId,
+                    senderType: 'AI',
+                    origin: 'CRM_API',
+                    externalMessageId: `tg-out:${payload.channelAccountId}:${sent.messageId}`,
+                    messageType: 'text',
+                    body: HANDOVER_LIMIT_REPLY,
+                    providerTimestamp: now,
+                    status: 'sent',
+                  },
+                })
+                .catch(() => null);
+              const updatedConv = await prisma.conversation
+                .update({
+                  where: { id: payload.conversationId },
+                  data: {
+                    lastMessagePreview: HANDOVER_LIMIT_REPLY.slice(0, 255),
+                    lastMessageAt: now,
+                  },
+                })
+                .catch(() => null);
+              if (createdMsg) {
+                realtimeEmitter.emitToTenant(payload.customerId, 'conversation:message', createdMsg);
+              }
+              if (updatedConv) {
+                realtimeEmitter.emitToTenant(payload.customerId, 'conversation:updated', updatedConv);
+              }
+            }
+          } catch {
+            // best-effort notice
+          }
+        }
+      }
+      return;
+    }
 
     const generated = await this.generateWithHandoverTracking(
       payload.customerId,

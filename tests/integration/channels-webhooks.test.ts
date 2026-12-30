@@ -436,5 +436,21 @@ describe('Channels & Meta Webhooks Integration', () => {
     ]);
     expect(startRes.status).toBe(200);
     expect(mockStore.conversations[0].optedOut).toBe(false);
+
+    // Future Meta timestamp is clamped to <= receivedAt so AI reply never sorts above customer message
+    const futureSeconds = Math.floor(Date.now() / 1000) + 120;
+    const futureRes = await postWebhook([
+      {
+        id: 'wamid.future.ts',
+        from: '919988772513',
+        timestamp: String(futureSeconds),
+        type: 'text',
+        text: { body: 'Question with clock skew' },
+      },
+    ]);
+    expect(futureRes.status).toBe(200);
+    const futureMsg = mockStore.messages.find((m) => m.externalMessageId === 'wamid.future.ts');
+    expect(futureMsg).toBeDefined();
+    expect((futureMsg?.providerTimestamp as Date).getTime()).toBeLessThanOrEqual(Date.now() + 1000);
   });
 });

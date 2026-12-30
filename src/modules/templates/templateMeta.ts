@@ -31,21 +31,57 @@ export interface TemplateContent {
 interface NormalizedHeader {
   format: string;
   text: string;
+  sample?: string;
   handle?: string;
 }
 
 function normalizeHeader(header: unknown): NormalizedHeader | null {
   if (!header || typeof header !== 'object') return null;
   // The UI stores { type: 'TEXT' }, Meta sync stores { format: 'TEXT' }
-  const raw = header as { type?: unknown; format?: unknown; text?: unknown; handle?: unknown };
+  const raw = header as {
+    type?: unknown;
+    format?: unknown;
+    text?: unknown;
+    sample?: unknown;
+    handle?: unknown;
+  };
   const format = String(raw.format ?? raw.type ?? 'TEXT').toUpperCase();
   const text = typeof raw.text === 'string' ? raw.text.trim() : '';
+  const sample = typeof raw.sample === 'string' ? raw.sample.trim() : '';
   if (format === 'TEXT' && !text) return null;
-  return { format, text, ...(typeof raw.handle === 'string' && raw.handle ? { handle: raw.handle } : {}) };
+  return {
+    format,
+    text,
+    ...(sample ? { sample } : {}),
+    ...(typeof raw.handle === 'string' && raw.handle ? { handle: raw.handle } : {}),
+  };
 }
 
 function normalizeButtons(buttons: unknown): Array<Record<string, unknown>> {
   return Array.isArray(buttons) ? (buttons as Array<Record<string, unknown>>) : [];
+}
+
+function prepareMetaButtons(buttons: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  return buttons.map((btn, idx) => {
+    const type = String(btn.type ?? '').toUpperCase();
+    const text = typeof btn.text === 'string' ? btn.text.trim() : '';
+    if (text.length > 25) {
+      throw new BadRequestError(`Button ${idx + 1} text can be at most 25 characters`);
+    }
+    if (type !== 'URL') return btn;
+    const url = typeof btn.url === 'string' ? btn.url.trim() : '';
+    const hasVar = /\{\{\s*\d+\s*\}\}/.test(url);
+    if (!hasVar) {
+      const { example: _unused, ...rest } = btn;
+      return rest;
+    }
+    const rawEx = Array.isArray(btn.example) ? btn.example[0] : btn.example;
+    const ex = typeof rawEx === 'string' ? rawEx.trim() : '';
+    if (!ex) {
+      throw new BadRequestError(`Provide an example URL for dynamic URL button "${text || idx + 1}"`);
+    }
+    return { ...btn, example: [ex] };
+  });
 }
 
 function sampleValues(variables: unknown): string[] {
@@ -106,6 +142,9 @@ export function buildMetaTemplateComponents(tpl: TemplateContent): unknown[] {
     }
     components.push({ type: 'HEADER', format: header.format, example: { header_handle: [header.handle] } });
   } else if (header) {
+    if (header.text.length > 60) {
+      throw new BadRequestError('Header text can be at most 60 characters');
+    }
     const headerVars = countPlaceholders(header.text, 'Header');
     if (headerVars > 1) {
       throw new BadRequestError('Template header can contain only one variable');
@@ -114,11 +153,22 @@ export function buildMetaTemplateComponents(tpl: TemplateContent): unknown[] {
       type: 'HEADER',
       format: 'TEXT',
       text: header.text,
-      ...(headerVars === 1 ? { example: { header_text: [sampleAt(0)] } } : {}),
+      ...(headerVars === 1 ? { example: { header_text: [header.sample || sampleAt(0)] } } : {}),
     });
   }
 
   const bodyVars = countPlaceholders(tpl.body, 'Body');
+  const trimmedBody = tpl.body.trim();
+  if (/^\{\{\s*\d+\s*\}\}/.test(trimmedBody)) {
+    throw new BadRequestError('Template body cannot start with a variable');
+  }
+  if (/\{\{\s*\d+\s*\}\}$/.test(trimmedBody)) {
+    throw new BadRequestError('Template body cannot end with a variable');
+  }
+  if (/\{\{\s*\d+\s*\}\}\s*\{\{\s*\d+\s*\}\}/.test(trimmedBody)) {
+    throw new BadRequestError('Template body cannot have adjacent variables without text between them');
+  }
+
   components.push({
     type: 'BODY',
     text: tpl.body,
@@ -128,10 +178,14 @@ export function buildMetaTemplateComponents(tpl: TemplateContent): unknown[] {
   });
 
   if (tpl.footer?.trim()) {
-    components.push({ type: 'FOOTER', text: tpl.footer.trim() });
+    const footerText = tpl.footer.trim();
+    if (footerText.length > 60) {
+      throw new BadRequestError('Footer text can be at most 60 characters');
+    }
+    components.push({ type: 'FOOTER', text: footerText });
   }
 
-  const buttons = normalizeButtons(tpl.buttons);
+  const buttons = prepareMetaButtons(normalizeButtons(tpl.buttons));
   if (buttons.length > 0) {
     components.push({ type: 'BUTTONS', buttons });
   }

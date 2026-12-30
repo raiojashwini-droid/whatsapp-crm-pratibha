@@ -23,8 +23,8 @@ export const REASON_LABELS: Record<HandoverReason, string> = {
   manual: 'Handover requested by team member',
 };
 
-/** Consecutive unresolved AI answers before an automatic handover. */
-export const AI_UNRESOLVED_THRESHOLD = 2;
+/** Consecutive unresolved/off-topic AI replies before the next customer message hands over. */
+export const AI_UNRESOLVED_THRESHOLD = 3;
 /** Consecutive AI generation/delivery failures before an automatic handover. */
 export const AI_FAILURE_THRESHOLD = 2;
 /** Minutes a handover may stay unassigned before admins are reminded once. */
@@ -327,7 +327,9 @@ export class HandoverService {
     if (!before || before.handoverStatus !== 'None') return null;
     const count = (before.aiFailureCount ?? 0) + 1;
     const threshold = kind === 'unresolved' ? AI_UNRESOLVED_THRESHOLD : AI_FAILURE_THRESHOLD;
-    if (count < threshold) {
+    // Unresolved/off-topic allows 3 AI replies and hands over on the 4th customer message; failures hand over at 2.
+    const reached = kind === 'unresolved' ? count > threshold : count >= threshold;
+    if (!reached) {
       await prisma.conversation.updateMany({ where: { id: conversationId, customerId }, data: { aiFailureCount: count } });
       return null;
     }

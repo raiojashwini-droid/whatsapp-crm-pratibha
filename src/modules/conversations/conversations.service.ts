@@ -4,7 +4,7 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 import { ACTIVE_ROLES, DASHBOARD_TIERS, type ActiveRole, type DashboardTier } from '../../common/constants/roles';
 import { BadRequestError, NotFoundError, QuotaExceededError } from '../../common/errors/AppError';
 import { buildPaginationMeta, type paginationQuerySchema } from '../../common/utils/pagination';
-import { MetaGraphClient } from '../../common/services/metaGraphClient';
+import { MetaGraphClient, normalizeWhatsAppRecipient } from '../../common/services/metaGraphClient';
 import { decryptSecret } from '../../common/utils/crypto';
 import { isWhatsAppUserId } from '../../common/utils/whatsappRecipient';
 import { getPrismaClient } from '../../config/database';
@@ -428,10 +428,30 @@ export class ConversationsService {
       }
     }
 
+    const isWhatsAppPhone =
+      dto.channel === 'WhatsApp' && !isWhatsAppUserId(dto.externalContactId);
+    const normalizedDigits = isWhatsAppPhone
+      ? normalizeWhatsAppRecipient(dto.externalContactId)
+      : null;
+    const canonicalExternalContactId = isWhatsAppPhone
+      ? normalizedDigits || dto.externalContactId.trim()
+      : dto.externalContactId;
+    const candidateExternalIds = isWhatsAppPhone
+      ? Array.from(
+          new Set(
+            [
+              dto.externalContactId.trim(),
+              canonicalExternalContactId,
+              ...(normalizedDigits ? [`+${normalizedDigits}`] : []),
+            ].filter(Boolean)
+          )
+        )
+      : [dto.externalContactId];
+
     const contact = await this.ensureTenantContactForConversation(prisma, {
       customerId,
       channel: dto.channel,
-      externalContactId: dto.externalContactId,
+      externalContactId: canonicalExternalContactId,
       leadId: dto.leadId,
       assignedTo: resolvedAssignedTo,
       allowNullLeadCustomerId: actor.role === ACTIVE_ROLES.SUPER_ADMIN,
@@ -442,7 +462,7 @@ export class ConversationsService {
         customerId,
         channel: dto.channel,
         OR: [
-          { externalContactId: dto.externalContactId },
+          { externalContactId: { in: candidateExternalIds } },
           ...(dto.leadId ? [{ leadId: dto.leadId }] : []),
         ],
       },
@@ -494,7 +514,7 @@ export class ConversationsService {
           leadId: dto.leadId ?? null,
           assignedTo: resolvedAssignedTo,
           channel: dto.channel,
-          externalContactId: dto.externalContactId,
+          externalContactId: canonicalExternalContactId,
           tags: dto.tags ?? [],
         },
         include: {
@@ -508,7 +528,7 @@ export class ConversationsService {
           where: {
             customerId,
             channel: dto.channel,
-            externalContactId: dto.externalContactId,
+            externalContactId: { in: candidateExternalIds },
           },
           include: {
             lead: { select: { id: true, name: true, phone: true, stage: true } },

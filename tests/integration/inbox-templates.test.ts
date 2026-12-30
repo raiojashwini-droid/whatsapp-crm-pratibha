@@ -461,4 +461,100 @@ describe('Inbox (Conversations & Messages) & Templates Integration', () => {
     expect(createdNote).toBeDefined();
     expect(createdNote?.providerTimestamp).toBeInstanceOf(Date);
   });
+
+  it('normalizes manual WhatsApp phone numbers to digits and reuses existing + or digits-only conversations without changing Telegram/BSUID', async () => {
+    const localConvs: Array<Record<string, unknown>> = [
+      {
+        id: 'conv-digits',
+        customerId: UUID_CUST_1,
+        channelAccountId: 'chan-1',
+        leadId: null,
+        assignedTo: null,
+        channel: 'WhatsApp',
+        externalContactId: '919876543210',
+        deletedAt: null,
+      },
+      {
+        id: 'conv-plus',
+        customerId: UUID_CUST_1,
+        channelAccountId: 'chan-1',
+        leadId: null,
+        assignedTo: null,
+        channel: 'WhatsApp',
+        externalContactId: '+919811112222',
+        deletedAt: null,
+      },
+    ];
+    const svcPrisma = {
+      customer: { findFirst: async () => ({ id: UUID_CUST_1 }) },
+      channelAccount: { findFirst: async () => ({ id: 'chan-1' }) },
+      contact: { findFirst: async () => null, create: async () => ({ id: 'ct-1' }) },
+      conversation: {
+        findFirst: async ({ where }: { where: Record<string, unknown> }) => {
+          const or = (where.OR as Array<Record<string, unknown>> | undefined) ?? [];
+          return (
+            localConvs.find((c) => {
+              if (c.customerId !== where.customerId || c.channel !== where.channel) return false;
+              return or.some((cond) => {
+                const ext = cond.externalContactId as { in?: string[] } | string | undefined;
+                if (typeof ext === 'string') return c.externalContactId === ext;
+                if (ext && Array.isArray(ext.in)) return ext.in.includes(String(c.externalContactId));
+                return false;
+              });
+            }) ?? null
+          );
+        },
+        create: async ({ data }: { data: Record<string, unknown> }) => {
+          const created = { id: `conv-${localConvs.length + 1}`, ...data };
+          localConvs.push(created);
+          return created;
+        },
+      },
+    } as unknown as PrismaClient;
+
+    const svc = new ConversationsService(() => svcPrisma);
+    const adminActor = {
+      userId: UUID_ADMIN_1,
+      role: ACTIVE_ROLES.CUSTOMER_ADMIN,
+      dashboardTier: DASHBOARD_TIERS.CUSTOMER_ADMIN,
+      tenantCustomerId: UUID_CUST_1,
+    };
+
+    // 1. Existing digits-only chat is reused when opening with '+'
+    const reuseDigits = await svc.create(
+      { channel: 'WhatsApp', externalContactId: '+919876543210' },
+      adminActor
+    );
+    expect(reuseDigits.created).toBe(false);
+    expect(reuseDigits.conversation.id).toBe('conv-digits');
+
+    // 2. Existing '+' chat is reused when opening with digits-only
+    const reusePlus = await svc.create(
+      { channel: 'WhatsApp', externalContactId: '919811112222' },
+      adminActor
+    );
+    expect(reusePlus.created).toBe(false);
+    expect(reusePlus.conversation.id).toBe('conv-plus');
+
+    // 3. Brand new WhatsApp number with '+' is stored as digits-only
+    const createdWa = await svc.create(
+      { channel: 'WhatsApp', externalContactId: '+919800001111' },
+      adminActor
+    );
+    expect(createdWa.created).toBe(true);
+    expect(createdWa.conversation.externalContactId).toBe('919800001111');
+
+    // 4. Telegram & WhatsApp user ID (BSUID) remain untouched
+    const createdTg = await svc.create(
+      { channel: 'Telegram', externalContactId: '-100998877' },
+      adminActor
+    );
+    expect(createdTg.conversation.externalContactId).toBe('-100998877');
+
+    const createdBsuid = await svc.create(
+      { channel: 'WhatsApp', externalContactId: 'US.123456789' },
+      adminActor
+    );
+    expect(createdBsuid.conversation.externalContactId).toBe('US.123456789');
+  });
 });

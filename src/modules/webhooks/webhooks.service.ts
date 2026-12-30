@@ -1338,7 +1338,12 @@ export class WebhooksService {
             const normalizedUpper = bodyText.trim().toUpperCase();
             const isOptOut = OPT_OUT_KEYWORDS.has(normalizedUpper);
             const isOptIn = OPT_IN_KEYWORDS.has(normalizedUpper);
-            const now = parseMetaTimestamp(msg.timestamp) ?? new Date();
+            const receivedAt = new Date();
+            const parsedMetaTs = parseMetaTimestamp(msg.timestamp);
+            const now =
+              parsedMetaTs && parsedMetaTs.getTime() <= receivedAt.getTime()
+                ? parsedMetaTs
+                : receivedAt;
 
             const contactId = await this.resolveWhatsAppContactId(prisma, {
               customerId: channelAccount.customerId,
