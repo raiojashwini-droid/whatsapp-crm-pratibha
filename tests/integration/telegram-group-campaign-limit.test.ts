@@ -85,6 +85,12 @@ function harness(redis: TelegramRateLimitRedis, opts: { failSentUpdate?: boolean
     channelAccount: { findFirst: async () => ({ id: CHAN, botTokenEncrypted: token }) },
     message: {
       findFirst: async ({ where }: any) => messages.get(where.id) ?? null,
+      updateMany: async ({ where, data }: any) => {
+        const row: any = messages.get(where.id);
+        if (!row || Object.entries(where).some(([k, v]) => k !== 'id' && (row[k] ?? null) !== v)) return { count: 0 };
+        messages.set(where.id, { ...row, ...data });
+        return { count: 1 };
+      },
       update: async ({ where, data }: any) => {
         if (opts.failSentUpdate && data.status === 'sent') throw new Error('db down');
         const next = { ...(messages.get(where.id) ?? {}), ...data };
@@ -207,7 +213,7 @@ describe('TG-4 group limiter scope, failure handling and retry safety', () => {
     expect(retry.sent).toHaveLength(1);
   });
 
-  it('ordinary 1:1 Inbox/AI messages never touch Redis or the group limiter', async () => {
+  it('1:1 Inbox/AI messages use the per-chat limit, not the group limiter', async () => {
     const redis = memoryRedis();
     const h = harness(redis);
     const w = h.worker({ perGroupRatePerMin: 1 });
@@ -216,7 +222,6 @@ describe('TG-4 group limiter scope, failure handling and retry safety', () => {
       await w.dispatchQueuedMessage(`p${i}`);
     }
     expect(h.sent).toHaveLength(5);
-    expect(redis.calls).toBe(0);
   });
 
   it('1:1 messages still send when Redis is broken (no outage-driven drops)', async () => {

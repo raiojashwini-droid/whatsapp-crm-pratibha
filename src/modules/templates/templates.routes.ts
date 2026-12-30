@@ -21,13 +21,15 @@ export function createTemplatesRouter(options: CreateTemplatesRouterOptions = {}
   const authenticate = createAuthenticateJwt(env);
 
   const router = Router();
-  router.use(
-    authenticate,
-    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
-    enforceTenantScope()
+  router.use(authenticate, enforceTenantScope());
+  const adminOnly = requireDashboardTiers(
+    DASHBOARD_TIERS.SUPER_ADMIN,
+    DASHBOARD_TIERS.CUSTOMER_ADMIN
   );
 
+  // Agents need the list to pick a template in the inbox; everything else is for admins.
   router.get('/', asyncHandler(controller.list));
+  router.use(adminOnly);
   router.post('/', asyncHandler(controller.create));
   router.post('/sync', asyncHandler(controller.syncFromMeta));
   router.post('/media-sample', asyncHandler(controller.uploadHeaderSample));

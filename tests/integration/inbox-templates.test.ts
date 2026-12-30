@@ -307,11 +307,26 @@ describe('Inbox (Conversations & Messages) & Templates Integration', () => {
     expect(retryRes.body.data.status).toBe('queued');
   });
 
-  it('supports WhatsApp templates CRUD + submit and blocks AGENT access', async () => {
-    const agentDenied = await request(app)
+  it('lets AGENT list templates of their workspace only, and keeps every change for admins', async () => {
+    const agentList = await request(app)
       .get('/api/v1/templates')
       .set('Authorization', `Bearer ${agentToken}`);
-    expect(agentDenied.status).toBe(403);
+    expect(agentList.status).toBe(200);
+    const other = await request(app)
+      .get('/api/v1/templates?customerId=99999999-9999-4999-8999-999999999999')
+      .set('Authorization', `Bearer ${agentToken}`);
+    expect(other.status).toBe(403);
+    for (const [method, path] of [
+      ['post', '/api/v1/templates'],
+      ['post', '/api/v1/templates/sync'],
+      ['post', '/api/v1/templates/media-sample'],
+      ['patch', '/api/v1/templates/x'],
+      ['post', '/api/v1/templates/x/submit'],
+      ['delete', '/api/v1/templates/x'],
+    ] as const) {
+      const denied = await request(app)[method](path).set('Authorization', `Bearer ${agentToken}`).send({});
+      expect(denied.status, `${method} ${path}`).toBe(403);
+    }
 
     const createRes = await request(app)
       .post('/api/v1/templates')
@@ -403,5 +418,47 @@ describe('Inbox (Conversations & Messages) & Templates Integration', () => {
     expect(createdTpl?.status).toBe('Approved');
     expect(createdTpl?.title).toBe('Payment Received Receipt');
     expect(createdTpl?.body).toBe('Thank you {{1}}, payment of {{2}} received.');
+  });
+
+  it('preserves default asc/limit=20 message ordering, puts null providerTimestamp last on desc, and sets providerTimestamp on notes', async () => {
+    const findManyCalls: Array<Record<string, unknown>> = [];
+    const origFindMany = mockStore.prisma.message.findMany;
+    mockStore.prisma.message.findMany = (async (args: Record<string, unknown>) => {
+      findManyCalls.push(args);
+      return origFindMany(args as never);
+    }) as typeof mockStore.prisma.message.findMany;
+
+    const defaultRes = await request(app)
+      .get(`/api/v1/conversations/${UUID_CONV_1}/messages`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(defaultRes.status).toBe(200);
+    expect(findManyCalls[0]).toMatchObject({
+      take: 20,
+      orderBy: [
+        { providerTimestamp: { sort: 'asc', nulls: 'first' } },
+        { createdAt: 'asc' },
+      ],
+    });
+
+    const descRes = await request(app)
+      .get(`/api/v1/conversations/${UUID_CONV_1}/messages?limit=100&order=desc`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(descRes.status).toBe(200);
+    expect(findManyCalls[1]).toMatchObject({
+      take: 100,
+      orderBy: [
+        { providerTimestamp: { sort: 'desc', nulls: 'last' } },
+        { createdAt: 'desc' },
+      ],
+    });
+
+    const noteRes = await request(app)
+      .patch(`/api/v1/conversations/${UUID_CONV_1}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ notes: 'Follow up tomorrow' });
+    expect(noteRes.status).toBe(200);
+    const createdNote = mockStore.messages.find((m) => m.isInternalNote === true);
+    expect(createdNote).toBeDefined();
+    expect(createdNote?.providerTimestamp).toBeInstanceOf(Date);
   });
 });

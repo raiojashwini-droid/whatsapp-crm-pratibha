@@ -17,6 +17,7 @@ import { decryptSecret } from '../../common/utils/crypto';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
+import { createLogger } from '../../config/logger';
 import {
   assertRemoteTemplateEditable,
   buildMetaTemplateComponents,
@@ -103,6 +104,9 @@ export async function upsertMetaTemplatesForCustomer(
     const remoteStatus = (remote.status || '').toUpperCase();
     const isRemoteDeleted = remoteStatus === 'PENDING_DELETION' || remoteStatus === 'DELETED';
     if (isRemoteDeleted && (!existing || existing.deletedAt)) continue;
+
+    // Deleted here: the same Meta template stays deleted. A new one made on Meta has a new ID.
+    if (existing?.deletedAt && existing.metaTemplateId === remote.id) continue;
 
     const samples = extractBodySamples(remote);
 
@@ -443,6 +447,21 @@ export class TemplatesService {
         components,
       });
     } catch (err) {
+      createLogger(this.env).warn(
+        {
+          templateId: tpl.id,
+          category: tpl.category,
+          language,
+          components: components.map((c) => {
+            const comp = c && typeof c === 'object' ? (c as { type?: unknown; format?: unknown }) : {};
+            return {
+              type: comp.type ?? null,
+              ...(comp.format !== undefined ? { format: comp.format } : {}),
+            };
+          }),
+        },
+        'Meta template submit failed'
+      );
       throw toMetaBadRequest(err);
     }
 

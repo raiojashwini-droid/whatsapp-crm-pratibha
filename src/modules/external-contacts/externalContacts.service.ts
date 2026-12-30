@@ -47,6 +47,8 @@ export interface SavedContact {
 export interface ExternalContactsPushContext {
   customerId: string;
   integrationId: string | null;
+  /** The caller writes its own sync log entry. */
+  skipSyncLog?: boolean;
   /** Set only by the client pull (INT-3); the inbound API never sets it. */
   pull?: {
     /** Runs in the same transaction as the save, so no sender sees a record before this. */
@@ -616,7 +618,7 @@ export class ExternalContactsService {
     let syncLogId: string | null = null;
     try {
       // A pull writes one log entry for the whole run instead.
-      const log = context.pull ? { id: null } : await prisma.externalSyncLog.create({
+      const log = context.pull || context.skipSyncLog ? { id: null } : await prisma.externalSyncLog.create({
         data: {
           customerId: context.customerId,
           integrationId: context.integrationId,

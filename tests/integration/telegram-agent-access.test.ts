@@ -55,7 +55,7 @@ function matches(row: Row, where: Row = {}): boolean {
       if ('contains' in v) return String(row[k] ?? '').toLowerCase().includes(String(v.contains).toLowerCase());
       return true;
     }
-    return row[k] === v;
+    return v === null ? row[k] == null : row[k] === v;
   });
 }
 

@@ -108,6 +108,17 @@ interface MetaWhatsAppRawMessage {
   /** Read for write-back only. */
   context?: { id?: string };
   button?: { text?: string; payload?: string };
+  system?: { body?: string; new_wa_id?: string; wa_id?: string; type?: string; customer?: string };
+  order?: {
+    catalog_id?: string;
+    text?: string;
+    product_items?: Array<{
+      product_retailer_id?: string;
+      quantity?: number;
+      item_price?: number;
+      currency?: string;
+    }>;
+  };
 }
 
 interface MetaWebhookPayload {
@@ -370,9 +381,49 @@ function extractWhatsAppMessageContent(msg: MetaWhatsAppRawMessage): {
       metadata: msg.contacts ? { contacts: msg.contacts } : null,
     };
   }
+  if (rawType === 'button') {
+    const buttonText = msg.button?.text?.trim() || msg.button?.payload?.trim() || '[button]';
+    return {
+      messageType: 'interactive',
+      bodyText: buttonText,
+      mediaUrl: null,
+      mediaMimeType: null,
+      metadata: msg.button ? { ...msg.button } : null,
+    };
+  }
+  if (rawType === 'system') {
+    const systemText =
+      msg.system?.body?.trim() ||
+      (msg.system?.new_wa_id ? `Number changed to ${msg.system.new_wa_id}` : '') ||
+      (msg.system?.type ? `System notification (${msg.system.type})` : 'System notification');
+    return {
+      messageType: 'text',
+      bodyText: systemText,
+      mediaUrl: null,
+      mediaMimeType: null,
+      metadata: { rawType: 'system', ...(msg.system ? { ...msg.system } : {}) },
+    };
+  }
+  if (rawType === 'order') {
+    const itemCount = Array.isArray(msg.order?.product_items) ? msg.order.product_items.length : 0;
+    const note = msg.order?.text?.trim();
+    const orderLabel =
+      itemCount > 0
+        ? `Order (${itemCount} item${itemCount === 1 ? '' : 's'})${note ? `: ${note}` : ''}`
+        : note
+          ? `Order: ${note}`
+          : 'Order received';
+    return {
+      messageType: 'interactive',
+      bodyText: orderLabel,
+      mediaUrl: null,
+      mediaMimeType: null,
+      metadata: { rawType: 'order', ...(msg.order ? { ...msg.order } : {}) },
+    };
+  }
   return {
     messageType: 'unsupported',
-    bodyText: `[${rawType || 'message'}]`,
+    bodyText: 'Message type not supported by WhatsApp API',
     mediaUrl: null,
     mediaMimeType: null,
     metadata: { rawType },
@@ -1582,13 +1633,15 @@ export class WebhooksService {
 
             const button = msg.interactive?.button_reply ?? msg.interactive?.list_reply;
             const replyText = msg.text?.body ?? msg.button?.text ?? button?.title;
+            const buttonPayload = msg.button?.payload ?? button?.id;
             const workflowHeld =
-              this.onInboundWorkflow && fromPhone && replyText
+              this.onInboundWorkflow && (replyText || buttonPayload)
                 ? this.onInboundWorkflow({
                     customerId: channelAccount.customerId,
-                    phone: fromPhone,
-                    text: replyText,
-                    buttonPayload: msg.button?.payload ?? button?.id,
+                    // The phone number, or the user ID of someone who hides it
+                    phone: contactId,
+                    text: replyText ?? '',
+                    buttonPayload,
                     optOut: isOptOut,
                   }).catch(() => false)
                 : null;

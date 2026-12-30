@@ -1,3 +1,5 @@
+import { NOT_QUEUED_REASON, SENDING_MARKER } from '../../common/constants/outbound';
+import { enqueueMessageJob } from '../../queues';
 import type { PrismaClient } from '@prisma/client';
 import {
   TelegramBotClient,
@@ -52,6 +54,8 @@ export interface TelegramDispatchOptions {
   perGroupWindowMs?: number;
   perGroupMaxWaitMs?: number;
   redisClient?: TelegramRateLimitRedis | null;
+  /** Puts an inbox or AI message back on the queue to be tried after a wait. */
+  requeue?: typeof enqueueMessageJob;
 }
 
 function normalizeTelegramChatId(raw: string): string {
@@ -83,6 +87,7 @@ export class TelegramDispatchService {
   private readonly perGroupMaxWaitMs: number;
   private readonly injectedRedis?: TelegramRateLimitRedis | null;
   private readonly logger: ReturnType<typeof createLogger>;
+  private readonly requeue: typeof enqueueMessageJob;
 
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
@@ -109,6 +114,7 @@ export class TelegramDispatchService {
       options.perGroupMaxWaitMs ?? (env.NODE_ENV === 'test' ? 50 : 5000)
     );
     this.injectedRedis = options.redisClient;
+    this.requeue = options.requeue ?? enqueueMessageJob;
   }
 
   private async resolveRedisClient(): Promise<TelegramRateLimitRedis> {
@@ -755,7 +761,8 @@ export class TelegramDispatchService {
     if (!message || !message.conversation || message.conversation.channel !== 'Telegram') {
       return;
     }
-    if (message.status === 'sent' || message.isInternalNote) {
+    // Only a queued message that no other job holds is sent; a failed one needs a Retry first.
+    if (message.status !== 'queued' || message.errorReason === SENDING_MARKER || message.isInternalNote) {
       return;
     }
 
@@ -789,57 +796,78 @@ export class TelegramDispatchService {
     const botToken = decryptSecret(account.botTokenEncrypted, this.env);
     const chatId = normalizeTelegramChatId(conv.externalContactId);
 
-    // Only Telegram GROUP chats are rate limited on the 1:1/Inbox/AI path (20 msg/min per group).
-    // Private chats are never throttled or sent through Redis here. Redis infrastructure failures
-    // fail OPEN for these interactive messages (logged); only an exhausted group window defers.
-    if (isTelegramGroupChat(chatId)) {
-      try {
-        const redisClient =
-          this.injectedRedis !== undefined
-            ? this.injectedRedis
-            : (getRedisClient(this.env) as TelegramRateLimitRedis | null);
-        if (redisClient) {
-          if (redisClient.status === 'wait' && typeof redisClient.connect === 'function') {
-            await redisClient.connect();
-          }
-          await this.acquireDistributedRateLimitSlot(redisClient, account.id, chatId, {
-            groupOnly: true,
-          });
+    // Telegram allows 1 message a second to a private chat and 20 a minute to a group. A Redis
+    // fault fails OPEN for these interactive messages (logged).
+    let redisClient: TelegramRateLimitRedis | null = null;
+    try {
+      redisClient =
+        this.injectedRedis !== undefined
+          ? this.injectedRedis
+          : (getRedisClient(this.env) as TelegramRateLimitRedis | null);
+      if (redisClient) {
+        if (redisClient.status === 'wait' && typeof redisClient.connect === 'function') {
+          await redisClient.connect();
         }
-      } catch (rlErr) {
-        if (rlErr instanceof TelegramGroupRateLimitError) {
-          // Defer: the message was NOT sent and stays pending, so the queue retry cannot duplicate it.
-          throw rlErr;
+        // After a 429 nothing goes out until Telegram's retry_after has passed.
+        const cooldownMs = await redisClient.pttl(`tg:rl:cooldown:${account.id}`);
+        if (cooldownMs > 0) {
+          await this.sendLater(message, conv, cooldownMs);
+          return;
         }
-        this.logger.warn(
-          { err: rlErr instanceof Error ? rlErr.message : String(rlErr), messageId },
-          'Telegram group limiter unavailable; sending without group throttle'
-        );
+        await this.acquireDistributedRateLimitSlot(redisClient, account.id, chatId, {
+          groupOnly: isTelegramGroupChat(chatId),
+        });
       }
+    } catch (rlErr) {
+      if (rlErr instanceof TelegramGroupRateLimitError) {
+        // Defer: the message was NOT sent and stays pending, so the queue retry cannot duplicate it.
+        throw rlErr;
+      }
+      if (rlErr instanceof TelegramRateLimiterError && /wait exceeded/.test(rlErr.message)) {
+        await this.sendLater(message, conv, 1000);
+        return;
+      }
+      this.logger.warn(
+        { err: rlErr instanceof Error ? rlErr.message : String(rlErr), messageId },
+        'Telegram rate limiter unavailable; sending without it'
+      );
     }
+
+    const claim = await prisma.message.updateMany({
+      where: { id: message.id, status: 'queued', errorReason: null },
+      data: { errorReason: SENDING_MARKER },
+    });
+    if (claim.count !== 1) return;
 
     let sent: Awaited<ReturnType<TelegramBotClient['sendMessage']>>;
     try {
       sent = await this.telegramClient.sendMessage(botToken, conv.externalContactId, message.body);
     } catch (err) {
-      const reason = sanitizeProviderErrorReason(
-        err,
-        err instanceof TelegramBotError
-          ? {
-              code: err.telegramErrorCode ?? err.statusCode,
-              fallback: 'Telegram sendMessage failed',
-            }
-          : { fallback: 'Telegram sendMessage failed' }
-      );
+      const code = err instanceof TelegramBotError ? (err.telegramErrorCode ?? err.statusCode) : undefined;
+      if (code === 429) {
+        // Telegram did not take it, so it stays pending and is sent after the wait it asked for.
+        const waitMs = ((err as TelegramBotError).retryAfterSec ?? 1) * 1000;
+        await redisClient?.set(`tg:rl:cooldown:${account.id}`, '1', 'PX', waitMs).catch(() => {});
+        await prisma.message.update({ where: { id: message.id }, data: { errorReason: null } });
+        await this.sendLater(message, conv, waitMs);
+        return;
+      }
+      if (code === 403) {
+        await this.markSubscriberBlocked(prisma, conv.customerId, chatId, 'Blocked the bot');
+      }
+      // Never retried here: after a 5xx or a lost connection Telegram may already have it.
       const failedMsg = await prisma.message.update({
         where: { id: message.id },
         data: {
           status: 'failed',
-          errorReason: reason,
+          errorReason:
+            code === 403
+              ? 'The contact blocked the Telegram bot'
+              : sanitizeProviderErrorReason(err, { ...(code ? { code } : {}), fallback: 'Telegram sendMessage failed' }),
         },
       });
       realtimeEmitter.emitToTenant(conv.customerId, 'conversation:message', failedMsg);
-      throw err;
+      return;
     }
 
     // The message IS delivered now. Persist state; a persistence failure must never trigger a re-send.
@@ -860,6 +888,25 @@ export class TelegramDispatchService {
         { err: persistErr instanceof Error ? persistErr.message : String(persistErr), messageId },
         'Telegram message delivered but status persistence failed'
       );
+    }
+  }
+
+  /** Leaves the message pending and queues it again; if that fails it can be retried by hand. */
+  private async sendLater(
+    message: { id: string },
+    conv: { id: string; customerId: string },
+    delayMs: number
+  ): Promise<void> {
+    try {
+      await this.requeue(
+        { customerId: conv.customerId, conversationId: conv.id, messageId: message.id, channel: 'Telegram' },
+        { delayMs }
+      );
+    } catch {
+      await this.getPrisma().message.updateMany({
+        where: { id: message.id, status: 'queued', errorReason: null },
+        data: { status: 'failed', errorReason: NOT_QUEUED_REASON },
+      });
     }
   }
 }

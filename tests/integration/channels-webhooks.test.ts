@@ -311,4 +311,130 @@ describe('Channels & Meta Webhooks Integration', () => {
     expect(replayRes.body.data.processedMessages).toBe(0);
     expect(mockStore.messages).toHaveLength(1);
   });
+
+  it('extracts button, system, order, and unsupported WhatsApp message types and honours Stop/Start buttons', async () => {
+    await request(app)
+      .post('/api/v1/channels/whatsapp/connect')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        businessName: 'Acme WA',
+        phoneOrUsername: '+919876543210',
+        wabaId: 'waba-1',
+        phoneNumberId: 'pn-live-123',
+        accessToken: 'EAAB_live_secret_token_12345',
+      });
+
+    const postWebhook = async (messages: Array<Record<string, unknown>>) => {
+      const payload = {
+        object: 'whatsapp_business_account',
+        entry: [{ changes: [{ value: { metadata: { phone_number_id: 'pn-live-123' }, messages } }] }],
+      };
+      const raw = JSON.stringify(payload);
+      const sig = `sha256=${crypto.createHmac('sha256', META_SECRET).update(raw).digest('hex')}`;
+      return request(app)
+        .post('/api/v1/webhooks/meta')
+        .set('Content-Type', 'application/json')
+        .set('X-Hub-Signature-256', sig)
+        .send(raw);
+    };
+
+    const res1 = await postWebhook([
+      {
+        id: 'wamid.btn.1',
+        from: '919988772513',
+        type: 'button',
+        button: { text: 'Confirm Booking', payload: 'CONFIRM_123' },
+      },
+      {
+        id: 'wamid.btn.2',
+        from: '919988772513',
+        type: 'button',
+        button: { payload: 'PAYLOAD_ONLY' },
+      },
+      {
+        id: 'wamid.sys.1',
+        from: '919988772513',
+        type: 'system',
+        system: { body: 'User changed their phone number', new_wa_id: '919988772514' },
+      },
+      {
+        id: 'wamid.ord.1',
+        from: '919988772513',
+        type: 'order',
+        order: {
+          text: 'Deliver tomorrow',
+          product_items: [
+            { product_retailer_id: 'sku-1', quantity: 2 },
+            { product_retailer_id: 'sku-2', quantity: 1 },
+          ],
+        },
+      },
+      {
+        id: 'wamid.unsup.1',
+        from: '919988772513',
+        type: 'unsupported',
+      },
+      {
+        id: 'wamid.poll.1',
+        from: '919988772513',
+        type: 'poll',
+      },
+    ]);
+
+    expect(res1.status).toBe(200);
+    expect(res1.body.data.processedMessages).toBe(6);
+
+    const byId = new Map(mockStore.messages.map((m) => [m.externalMessageId, m]));
+    expect(byId.get('wamid.btn.1')).toMatchObject({
+      messageType: 'interactive',
+      body: 'Confirm Booking',
+      metadata: { text: 'Confirm Booking', payload: 'CONFIRM_123' },
+    });
+    expect(byId.get('wamid.btn.2')).toMatchObject({
+      messageType: 'interactive',
+      body: 'PAYLOAD_ONLY',
+      metadata: { payload: 'PAYLOAD_ONLY' },
+    });
+    expect(byId.get('wamid.sys.1')).toMatchObject({
+      messageType: 'text',
+      body: 'User changed their phone number',
+    });
+    expect(byId.get('wamid.ord.1')).toMatchObject({
+      messageType: 'interactive',
+      body: 'Order (2 items): Deliver tomorrow',
+    });
+    expect(byId.get('wamid.unsup.1')).toMatchObject({
+      messageType: 'unsupported',
+      body: 'Message type not supported by WhatsApp API',
+      metadata: { rawType: 'unsupported' },
+    });
+    expect(byId.get('wamid.poll.1')).toMatchObject({
+      messageType: 'unsupported',
+      body: 'Message type not supported by WhatsApp API',
+      metadata: { rawType: 'poll' },
+    });
+
+    // Stop button opts out, Start button opts back in
+    const stopRes = await postWebhook([
+      {
+        id: 'wamid.btn.stop',
+        from: '919988772513',
+        type: 'button',
+        button: { text: 'Stop', payload: 'OPT_OUT' },
+      },
+    ]);
+    expect(stopRes.status).toBe(200);
+    expect(mockStore.conversations[0].optedOut).toBe(true);
+
+    const startRes = await postWebhook([
+      {
+        id: 'wamid.btn.start',
+        from: '919988772513',
+        type: 'button',
+        button: { text: 'Start', payload: 'OPT_IN' },
+      },
+    ]);
+    expect(startRes.status).toBe(200);
+    expect(mockStore.conversations[0].optedOut).toBe(false);
+  });
 });

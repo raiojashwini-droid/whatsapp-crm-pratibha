@@ -8,6 +8,7 @@ import { decryptSecret } from '../../common/utils/crypto';
 import { sanitizeProviderErrorReason } from '../../common/utils/errorSanitizer';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
+import { SENDING_MARKER } from '../../common/constants/outbound';
 import { createLogger } from '../../config/logger';
 import { realtimeEmitter } from '../../realtime/socket';
 import { readCampaignLink, syncCampaignRecipient } from '../campaigns/campaignRecipientSync';
@@ -204,163 +205,191 @@ export class WhatsAppDispatchService {
 
     if (!msg || msg.isInternalNote || !msg.conversation) return;
     if (msg.conversation.channel !== 'WhatsApp') return;
-    if (msg.status !== 'queued') return;
+    if (msg.status !== 'queued' || msg.errorReason === SENDING_MARKER) return;
 
-    const failMessage = async (reason: string) => {
-      // An earlier attempt of this job may have charged before this one gave up. Refund while the
-      // message is still 'queued', so a Retry click cannot overlap the refund.
-      if (typeof this.walletService.refundLatestMessageCharge === 'function') {
-        await this.walletService
-          .refundLatestMessageCharge({
-            customerId: msg.customerId,
-            messageId: msg.id,
-            expect: { status: 'queued' },
-            note: `Refund for unsent outbound WhatsApp message (${msg.id})`,
-          })
-          .catch((err) => this.logRefundError(err, msg.customerId, msg.id));
-      }
-      const updated = await prisma.message.update({
-        where: { id: msg.id },
-        data: { status: 'failed', errorReason: sanitizeProviderErrorReason(reason) },
-      });
-      realtimeEmitter.emitToTenant(msg.customerId, 'conversation:message', updated);
-      await this.syncRecipient(msg.customerId, msg.id);
-    };
-    const campaign = readCampaignLink(msg.metadata);
-
-    if (msg.conversation.optedOut) {
-      await failMessage('Contact has opted out (STOP)');
-      return;
-    }
-
-    const creds = await this.resolveWorkspaceCredentials(msg.customerId);
-    if (!creds) {
-      await failMessage('WhatsApp Cloud API credentials not configured for workspace');
-      return;
-    }
-
-    // Monthly quota admission (idempotent per message, so BullMQ retries never double-count).
-    const admission = await this.quotaService.reserve(msg.customerId, msg.id);
-    if (!admission.ok) {
-      await failMessage(
-        admission.reason === 'QUOTA_EXHAUSTED'
-          ? quotaExhaustedMessage(admission.usage)
-          : 'Workspace not found'
-      );
-      return;
-    }
-
-    const template = msg.messageType === 'template' ? readStoredTemplate(msg.metadata) : null;
-    const pricingCategory: PricingCategory =
-      template?.category ??
-      campaign.pricingCategory ??
-      (msg.messageType === 'template' ? 'Utility' : 'Service');
-    const deduction = await this.walletService.deductForMessage({
-      customerId: msg.customerId,
-      category: pricingCategory,
-      quantity: 1,
-      idempotencyKey: messageChargeKey(msg.id),
-      messageId: msg.id,
-      campaignId: campaign.campaignId ?? null,
-      note: `Outbound WhatsApp message (${msg.id})`,
+    // One job at a time: a second job, or the queue-failure handler, finds it taken.
+    const claim = await prisma.message.updateMany({
+      where: { id: msg.id, status: 'queued', errorReason: null },
+      data: { errorReason: SENDING_MARKER },
     });
-
-    if (!deduction.ok) {
-      await this.quotaService.release(msg.id);
-      await failMessage(
-        deduction.reason === 'INSUFFICIENT_BALANCE'
-          ? 'Insufficient wallet balance'
-          : deduction.reason === 'NO_RATE'
-            ? NO_RATE_MESSAGE
-            : 'Monthly spend cap exceeded'
-      );
-      return;
-    }
-    const chargeKey = deduction.chargeKey ?? messageChargeKey(msg.id);
-
+    if (claim.count !== 1) return;
+    const release = () =>
+      prisma.message.updateMany({
+        where: { id: msg.id, status: 'queued', errorReason: SENDING_MARKER },
+        data: { errorReason: null },
+      });
+    let delivered = false;
     try {
-      const msgType = template
-        ? 'template'
-        : msg.messageType === 'image' || msg.messageType === 'document'
-          ? msg.messageType
-          : 'text';
 
-      const sent = await this.metaClient.sendWhatsAppMessage({
-        phoneNumberId: creds.phoneNumberId,
-        messagingAccountId: creds.wabaId,
-        accessToken: creds.accessToken,
-        to: msg.conversation.externalContactId,
-        type: msgType,
-        body: msg.body,
-        ...(deduction.held ? { callbackData: chargeKey } : {}),
-        mediaUrl: msg.mediaUrl,
-        ...(template
-          ? {
-              templateName: template.name,
-              templateLanguage: template.language,
-              templateComponents: template.components,
-            }
-          : {}),
+      const failMessage = async (reason: string) => {
+        // An earlier attempt of this job may have charged before this one gave up. Refund while the
+        // message is still 'queued', so a Retry click cannot overlap the refund.
+        if (typeof this.walletService.refundLatestMessageCharge === 'function') {
+          await this.walletService
+            .refundLatestMessageCharge({
+              customerId: msg.customerId,
+              messageId: msg.id,
+              expect: { status: 'queued' },
+              note: `Refund for unsent outbound WhatsApp message (${msg.id})`,
+            })
+            .catch((err) => this.logRefundError(err, msg.customerId, msg.id));
+        }
+        const updated = await prisma.message.update({
+          where: { id: msg.id },
+          data: { status: 'failed', errorReason: sanitizeProviderErrorReason(reason) },
+        });
+        realtimeEmitter.emitToTenant(msg.customerId, 'conversation:message', updated);
+        await this.syncRecipient(msg.customerId, msg.id);
+      };
+      const campaign = readCampaignLink(msg.metadata);
+
+      if (msg.conversation.optedOut) {
+        await failMessage('Contact has opted out (STOP)');
+        return;
+      }
+
+      const creds = await this.resolveWorkspaceCredentials(msg.customerId);
+      if (!creds) {
+        await failMessage('WhatsApp Cloud API credentials not configured for workspace');
+        return;
+      }
+
+      // Monthly quota admission (idempotent per message, so BullMQ retries never double-count).
+      const admission = await this.quotaService.reserve(msg.customerId, msg.id);
+      if (!admission.ok) {
+        await failMessage(
+          admission.reason === 'QUOTA_EXHAUSTED'
+            ? quotaExhaustedMessage(admission.usage)
+            : 'Workspace not found'
+        );
+        return;
+      }
+
+      const template = msg.messageType === 'template' ? readStoredTemplate(msg.metadata) : null;
+      const pricingCategory: PricingCategory =
+        template?.category ??
+        campaign.pricingCategory ??
+        (msg.messageType === 'template' ? 'Utility' : 'Service');
+      const deduction = await this.walletService.deductForMessage({
+        customerId: msg.customerId,
+        category: pricingCategory,
+        quantity: 1,
+        idempotencyKey: messageChargeKey(msg.id),
+        messageId: msg.id,
+        campaignId: campaign.campaignId ?? null,
+        note: `Outbound WhatsApp message (${msg.id})`,
       });
 
-      const updated = await prisma.message.update({
-        where: { id: msg.id },
-        data: {
-          status: 'sent',
-          externalMessageId: sent.externalMessageId,
-          errorReason: null,
-        },
-      });
-      await this.quotaService.consume(msg.id);
-      realtimeEmitter.emitToTenant(msg.customerId, 'conversation:message', updated);
-      await this.syncRecipient(msg.customerId, msg.id);
+      if (!deduction.ok) {
+        await this.quotaService.release(msg.id);
+        await failMessage(
+          deduction.reason === 'INSUFFICIENT_BALANCE'
+            ? 'Insufficient wallet balance'
+            : deduction.reason === 'NO_RATE'
+              ? NO_RATE_MESSAGE
+              : 'Monthly spend cap exceeded'
+        );
+        return;
+      }
+      const chargeKey = deduction.chargeKey ?? messageChargeKey(msg.id);
+
+      try {
+        const msgType = template
+          ? 'template'
+          : msg.messageType === 'image' || msg.messageType === 'document'
+            ? msg.messageType
+            : 'text';
+
+        const sent = await this.metaClient.sendWhatsAppMessage({
+          phoneNumberId: creds.phoneNumberId,
+          messagingAccountId: creds.wabaId,
+          accessToken: creds.accessToken,
+          to: msg.conversation.externalContactId,
+          type: msgType,
+          body: msg.body,
+          ...(deduction.held ? { callbackData: chargeKey } : {}),
+          mediaUrl: msg.mediaUrl,
+          ...(template
+            ? {
+                templateName: template.name,
+                templateLanguage: template.language,
+                templateComponents: template.components,
+              }
+            : {}),
+        });
+
+        delivered = true;
+        const updated = await prisma.message.update({
+          where: { id: msg.id },
+          data: {
+            status: 'sent',
+            externalMessageId: sent.externalMessageId,
+            errorReason: null,
+          },
+        });
+        await this.quotaService.consume(msg.id);
+        realtimeEmitter.emitToTenant(msg.customerId, 'conversation:message', updated);
+        await this.syncRecipient(msg.customerId, msg.id);
+      } catch (err) {
+        // Meta has the message: nothing may refund it or send it again.
+        if (delivered) {
+          createLogger(this.env).error(
+            { err: err instanceof Error ? err.message : String(err), messageId: msg.id },
+            'WhatsApp message delivered but not fully recorded'
+          );
+          return;
+        }
+        if (err instanceof MetaGraphError && (err.metaCode === 190 || err.statusCode === 401)) {
+          await this.handleMetaTokenRevoked(msg.customerId, creds.channelAccountId);
+        }
+
+        const reason =
+          err instanceof MetaGraphError
+            ? err.message
+            : err instanceof Error
+            ? err.message
+            : 'Failed to send WhatsApp message';
+
+        if (isRetryableMetaError(err) && !options.isFinalAttempt) {
+          // Keep status as 'queued' and rethrow so BullMQ retries with backoff without double-charging
+          throw err;
+        }
+
+        // Permanent failure or final retry exhausted: give the quota slot back and refund wallet
+        await this.quotaService.release(msg.id);
+        if (deduction.held && typeof this.walletService.refundLatestMessageCharge === 'function') {
+          // Releases the hold while the message is still 'queued'.
+          await this.walletService
+            .refundLatestMessageCharge({
+              customerId: msg.customerId,
+              messageId: msg.id,
+              expect: { status: 'queued' },
+              note: `Release for failed outbound WhatsApp message (${msg.id})`,
+            })
+            .catch((err) => this.logRefundError(err, msg.customerId, msg.id));
+        }
+        if (
+          deduction.deducted > 0 &&
+          typeof this.walletService.refundMessageDeduction === 'function'
+        ) {
+          await this.walletService
+            .refundMessageDeduction({
+              customerId: msg.customerId,
+              idempotencyKey: chargeKey,
+              amount: deduction.deducted,
+              category: pricingCategory,
+              campaignId: campaign.campaignId ?? null,
+              note: `Refund for failed outbound WhatsApp message (${msg.id})`,
+            })
+            .catch((err) => this.logRefundError(err, msg.customerId, msg.id));
+        }
+
+        await failMessage(reason);
+      }
     } catch (err) {
-      if (err instanceof MetaGraphError && (err.metaCode === 190 || err.statusCode === 401)) {
-        await this.handleMetaTokenRevoked(msg.customerId, creds.channelAccountId);
-      }
-
-      const reason =
-        err instanceof MetaGraphError
-          ? err.message
-          : err instanceof Error
-          ? err.message
-          : 'Failed to send WhatsApp message';
-
-      if (isRetryableMetaError(err) && !options.isFinalAttempt) {
-        // Keep status as 'queued' and rethrow so BullMQ retries with backoff without double-charging
-        throw err;
-      }
-
-      // Permanent failure or final retry exhausted: give the quota slot back and refund wallet
-      await this.quotaService.release(msg.id);
-      if (deduction.held && typeof this.walletService.refundLatestMessageCharge === 'function') {
-        // Releases the hold while the message is still 'queued'.
-        await this.walletService
-          .refundLatestMessageCharge({
-            customerId: msg.customerId,
-            messageId: msg.id,
-            expect: { status: 'queued' },
-            note: `Release for failed outbound WhatsApp message (${msg.id})`,
-          })
-          .catch((err) => this.logRefundError(err, msg.customerId, msg.id));
-      }
-      if (
-        deduction.deducted > 0 &&
-        typeof this.walletService.refundMessageDeduction === 'function'
-      ) {
-        await this.walletService
-          .refundMessageDeduction({
-            customerId: msg.customerId,
-            idempotencyKey: chargeKey,
-            amount: deduction.deducted,
-            category: pricingCategory,
-            campaignId: campaign.campaignId ?? null,
-            note: `Refund for failed outbound WhatsApp message (${msg.id})`,
-          })
-          .catch((err) => this.logRefundError(err, msg.customerId, msg.id));
-      }
-
-      await failMessage(reason);
+      // Not sent (a delivered message never gets here), so the queue's next attempt may take it.
+      await release().catch(() => {});
+      throw err;
     }
   }
 

@@ -69,6 +69,7 @@ import {
   type TemplateValueMapping,
 } from '../templates/templateSend';
 import {
+  contactIdsOf,
   contactKeyOf,
   graphOf,
   interpolate,
@@ -79,6 +80,7 @@ import {
   type InboundReply,
   type HttpOutcome,
 } from './workflowEngine';
+import { isWhatsAppUserId } from '../../common/utils/whatsappRecipient';
 import { newWebhookToken, receiveWorkflowWebhook } from './inboundWebhook';
 import type { TelegramDispatchService } from '../campaigns/telegramDispatch.service';
 
@@ -313,6 +315,8 @@ export function parseAppointmentDateTime(
 
 function normalizePhoneVariants(phone: string): string[] {
   const trimmed = phone.trim();
+  // A hidden-number user ID must never be matched by its digits.
+  if (isWhatsAppUserId(trimmed)) return [trimmed];
   const digits = trimmed.replace(/\D/g, '');
   const variants = new Set<string>();
   if (trimmed) variants.add(trimmed);
@@ -1011,9 +1015,12 @@ export class AutomationsService {
   }
 
   private async withinReplyWindow(customerId: string, phone: string, now: Date): Promise<boolean> {
-    const digits = contactKeyOf(phone);
     const conversation = await this.getPrisma().conversation?.findFirst?.({
-      where: { customerId, channel: 'WhatsApp', externalContactId: { in: [digits, `+${digits}`] } },
+      where: {
+        customerId,
+        channel: 'WhatsApp',
+        externalContactId: { in: contactIdsOf(contactKeyOf(phone)) },
+      },
       select: { lastInboundAt: true },
     });
     const last = conversation?.lastInboundAt;
@@ -1042,15 +1049,22 @@ export class AutomationsService {
         })
       : null;
     if (templateId && template?.status !== 'Approved') return failed('Template is not approved');
+    if (template && isWhatsAppUserId(phone)) {
+      return failed('This chat has no phone number, so a template cannot be sent');
+    }
     if (!template && !(await this.withinReplyWindow(automation.customerId, phone, ctx.now))) {
       return failed('Outside the 24-hour window: an approved template is needed');
     }
 
     const variableMappings = node.config?.variableMappings ?? automation.variableMappings;
     const templateVars: Record<string, string> = { ...vars, name: recipientName, phone };
+    const expectedKeys = template ? getBodyPlaceholderKeys(template.body) : [];
     const bodyParameters = template
       ? this.resolveTemplateParameters({ variableMappings, templateBody: template.body, vars: templateVars })
       : [];
+    if (template && bodyParameters.some((v) => !String(v).trim())) {
+      return failed('Missing required template variable');
+    }
     const built: TemplateSendResult = template
       ? this.buildTemplateComponents({ template, bodyParameters, variableMappings, vars: templateVars })
       : { ok: true, components: undefined };
@@ -1062,7 +1076,10 @@ export class AutomationsService {
       contactName: recipientName,
       type: template ? 'template' : 'text',
       body: template
-        ? renderTemplateText(template.body, Object.fromEntries(bodyParameters.map((v, i) => [String(i + 1), v])))
+        ? renderTemplateText(
+            template.body,
+            Object.fromEntries(expectedKeys.map((k, i) => [k, bodyParameters[i] ?? '']))
+          )
         : interpolate(String(node.config?.message || `Hello ${recipientName}`), vars),
       templateName: template?.name,
       templateLanguage: template?.language,
@@ -1636,6 +1653,9 @@ export class AutomationsService {
       ...(variables ?? {}),
     };
 
+    const expectedKeys = automation.template
+      ? getBodyPlaceholderKeys(automation.template.body)
+      : [];
     const resolvedParams = this.resolveTemplateParameters({
       variableMappings: automation.variableMappings,
       templateBody: automation.template?.body,
@@ -1646,7 +1666,11 @@ export class AutomationsService {
       ? renderTemplateText(
           automation.template.body,
           resolvedParams.length > 0
-            ? Object.fromEntries(resolvedParams.map((v, i) => [String(i + 1), v]))
+            ? Object.fromEntries(
+                (expectedKeys.length > 0 ? expectedKeys : resolvedParams.map((_, i) => String(i + 1))).map(
+                  (k, i) => [k, resolvedParams[i] ?? '']
+                )
+              )
             : vars
         )
       : renderTemplateText(
@@ -1674,12 +1698,14 @@ export class AutomationsService {
     if (this.whatsappDispatch) {
       const category: PricingCategory = automation.template?.category ?? 'Utility';
       const built: TemplateSendResult = automation.template
-        ? this.buildTemplateComponents({
-            template: automation.template,
-            bodyParameters: resolvedParams,
-            variableMappings: automation.variableMappings,
-            vars,
-          })
+        ? resolvedParams.some((v) => !String(v).trim())
+          ? { ok: false, errorReason: 'Missing required template variable' }
+          : this.buildTemplateComponents({
+              template: automation.template,
+              bodyParameters: resolvedParams,
+              variableMappings: automation.variableMappings,
+              vars,
+            })
         : { ok: true, components: undefined };
 
       const send = async () =>

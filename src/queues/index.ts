@@ -426,19 +426,25 @@ function assertQueueAvailableInProduction(queueName: string): void {
   }
 }
 
-export async function enqueueMessageJob(data: OutboundMessageJobData): Promise<{ queued: boolean }> {
+export async function enqueueMessageJob(
+  data: OutboundMessageJobData,
+  options?: { delayMs?: number }
+): Promise<{ queued: boolean }> {
+  const delayMs = options?.delayMs && options.delayMs > 0 ? Math.round(options.delayMs) : 0;
   if (messageQueue) {
-    await messageQueue.add('send-outbound', data);
+    await messageQueue.add('send-outbound', data, delayMs ? { delay: delayMs } : undefined);
     return { queued: true };
   }
   assertQueueAvailableInProduction('message-outbound');
   if (registeredHandlers.onMessageJob) {
     const handler = registeredHandlers.onMessageJob;
-    setImmediate(() => {
+    const run = () => {
       handler(data, { attemptsMade: 1, maxAttempts: 1, isFinalAttempt: true }).catch((err) => {
         queueLogger?.error({ err, data }, 'In-process message job failed');
       });
-    });
+    };
+    if (delayMs) setTimeout(run, delayMs);
+    else setImmediate(run);
   }
   return { queued: false };
 }

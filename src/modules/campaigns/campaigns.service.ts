@@ -765,6 +765,9 @@ export class CampaignsService {
     if (dto.templateId && !template) {
       throw new NotFoundError('Selected WhatsApp template not found');
     }
+    if (template && template.status !== 'Approved') {
+      throw new BadRequestError('Only an approved template can be sent. This one is not approved yet.');
+    }
 
     let bodyText = dto.message || template?.body || 'Test broadcast message from WhatsApp CRM';
     let templateComponents: unknown[] | undefined;

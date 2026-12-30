@@ -21,6 +21,8 @@ import { GoScraperClient } from './goScraper.client';
 /** GooglePlacesSearch.status values for a charged "open lead" lookup. */
 const DETAIL_OK = 'DetailView';
 const DETAIL_FAILED = 'DetailFailed';
+/** A lookup holding its place in the daily quota while the wallet is charged. */
+const DETAIL_PENDING = 'DetailPending';
 const OWN_LEAD_SOURCE = 'Lead Finder';
 
 export const upsertGoogleBusinessDtoSchema = z
@@ -298,7 +300,7 @@ export class GoogleService {
     const prisma = this.getPrisma();
     return prisma.googlePlacesSearch.findMany({
       // Detail lookups count towards the quota but are not searches.
-      where: { customerId, status: { notIn: [DETAIL_OK, DETAIL_FAILED] } },
+      where: { customerId, status: { notIn: [DETAIL_OK, DETAIL_FAILED, DETAIL_PENDING] } },
       orderBy: { createdAt: 'desc' },
       take: 25,
     });
@@ -370,6 +372,50 @@ export class GoogleService {
       select: { id: true, createdAt: true, status: true },
     });
     return rows.filter((r) => r.status !== DETAIL_FAILED && new Date(r.createdAt) >= dayStart).length;
+  }
+
+  /**
+   * Takes one place in the daily quota and then charges for it. Counting and saving happen under a
+   * per-workspace lock that ends before any Google call, so parallel requests cannot pass the limit.
+   */
+  private async reserveAndCharge(
+    customerId: string,
+    data: Prisma.GooglePlacesSearchUncheckedCreateInput & { id: string },
+    note: string
+  ) {
+    const prisma = this.getPrisma();
+    const reserve = async (tx: PrismaClient) => {
+      if (typeof tx.$executeRaw === 'function') {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`lead-finder-quota:${customerId}`}))`;
+      }
+      const used = await this.countDailySearches(tx, customerId);
+      if (used >= this.dailySearchLimit) {
+        throw new BadRequestError(
+          `Daily Lead Finder search quota exceeded (${used}/${this.dailySearchLimit})`
+        );
+      }
+      return tx.googlePlacesSearch.create({ data });
+    };
+    const record =
+      typeof prisma.$transaction === 'function'
+        ? await prisma.$transaction((tx) => reserve(tx as PrismaClient))
+        : await reserve(prisma);
+    const release = () => prisma.googlePlacesSearch.delete({ where: { id: data.id } }).catch(() => {});
+
+    try {
+      const deduction = await this.walletService.deductForMessage({
+        customerId,
+        usageReference: `google_search:${data.id}`,
+        category: 'LeadFinder_Search',
+        quantity: 1,
+        note,
+      });
+      if (!deduction.ok) await release();
+      return { record, deduction };
+    } catch (err) {
+      await release();
+      throw err;
+    }
   }
 
   async getQuotaSummary(customerId: string | null) {
@@ -518,23 +564,9 @@ export class GoogleService {
 
       // The debit names the search record it pays for.
       const searchId = crypto.randomUUID();
-      const deduction = await this.walletService.deductForMessage({
+      const { record: searchRecord, deduction } = await this.reserveAndCharge(
         customerId,
-        usageReference: `google_search:${searchId}`,
-        category: 'LeadFinder_Search',
-        quantity: 1,
-        note: `Google Places API search: ${dto.keyword}${dto.location ? ` (${dto.location})` : ''}`,
-      });
-      if (!deduction.ok) {
-        throw new BadRequestError(
-          deduction.reason === 'SPEND_CAP_EXCEEDED'
-            ? 'Monthly workspace spend cap exceeded for Lead Finder search'
-            : 'Insufficient wallet balance for Lead Finder search'
-        );
-      }
-
-      const searchRecord = await prisma.googlePlacesSearch.create({
-        data: {
+        {
           id: searchId,
           customerId,
           keyword: dto.keyword,
@@ -543,7 +575,15 @@ export class GoogleService {
           totalFound: 0,
           status: 'Working',
         },
-      });
+        `Google Places API search: ${dto.keyword}${dto.location ? ` (${dto.location})` : ''}`
+      );
+      if (!deduction.ok) {
+        throw new BadRequestError(
+          deduction.reason === 'SPEND_CAP_EXCEEDED'
+            ? 'Monthly workspace spend cap exceeded for Lead Finder search'
+            : 'Insufficient wallet balance for Lead Finder search'
+        );
+      }
 
       const queryParts = [dto.keyword];
       if (dto.category && dto.category !== 'All Categories') queryParts.push(dto.category);
@@ -718,23 +758,9 @@ export class GoogleService {
     // Deduct LeadFinder_Search quota from workspace wallet before launching Go job
     // The debit names the search record it pays for.
     const searchId = crypto.randomUUID();
-    const deduction = await this.walletService.deductForMessage({
+    const { record: searchRecord, deduction } = await this.reserveAndCharge(
       customerId,
-      usageReference: `google_search:${searchId}`,
-      category: 'LeadFinder_Search',
-      quantity: 1,
-      note: `Google Scraper search: ${dto.keyword}${dto.location ? ` (${dto.location})` : ''}`,
-    });
-    if (!deduction.ok) {
-      throw new BadRequestError(
-        deduction.reason === 'SPEND_CAP_EXCEEDED'
-          ? 'Monthly workspace spend cap exceeded for Lead Finder search'
-          : 'Insufficient wallet balance for Lead Finder search'
-      );
-    }
-
-    const searchRecord = await prisma.googlePlacesSearch.create({
-      data: {
+      {
         id: searchId,
         customerId,
         keyword: dto.keyword,
@@ -743,7 +769,15 @@ export class GoogleService {
         totalFound: 0,
         status: 'Queued',
       },
-    });
+      `Google Scraper search: ${dto.keyword}${dto.location ? ` (${dto.location})` : ''}`
+    );
+    if (!deduction.ok) {
+      throw new BadRequestError(
+        deduction.reason === 'SPEND_CAP_EXCEEDED'
+          ? 'Monthly workspace spend cap exceeded for Lead Finder search'
+          : 'Insufficient wallet balance for Lead Finder search'
+      );
+    }
 
     const queryParts = [dto.keyword];
     if (dto.category && dto.category !== 'All Categories') {
@@ -1018,13 +1052,11 @@ export class GoogleService {
     }
     // The debit names the search record it pays for.
     const searchId = crypto.randomUUID();
-    const deduction = await this.walletService.deductForMessage({
+    const { record, deduction } = await this.reserveAndCharge(
       customerId,
-      usageReference: `google_search:${searchId}`,
-      category: 'LeadFinder_Search',
-      quantity: 1,
-      note: 'Google Places lead details',
-    });
+      { id: searchId, customerId, keyword: marker, totalFound: 1, status: DETAIL_PENDING },
+      'Google Places lead details'
+    );
     if (!deduction.ok) {
       throw new BadRequestError(
         deduction.reason === 'SPEND_CAP_EXCEEDED'
@@ -1032,8 +1064,9 @@ export class GoogleService {
           : 'Insufficient wallet balance to open this lead'
       );
     }
-    const record = await prisma.googlePlacesSearch.create({
-      data: { id: searchId, customerId, keyword: marker, totalFound: 1, status: DETAIL_OK, completedAt: new Date() },
+    await prisma.googlePlacesSearch.update({
+      where: { id: record.id },
+      data: { status: DETAIL_OK, completedAt: new Date() },
     });
     try {
       return await this.fetchOfficialPlaceDetails(placeId);

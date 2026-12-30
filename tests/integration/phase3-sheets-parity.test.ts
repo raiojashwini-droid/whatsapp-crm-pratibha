@@ -284,10 +284,10 @@ describe('Phase 3 Google Sheets OAuth, Chunked Sync & UI Parity APIs', () => {
         refreshCalled = true;
         return new Response(JSON.stringify({ access_token: 'ya29.refreshed', expires_in: 3600 }), { status: 200 });
       }
-      if (url.includes('A1%3AZ500')) {
+      if (url.includes('!1%3A500')) {
         return new Response(JSON.stringify({ values: chunk1 }), { status: 200 });
       }
-      if (url.includes('A501%3AZ1000')) {
+      if (url.includes('!501%3A1000')) {
         return new Response(JSON.stringify({ values: chunk2 }), { status: 200 });
       }
       return new Response(JSON.stringify({ values: [] }), { status: 200 });
