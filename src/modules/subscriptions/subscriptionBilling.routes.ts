@@ -1,7 +1,8 @@
 import type { Request, Router } from 'express';
 import { z } from 'zod';
 import { WALLET_CURRENCIES } from '../../common/constants/currency';
-import { BadRequestError, UnauthorizedError } from '../../common/errors/AppError';
+import { ACTIVE_ROLES } from '../../common/constants/roles';
+import { BadRequestError, ForbiddenError, UnauthorizedError } from '../../common/errors/AppError';
 import { sendSuccess } from '../../common/responses/apiResponse';
 import { asyncHandler } from '../../common/utils/asyncHandler';
 import type { SubscriptionBillingService } from './subscriptionBilling.service';
@@ -123,8 +124,18 @@ export function addSubscriptionAdminRoutes(router: Router, service: Subscription
   }));
 }
 
-/** The workspace's own view, under /wallet. */
+/**
+ * The workspace's own subscription view & payment endpoints, under /wallet.
+ * Company Admin (CUSTOMER_ADMIN / ADMIN) can pay/renew their current plan via Online or Offline,
+ * but ONLY SUPER_ADMIN may specify/change `planTier` (Starter/Growth/Pro/Enterprise).
+ */
 export function addSubscriptionWorkspaceRoutes(router: Router, service: SubscriptionBillingService) {
+  const assertCanChangePlan = (req: Request, requestedTier?: string) => {
+    if (requestedTier && req.user?.role !== ACTIVE_ROLES.SUPER_ADMIN) {
+      throw new ForbiddenError('Only Super Admin can change subscription plans');
+    }
+  };
+
   router.get('/subscription', asyncHandler(async (req, res) =>
     sendSuccess(res, await service.overview(tenantOf(req)))
   ));
@@ -134,6 +145,7 @@ export function addSubscriptionWorkspaceRoutes(router: Router, service: Subscrip
   }));
   router.post('/subscription/checkout', asyncHandler(async (req, res) => {
     const dto = onlineCheckoutSchema.parse(req.body);
+    assertCanChangePlan(req, dto.planTier);
     sendSuccess(res, await service.createOnlineCheckout(tenantOf(req), dto, actorOf(req)), 201);
   }));
   router.post('/subscription/verify', asyncHandler(async (req, res) => {
@@ -142,6 +154,7 @@ export function addSubscriptionWorkspaceRoutes(router: Router, service: Subscrip
   }));
   router.post('/subscription/offline', asyncHandler(async (req, res) => {
     const dto = offlineSubmitSchema.parse(req.body);
+    assertCanChangePlan(req, dto.planTier);
     sendSuccess(res, await service.submitOfflinePayment(tenantOf(req), dto, actorOf(req)), 201);
   }));
 }

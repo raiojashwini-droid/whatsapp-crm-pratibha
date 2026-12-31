@@ -37,7 +37,7 @@ export function createBillingRouter(options: CreateBillingRouterOptions = {}): R
   router.get('/rate-card', asyncHandler(rates.overview));
   router.post('/rate-card', asyncHandler(rates.publish));
   router.delete('/rate-card/:id', asyncHandler(rates.cancel));
-  addSubscriptionAdminRoutes(router, new SubscriptionBillingService(getPrismaClient));
+  addSubscriptionAdminRoutes(router, new SubscriptionBillingService(getPrismaClient, env));
   addTaxAdminRoutes(router, new TaxDocumentService(getPrismaClient));
   addRefundAdminRoutes(router, new RefundService(getPrismaClient, env));
   router.get('/payment-followups', asyncHandler(controller.listFollowUps));

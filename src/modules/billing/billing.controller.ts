@@ -1,6 +1,6 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
-import { UnauthorizedError } from '../../common/errors/AppError';
+import { BadRequestError, UnauthorizedError } from '../../common/errors/AppError';
 import { sendSuccess } from '../../common/responses/apiResponse';
 import {
   adjustBillingDtoSchema,
@@ -36,6 +36,9 @@ export class BillingController {
         customerId: z.string().uuid().optional(),
       })
       .parse(req.query);
+    if (query.startDate && query.endDate && query.startDate > query.endDate) {
+      throw new BadRequestError('startDate cannot be after endDate');
+    }
     sendSuccess(res, await this.billingService.getReports(query));
   };
 

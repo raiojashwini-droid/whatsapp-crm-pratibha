@@ -382,6 +382,7 @@ export class WhatsAppDispatchService {
               amount: deduction.deducted,
               category: pricingCategory,
               campaignId: campaign.campaignId ?? null,
+              messageId: msg.id,
               note: `Refund for failed outbound WhatsApp message (${msg.id})`,
             })
             .catch((err) => this.logRefundError(err, msg.customerId, msg.id));
@@ -642,6 +643,7 @@ export class WhatsAppDispatchService {
           amount: deduction.deducted,
           category,
           campaignId: params.campaignId ?? null,
+          messageId: msgRecord.id,
           note: `Refund for failed WhatsApp ${params.type} message (${msgRecord.id})`,
         })
         .catch((err) => this.logRefundError(err, params.customerId, msgRecord.id));

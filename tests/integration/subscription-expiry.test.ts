@@ -344,11 +344,11 @@ describe('expiry sweep and notifications', () => {
     expect(m.notifications.every((x) => !String(x.message).includes('Legacy Co'))).toBe(true);
   });
 
-  it('renewal of an active subscription extends from the current expiry', async () => {
+  it('renewal of an active subscription calculates expiry from the purchase/activation date (not old expiry)', async () => {
     const m = createMock();
     const svc = new SubscriptionService(() => m.prisma);
     const out = await svc.renew(CUST_ACTIVE, { extendMonths: 3 }, { userId: SA_ID }, NOW);
-    expect(out.subscriptionExpiresAt!.toISOString()).toBe('2027-06-24T00:00:00.000Z');
+    expect(out.subscriptionExpiresAt!.toISOString()).toBe('2027-03-24T00:00:00.000Z');
   });
 
   it('releases claim and retries both reminder and expiry notifications when notification.create fails', async () => {

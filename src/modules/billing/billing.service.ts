@@ -2,10 +2,11 @@ import type { PrismaClient } from '@prisma/client';
 import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
 import { getPrismaClient } from '../../config/database';
 import { emptyTotals, totalsByCustomer, type LedgerTotals } from './ledgerTotals';
-import { HISTORY_FILTER } from '../wallet/ledgerEntry';
+import { HISTORY_FILTER, REFUND_PAYOUT_METHOD } from '../wallet/ledgerEntry';
 import type { AdjustBillingDto, ResolveFollowUpDto } from './billing.dto';
 import { rearmLowBalanceAlert } from '../wallet/walletAlerts';
 import { resolveRate } from '../rates/rateCard';
+import { readGstSettings } from '../invoices/gst';
 
 export interface BillingActorContext {
   userId: string;
@@ -288,37 +289,50 @@ export class BillingService {
    * Super Admin financial breakdown separating:
    * - Subscription revenue (Approved SubscriptionPayment)
    * - Wallet recharges (client liability/funds received, not platform revenue)
-   * - Platform fee revenue (deducted per message)
-   * - Refunds & released holds
-   * - Category-wise, country-wise, and business-wise breakdowns
+   * - Net WhatsApp Platform Fee revenue = Gross WhatsApp Deductions - Failed Message Refunds
+   * - LeadFinder Search queries & net search revenue (kept separate from WhatsApp messages)
+   * - Super Admin Manual Credit/Debit Adjustments (kept separate from revenue & refunds)
+   * - Category-wise, country-wise, and business-wise breakdowns using identical net rules
    */
   async getReports(query: { startDate?: string; endDate?: string; customerId?: string } = {}) {
     const prisma = this.getPrisma();
+    const WHATSAPP_CATEGORIES = new Set(['Marketing', 'Utility', 'Authentication', 'Service']);
     const createdAtFilter: { gte?: Date; lte?: Date } = {};
     if (query.startDate) createdAtFilter.gte = new Date(`${query.startDate}T00:00:00.000Z`);
     if (query.endDate) createdAtFilter.lte = new Date(`${query.endDate}T23:59:59.999Z`);
     const hasDate = Object.keys(createdAtFilter).length > 0;
 
     const txWhere = {
+      ...HISTORY_FILTER,
       ...(query.customerId ? { customerId: query.customerId } : {}),
       ...(hasDate ? { createdAt: createdAtFilter } : {}),
     };
     const subWhere = {
-      status: 'Approved' as const,
       ...(query.customerId ? { customerId: query.customerId } : {}),
       ...(hasDate ? { createdAt: createdAtFilter } : {}),
     };
+    const taxDocWhere = {
+      ...(query.customerId ? { customerId: query.customerId } : {}),
+      ...(hasDate ? { issuedAt: createdAtFilter } : {}),
+    };
 
-    const [customers, transactions, subscriptionPayments, releasedHolds, failedRecharges] =
+    const [customers, transactions, subscriptionPayments, releasedHolds, failedRecharges, taxDocuments, gstSettings] =
       await Promise.all([
         prisma.customer.findMany({
           where: { deletedAt: null, ...(query.customerId ? { id: query.customerId } : {}) },
-          select: { id: true, companyName: true, currency: true, walletBalance: true, reservedBalance: true },
+          select: {
+            id: true,
+            companyName: true,
+            currency: true,
+            walletBalance: true,
+            reservedBalance: true,
+            subscriptionStatus: true,
+            subscriptionExpiresAt: true,
+          },
         }),
         prisma.walletTransaction.findMany({
           where: txWhere,
           orderBy: { createdAt: 'desc' },
-          take: 2000,
           select: {
             id: true,
             customerId: true,
@@ -328,6 +342,7 @@ export class BillingService {
             quantity: true,
             amount: true,
             status: true,
+            paymentMethod: true,
             messageId: true,
             rateSnapshot: true,
             createdAt: true,
@@ -335,7 +350,16 @@ export class BillingService {
         }),
         prisma.subscriptionPayment.findMany({
           where: subWhere,
-          select: { id: true, customerId: true, netAmount: true, currency: true, months: true, paymentMode: true },
+          select: {
+            id: true,
+            customerId: true,
+            netAmount: true,
+            discountAmount: true,
+            currency: true,
+            months: true,
+            paymentMode: true,
+            status: true,
+          },
         }),
         prisma.messageHold.findMany({
           where: {
@@ -352,6 +376,20 @@ export class BillingService {
           },
           select: { customerId: true, orderReference: true, amount: true, currency: true, status: true, failedAttempts: true },
         }),
+        typeof prisma.taxDocument?.findMany === 'function'
+          ? prisma.taxDocument.findMany({
+              where: taxDocWhere,
+              select: {
+                id: true,
+                type: true,
+                taxableValue: true,
+                taxAmount: true,
+                total: true,
+                snapshot: true,
+              },
+            })
+          : Promise.resolve([]),
+        readGstSettings(prisma),
       ]);
 
     const customerNameMap = new Map(customers.map((c) => [c.id, c.companyName]));
@@ -359,47 +397,168 @@ export class BillingService {
 
     let subscriptionRevenue = 0;
     let walletRecharges = 0;
-    let platformFeeRevenue = 0;
+    let walletRefundedOut = 0;
+
+    let grossPlatformFeeRevenue = 0;
+    let failedMessageRefunds = 0;
+    let grossBilledMessages = 0;
+    let refundedMessages = 0;
     let informationalMetaCost = 0;
-    let refundsTotal = 0;
+
+    let grossSearchRevenue = 0;
+    let searchRefunds = 0;
+    let grossSearchQueries = 0;
+    let refundedSearchQueries = 0;
+
+    let manualCreditAdjustments = 0;
+    let manualDebitAdjustments = 0;
     let releasedHoldsTotal = 0;
 
-    const categoryEarnings = new Map<string, { quantity: number; platformFee: number }>();
-    const countryEarnings = new Map<string, { quantity: number; platformFee: number }>();
+    const categoryEarnings = new Map<
+      string,
+      {
+        grossQuantity: number;
+        refundedQuantity: number;
+        grossPlatformFee: number;
+        refundedAmount: number;
+      }
+    >();
+    const countryEarnings = new Map<
+      string,
+      {
+        grossQuantity: number;
+        refundedQuantity: number;
+        grossPlatformFee: number;
+        refundedAmount: number;
+      }
+    >();
     const businessMap = new Map<
       string,
       {
         customerId: string;
         companyName: string;
         walletBalance: number;
+        reservedBalance: number;
+        availableBalance: number;
         subscriptionRevenue: number;
         walletRecharges: number;
+        walletRefundedOut: number;
+        grossPlatformFeeRevenue: number;
+        failedMessageRefunds: number;
         platformFeeRevenue: number;
+        grossBilledMessages: number;
+        refundedMessages: number;
+        billedMessages: number;
+        grossSearchQueries: number;
+        refundedSearchQueries: number;
+        searchQueries: number;
+        grossSearchRevenue: number;
+        searchRefunds: number;
+        netSearchRevenue: number;
+        manualCreditAdjustments: number;
+        manualDebitAdjustments: number;
         refunds: number;
         releasedHolds: number;
-        billedMessages: number;
       }
     >();
 
+    let totalWalletBalance = 0;
+    let totalReservedBalance = 0;
+    let activeSubscriptions = 0;
+    let expiredSubscriptions = 0;
+    const nowTs = Date.now();
+
     for (const c of customers) {
+      const wb = Number(c.walletBalance);
+      const rb = Number(c.reservedBalance ?? 0);
+      const ab = round4(Math.max(0, wb - rb));
+      totalWalletBalance = round4(totalWalletBalance + wb);
+      totalReservedBalance = round4(totalReservedBalance + rb);
+      const isExpired =
+        c.subscriptionStatus === 'Expired' ||
+        (c.subscriptionExpiresAt ? new Date(c.subscriptionExpiresAt).getTime() <= nowTs : false);
+      if (isExpired) expiredSubscriptions += 1;
+      else if (c.subscriptionStatus === 'Active' || c.subscriptionExpiresAt) activeSubscriptions += 1;
+
       businessMap.set(c.id, {
         customerId: c.id,
         companyName: c.companyName,
-        walletBalance: Number(c.walletBalance),
+        walletBalance: wb,
+        reservedBalance: rb,
+        availableBalance: ab,
         subscriptionRevenue: 0,
         walletRecharges: 0,
+        walletRefundedOut: 0,
+        grossPlatformFeeRevenue: 0,
+        failedMessageRefunds: 0,
         platformFeeRevenue: 0,
+        grossBilledMessages: 0,
+        refundedMessages: 0,
+        billedMessages: 0,
+        grossSearchQueries: 0,
+        refundedSearchQueries: 0,
+        searchQueries: 0,
+        grossSearchRevenue: 0,
+        searchRefunds: 0,
+        netSearchRevenue: 0,
+        manualCreditAdjustments: 0,
+        manualDebitAdjustments: 0,
         refunds: 0,
         releasedHolds: 0,
-        billedMessages: 0,
       });
     }
 
+    let pendingSubscriptionPayments = 0;
+    let approvedOnlineSubscriptionPayments = 0;
+    let approvedOfflineSubscriptionPayments = 0;
+    let rejectedSubscriptionPayments = 0;
+    let couponDiscountTotal = 0;
+
     for (const sub of subscriptionPayments) {
+      if (sub.status === 'Pending') {
+        pendingSubscriptionPayments += 1;
+        continue;
+      }
+      if (sub.status === 'Rejected') {
+        rejectedSubscriptionPayments += 1;
+        continue;
+      }
+      if (sub.status !== 'Approved') continue;
+      if (sub.paymentMode === 'Online') approvedOnlineSubscriptionPayments += 1;
+      else approvedOfflineSubscriptionPayments += 1;
       const amt = Number(sub.netAmount);
+      couponDiscountTotal = round4(couponDiscountTotal + Number(sub.discountAmount ?? 0));
       subscriptionRevenue = round4(subscriptionRevenue + amt);
       const b = businessMap.get(sub.customerId);
       if (b) b.subscriptionRevenue = round4(b.subscriptionRevenue + amt);
+    }
+
+    let invoiceCount = 0;
+    let creditNoteCount = 0;
+    let invoicedTaxable = 0;
+    let invoicedGst = 0;
+    let creditedTaxable = 0;
+    let creditedGst = 0;
+    let cgstTotal = 0;
+    let sgstTotal = 0;
+    let igstTotal = 0;
+    for (const doc of taxDocuments) {
+      const taxable = Number(doc.taxableValue);
+      const tax = Number(doc.taxAmount);
+      const snap = (doc.snapshot as { cgst?: number; sgst?: number; igst?: number } | null) ?? null;
+      const sign = doc.type === 'CREDIT_NOTE' ? -1 : 1;
+      if (doc.type === 'CREDIT_NOTE') {
+        creditNoteCount += 1;
+        creditedTaxable = round4(creditedTaxable + taxable);
+        creditedGst = round4(creditedGst + tax);
+      } else {
+        invoiceCount += 1;
+        invoicedTaxable = round4(invoicedTaxable + taxable);
+        invoicedGst = round4(invoicedGst + tax);
+      }
+      cgstTotal = round4(cgstTotal + sign * Number(snap?.cgst ?? 0));
+      sgstTotal = round4(sgstTotal + sign * Number(snap?.sgst ?? 0));
+      igstTotal = round4(igstTotal + sign * Number(snap?.igst ?? 0));
     }
 
     for (const hold of releasedHolds) {
@@ -416,35 +575,136 @@ export class BillingService {
       const snap = (tx.rateSnapshot as { platformFee?: number; metaCostInfo?: number; countryCode?: string } | null) ?? null;
       const b = businessMap.get(tx.customerId);
 
+      // 1. Gateway payout refunds (money returned from wallet to customer bank/card)
+      if (tx.paymentMethod === REFUND_PAYOUT_METHOD) {
+        const delta = tx.type === 'Credit' ? -amt : amt;
+        walletRefundedOut = round4(walletRefundedOut + delta);
+        if (b) b.walletRefundedOut = round4(b.walletRefundedOut + delta);
+        continue;
+      }
+
+      // 2. Super Admin manual Credit/Debit Adjustments (strictly separated from revenue & refunds)
+      const isAdjustment = tx.entryType === 'Adjustment' || tx.paymentMethod === 'Admin Adjustment';
+      if (isAdjustment) {
+        if (tx.type === 'Credit') {
+          manualCreditAdjustments = round4(manualCreditAdjustments + amt);
+          if (b) b.manualCreditAdjustments = round4(b.manualCreditAdjustments + amt);
+        } else if (tx.type === 'Debit' || tx.type === 'Deduction') {
+          manualDebitAdjustments = round4(manualDebitAdjustments + amt);
+          if (b) b.manualDebitAdjustments = round4(b.manualDebitAdjustments + amt);
+        }
+        continue;
+      }
+
+      // 3. Wallet Recharges (client funds / liability, not revenue)
       if (tx.type === 'Recharge') {
         walletRecharges = round4(walletRecharges + amt);
         if (b) b.walletRecharges = round4(b.walletRecharges + amt);
-      } else if (tx.type === 'Credit' || tx.entryType === 'Refund') {
-        refundsTotal = round4(refundsTotal + amt);
-        if (b) b.refunds = round4(b.refunds + amt);
-      } else if (tx.type === 'Deduction' || tx.type === 'Debit') {
+        continue;
+      }
+
+      // 4. Failed-message & usage refunds (Credit / entryType=Refund)
+      if (tx.type === 'Credit' || tx.entryType === 'Refund') {
+        if (tx.category && WHATSAPP_CATEGORIES.has(tx.category)) {
+          failedMessageRefunds = round4(failedMessageRefunds + amt);
+          refundedMessages += qty;
+          if (b) {
+            b.failedMessageRefunds = round4(b.failedMessageRefunds + amt);
+            b.refundedMessages += qty;
+            b.refunds = round4(b.refunds + amt);
+          }
+          const catEntry = categoryEarnings.get(tx.category) ?? {
+            grossQuantity: 0,
+            refundedQuantity: 0,
+            grossPlatformFee: 0,
+            refundedAmount: 0,
+          };
+          catEntry.refundedQuantity += qty;
+          catEntry.refundedAmount = round4(catEntry.refundedAmount + amt);
+          categoryEarnings.set(tx.category, catEntry);
+
+          const cc = snap?.countryCode ?? 'GLOBAL';
+          const ccEntry = countryEarnings.get(cc) ?? {
+            grossQuantity: 0,
+            refundedQuantity: 0,
+            grossPlatformFee: 0,
+            refundedAmount: 0,
+          };
+          ccEntry.refundedQuantity += qty;
+          ccEntry.refundedAmount = round4(ccEntry.refundedAmount + amt);
+          countryEarnings.set(cc, ccEntry);
+        } else if (tx.category === 'LeadFinder_Search') {
+          searchRefunds = round4(searchRefunds + amt);
+          refundedSearchQueries += qty;
+          if (b) {
+            b.searchRefunds = round4(b.searchRefunds + amt);
+            b.refundedSearchQueries += qty;
+            b.refunds = round4(b.refunds + amt);
+          }
+        }
+        continue;
+      }
+
+      // 5. Usage deductions (WhatsApp messages vs LeadFinder searches)
+      if (tx.type === 'Deduction' || tx.type === 'Debit') {
         const fee = typeof snap?.platformFee === 'number' ? round4(snap.platformFee * qty) : amt;
         const metaInfo = typeof snap?.metaCostInfo === 'number' ? round4(snap.metaCostInfo * qty) : 0;
-        platformFeeRevenue = round4(platformFeeRevenue + fee);
-        informationalMetaCost = round4(informationalMetaCost + metaInfo);
-        if (b) {
-          b.platformFeeRevenue = round4(b.platformFeeRevenue + fee);
-          b.billedMessages += qty;
+
+        if (tx.category === 'LeadFinder_Search') {
+          grossSearchRevenue = round4(grossSearchRevenue + fee);
+          grossSearchQueries += qty;
+          if (b) {
+            b.grossSearchRevenue = round4(b.grossSearchRevenue + fee);
+            b.grossSearchQueries += qty;
+          }
+          continue;
         }
-        const cat = tx.category ?? 'Other';
-        const catEntry = categoryEarnings.get(cat) ?? { quantity: 0, platformFee: 0 };
-        categoryEarnings.set(cat, {
-          quantity: catEntry.quantity + qty,
-          platformFee: round4(catEntry.platformFee + fee),
-        });
-        const cc = snap?.countryCode ?? 'GLOBAL';
-        const ccEntry = countryEarnings.get(cc) ?? { quantity: 0, platformFee: 0 };
-        countryEarnings.set(cc, {
-          quantity: ccEntry.quantity + qty,
-          platformFee: round4(ccEntry.platformFee + fee),
-        });
+
+        if (tx.category && WHATSAPP_CATEGORIES.has(tx.category)) {
+          grossPlatformFeeRevenue = round4(grossPlatformFeeRevenue + fee);
+          grossBilledMessages += qty;
+          informationalMetaCost = round4(informationalMetaCost + metaInfo);
+          if (b) {
+            b.grossPlatformFeeRevenue = round4(b.grossPlatformFeeRevenue + fee);
+            b.grossBilledMessages += qty;
+          }
+          const catEntry = categoryEarnings.get(tx.category) ?? {
+            grossQuantity: 0,
+            refundedQuantity: 0,
+            grossPlatformFee: 0,
+            refundedAmount: 0,
+          };
+          catEntry.grossQuantity += qty;
+          catEntry.grossPlatformFee = round4(catEntry.grossPlatformFee + fee);
+          categoryEarnings.set(tx.category, catEntry);
+
+          const cc = snap?.countryCode ?? 'GLOBAL';
+          const ccEntry = countryEarnings.get(cc) ?? {
+            grossQuantity: 0,
+            refundedQuantity: 0,
+            grossPlatformFee: 0,
+            refundedAmount: 0,
+          };
+          ccEntry.grossQuantity += qty;
+          ccEntry.grossPlatformFee = round4(ccEntry.grossPlatformFee + fee);
+          countryEarnings.set(cc, ccEntry);
+        }
       }
     }
+
+    const netPlatformFeeRevenue = round4(grossPlatformFeeRevenue - failedMessageRefunds);
+    const netBilledMessages = Math.max(0, grossBilledMessages - refundedMessages);
+    const netSearchRevenue = round4(grossSearchRevenue - searchRefunds);
+    const netSearchQueries = Math.max(0, grossSearchQueries - refundedSearchQueries);
+    const refundsTotal = round4(failedMessageRefunds + searchRefunds);
+
+    const byBusiness = Array.from(businessMap.values()).map((b) => ({
+      ...b,
+      platformFeeRevenue: round4(b.grossPlatformFeeRevenue - b.failedMessageRefunds),
+      billedMessages: Math.max(0, b.grossBilledMessages - b.refundedMessages),
+      searchQueries: Math.max(0, b.grossSearchQueries - b.refundedSearchQueries),
+      netSearchRevenue: round4(b.grossSearchRevenue - b.searchRefunds),
+    }));
 
     const failedPaymentReports = failedRecharges
       .filter((r) => Array.isArray(r.failedAttempts) && r.failedAttempts.length > 0)
@@ -458,18 +718,82 @@ export class BillingService {
         failedAttempts: r.failedAttempts,
       }));
 
+    const totalAvailableBalance = round4(Math.max(0, totalWalletBalance - totalReservedBalance));
+    const gstConfigured =
+      gstSettings.gstRatePercent !== null && Boolean(gstSettings.sacCode && gstSettings.taxMode);
+
     return {
       summary: {
         subscriptionRevenue,
+        totalWalletBalance,
+        totalReservedBalance,
+        totalAvailableBalance,
         walletRechargesLiability: walletRecharges,
-        platformFeeRevenue,
+        walletRefundedOut,
+        grossPlatformFeeRevenue,
+        failedMessageRefunds,
+        platformFeeRevenue: netPlatformFeeRevenue,
+        netPlatformFeeRevenue,
+        grossBilledMessages,
+        refundedMessages,
+        billedMessages: netBilledMessages,
+        grossSearchQueries,
+        refundedSearchQueries,
+        searchQueries: netSearchQueries,
+        grossSearchRevenue,
+        searchRefunds,
+        netSearchRevenue,
+        manualCreditAdjustments,
+        manualDebitAdjustments,
         refundsTotal,
         releasedHoldsTotal,
         informationalMetaCost,
       },
-      byCategory: Array.from(categoryEarnings.entries()).map(([category, v]) => ({ category, ...v })),
-      byCountry: Array.from(countryEarnings.entries()).map(([countryCode, v]) => ({ countryCode, ...v })),
-      byBusiness: Array.from(businessMap.values()),
+      gstSummary: {
+        configured: gstConfigured,
+        gstRatePercent: gstSettings.gstRatePercent,
+        taxMode: gstSettings.taxMode,
+        sacCode: gstSettings.sacCode,
+        invoiceCount,
+        creditNoteCount,
+        invoicedTaxable,
+        invoicedGst,
+        creditedTaxable,
+        creditedGst,
+        netTaxable: round4(invoicedTaxable - creditedTaxable),
+        netGst: round4(invoicedGst - creditedGst),
+        cgst: cgstTotal,
+        sgst: sgstTotal,
+        igst: igstTotal,
+      },
+      subscriptionSummary: {
+        activeSubscriptions,
+        expiredSubscriptions,
+        pendingPayments: pendingSubscriptionPayments,
+        approvedOnlinePayments: approvedOnlineSubscriptionPayments,
+        approvedOfflinePayments: approvedOfflineSubscriptionPayments,
+        rejectedPayments: rejectedSubscriptionPayments,
+        couponDiscountTotal,
+      },
+      byCategory: Array.from(categoryEarnings.entries()).map(([category, v]) => ({
+        category,
+        grossQuantity: v.grossQuantity,
+        refundedQuantity: v.refundedQuantity,
+        quantity: Math.max(0, v.grossQuantity - v.refundedQuantity),
+        grossPlatformFee: v.grossPlatformFee,
+        refundedAmount: v.refundedAmount,
+        platformFee: round4(v.grossPlatformFee - v.refundedAmount),
+      })),
+      byCountry: Array.from(countryEarnings.entries()).map(([countryCode, v]) => ({
+        countryCode,
+        grossQuantity: v.grossQuantity,
+        refundedQuantity: v.refundedQuantity,
+        quantity: Math.max(0, v.grossQuantity - v.refundedQuantity),
+        grossPlatformFee: v.grossPlatformFee,
+        refundedAmount: v.refundedAmount,
+        platformFee: round4(v.grossPlatformFee - v.refundedAmount),
+      })),
+      byBusiness,
       failedPaymentReports,
     };
   }

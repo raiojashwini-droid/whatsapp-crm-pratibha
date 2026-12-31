@@ -173,7 +173,7 @@ export class RateCardService {
 
     return prisma.$transaction(async (tx) => {
       const targets = await this.affected(tx, currency, customerId);
-      const before = await this.prices(tx, targets, category, currency, effectiveFrom);
+      const before = await this.prices(tx, targets, category, currency, effectiveFrom, countryCode);
       const version = await tx.rateCardVersion.create({
         data: {
           category,
@@ -189,7 +189,7 @@ export class RateCardService {
           createdByUserId: actor.userId,
         },
       });
-      const after = await this.prices(tx, targets, category, currency, effectiveFrom);
+      const after = await this.prices(tx, targets, category, currency, effectiveFrom, countryCode);
       await this.notify(tx, category, currency, before, after, (from, to) =>
         `Your ${category} platform fee${countryCode ? ` (${countryCode})` : ''} changes from ${from} to ${to} ${currency} per message on ${dateIst(effectiveFrom)}.`
       );
@@ -213,11 +213,11 @@ export class RateCardService {
     const prisma = this.getPrisma();
     const version = await prisma.rateCardVersion.findUnique({ where: { id } });
     if (!version) throw new NotFoundError('Rate version not found');
-    const { category, currency, customerId, effectiveFrom } = version;
+    const { category, currency, customerId, countryCode, effectiveFrom } = version;
 
     return prisma.$transaction(async (tx) => {
       const targets = await this.affected(tx, currency, customerId);
-      const before = await this.prices(tx, targets, category, currency, effectiveFrom);
+      const before = await this.prices(tx, targets, category, currency, effectiveFrom, countryCode ?? null);
       const done = await tx.rateCardVersion.updateMany({
         where: { id, cancelledAt: null, effectiveFrom: { gt: now } },
         data: { cancelledAt: now },
@@ -225,7 +225,7 @@ export class RateCardService {
       if (done.count !== 1) {
         throw new BadRequestError('Only a rate that has not started can be cancelled.');
       }
-      const after = await this.prices(tx, targets, category, currency, effectiveFrom);
+      const after = await this.prices(tx, targets, category, currency, effectiveFrom, countryCode ?? null);
       await this.notify(tx, category, currency, before, after, (_from, to) =>
         `The ${category} rate change planned for ${dateIst(effectiveFrom)} is cancelled. The rate on that date will be ${to} ${currency} per message.`
       );
@@ -252,11 +252,12 @@ export class RateCardService {
     customerIds: string[],
     category: PricingCategory,
     currency: string,
-    at: Date
+    at: Date,
+    countryCode: string | null = null
   ) {
     const prices = new Map<string, number | null>();
     for (const customerId of customerIds) {
-      const rate = await resolveRate(tx, { category, currency, customerId, at });
+      const rate = await resolveRate(tx, { category, currency, customerId, countryCode, at });
       prices.set(customerId, rate?.price ?? null);
     }
     return prices;

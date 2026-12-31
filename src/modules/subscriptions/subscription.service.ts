@@ -5,7 +5,6 @@ import { getPrismaClient } from '../../config/database';
 import {
   addMonthsUtc,
   isSubscriptionBlocked,
-  isSubscriptionExpired,
   startOfTodayUtc,
 } from './subscription.utils';
 
@@ -46,18 +45,10 @@ export async function extendSubscription(
   const existing = await tx.customer.findFirst({ where: { id: customerId, deletedAt: null } });
   if (!existing) throw new NotFoundError('Customer workspace not found');
 
-  const stillActive =
-    existing.subscriptionExpiresAt !== null &&
-    existing.subscriptionExpiresAt !== undefined &&
-    !isSubscriptionExpired(existing.subscriptionExpiresAt, now);
-
-  // Active: extend from the current expiry (no lost time). Expired/none: restart from today.
-  const start = stillActive ? existing.subscriptionStartDate ?? startOfTodayUtc(now) : startOfTodayUtc(now);
-  const baseExpiry = stillActive ? existing.subscriptionExpiresAt! : startOfTodayUtc(now);
-  const newExpiry = addMonthsUtc(baseExpiry, input.extendMonths);
-  const durationMonths = stillActive
-    ? (existing.subscriptionDurationMonths ?? 0) + input.extendMonths
-    : input.extendMonths;
+  // Always calculate subscription expiry from the actual purchase/activation date (never from an old expiry date).
+  const start = startOfTodayUtc(now);
+  const newExpiry = addMonthsUtc(start, input.extendMonths);
+  const durationMonths = input.extendMonths;
 
   const updated = await tx.customer.update({
     where: { id: customerId },
