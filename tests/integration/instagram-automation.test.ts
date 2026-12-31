@@ -581,6 +581,93 @@ describe('Instagram Lead Ads ingestion', () => {
     expect(noConsentData.whatsappOptIn).toBeUndefined();
     expect(noConsentData.consentText).toBeUndefined();
     expect(noConsentData.consentTimestamp).toBeUndefined();
+
+    // Uses mapped.optInText and mapped.optInTimestamp as fallbacks when an explicit opt-in answer exists
+    ingest.processInboundEvent.mockClear();
+    db.leadSources[0].fieldMapping = {
+      custom_consent_copy: 'optInText',
+      custom_consent_time: 'optInTimestamp',
+    };
+    meta.fetchMetaLeadGenDetails.mockResolvedValue(
+      details({
+        created_time: undefined,
+        field_data: [
+          ...details().field_data,
+          { name: 'whatsapp_opt_in', values: ['Yes'] },
+          { name: 'custom_consent_copy', values: ['I agree to receive WhatsApp updates'] },
+          { name: 'custom_consent_time', values: ['2026-12-22T11:45:00Z'] },
+        ],
+      })
+    );
+    await svc.processLeadGen({ pageId: 'page-A', leadgenId: 'lg-consent-3' });
+    expect(ingest.processInboundEvent.mock.calls[0]![0].dto.data).toMatchObject({
+      whatsappOptIn: true,
+      consentText: 'I agree to receive WhatsApp updates',
+      consentTimestamp: '2026-12-22T11:45:00.000Z',
+    });
+
+    // Never marks Opted_In from mapped.optInText / optInTimestamp alone without an explicit opt-in answer
+    ingest.processInboundEvent.mockClear();
+    meta.fetchMetaLeadGenDetails.mockResolvedValue(
+      details({
+        created_time: undefined,
+        field_data: [
+          ...details().field_data,
+          { name: 'custom_consent_copy', values: ['I agree to receive WhatsApp updates'] },
+          { name: 'custom_consent_time', values: ['2026-12-22T11:45:00Z'] },
+        ],
+      })
+    );
+    await svc.processLeadGen({ pageId: 'page-A', leadgenId: 'lg-consent-4' });
+    const textOnlyData = ingest.processInboundEvent.mock.calls[0]![0].dto.data;
+    expect(textOnlyData.whatsappOptIn).toBeUndefined();
+    expect(textOnlyData.consentText).toBeUndefined();
+    expect(textOnlyData.consentTimestamp).toBeUndefined();
+
+    // Also never marks Opted_In from unmapped opt_in_text / opt_in_timestamp alone
+    ingest.processInboundEvent.mockClear();
+    db.leadSources[0].fieldMapping = {};
+    meta.fetchMetaLeadGenDetails.mockResolvedValue(
+      details({
+        created_time: undefined,
+        field_data: [
+          ...details().field_data,
+          { name: 'opt_in_text', values: ['I agree to receive WhatsApp updates'] },
+          { name: 'opt_in_timestamp', values: ['2026-12-22T11:45:00Z'] },
+        ],
+      })
+    );
+    await svc.processLeadGen({ pageId: 'page-A', leadgenId: 'lg-consent-5' });
+    const unmappedTextOnlyData = ingest.processInboundEvent.mock.calls[0]![0].dto.data;
+    expect(unmappedTextOnlyData.whatsappOptIn).toBeUndefined();
+    expect(unmappedTextOnlyData.consentText).toBeUndefined();
+    expect(unmappedTextOnlyData.consentTimestamp).toBeUndefined();
+
+    // Keeps created_time and consentText ahead of optInTimestamp / optInText fallbacks when both are present
+    ingest.processInboundEvent.mockClear();
+    db.leadSources[0].fieldMapping = {
+      primary_text: 'consentText',
+      fallback_text: 'optInText',
+      fallback_time: 'optInTimestamp',
+    };
+    meta.fetchMetaLeadGenDetails.mockResolvedValue(
+      details({
+        created_time: '2026-12-20T09:30:00+0000',
+        field_data: [
+          ...details().field_data,
+          { name: 'whatsapp_opt_in', values: ['Yes'] },
+          { name: 'primary_text', values: ['Primary consent copy'] },
+          { name: 'fallback_text', values: ['Fallback consent copy'] },
+          { name: 'fallback_time', values: ['2026-12-22T11:45:00Z'] },
+        ],
+      })
+    );
+    await svc.processLeadGen({ pageId: 'page-A', leadgenId: 'lg-consent-6' });
+    expect(ingest.processInboundEvent.mock.calls[0]![0].dto.data).toMatchObject({
+      whatsappOptIn: true,
+      consentText: 'Primary consent copy',
+      consentTimestamp: '2026-12-20T09:30:00.000Z',
+    });
   });
 
   it('auto-assigns newly created leads (balanced round-robin) unless disabled for the source', async () => {

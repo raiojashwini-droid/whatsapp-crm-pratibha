@@ -437,7 +437,8 @@ export class InstagramService {
   private extractConsentEvidence(
     mappedData: Record<string, unknown>,
     fieldData: Array<{ name: string; values: string[] }>,
-    createdTime?: string
+    createdTime?: string,
+    fieldMapping: Record<string, unknown> = {}
   ): {
     status: 'Opted_In' | 'Opted_Out';
     fieldName: string | null;
@@ -445,21 +446,41 @@ export class InstagramService {
     consentText: string | null;
     consentTimestamp: string | null;
   } | null {
-    const parsedTimestamp =
-      typeof createdTime === 'string' &&
-      createdTime.trim().length > 0 &&
-      !Number.isNaN(new Date(createdTime).getTime())
-        ? new Date(createdTime).toISOString()
+    const parseTimestamp = (rawTs: unknown): string | null =>
+      typeof rawTs === 'string' &&
+      rawTs.trim().length > 0 &&
+      !Number.isNaN(new Date(rawTs).getTime())
+        ? new Date(rawTs).toISOString()
         : null;
+
+    const parsedTimestamp =
+      parseTimestamp(createdTime) ?? parseTimestamp(mappedData.optInTimestamp);
 
     const explicitConsentText =
       typeof mappedData.consentText === 'string' && mappedData.consentText.trim().length > 0
         ? mappedData.consentText.trim()
-        : null;
+        : typeof mappedData.optInText === 'string' && mappedData.optInText.trim().length > 0
+          ? mappedData.optInText.trim()
+          : null;
+
+    // Fields mapped to consent text/timestamp metadata must never be treated as an explicit opt-in answer.
+    const consentMetaTargets = new Set(['optInText', 'consentText', 'optInTimestamp', 'consentTimestamp']);
+    const consentMetaSources = new Set(
+      Object.entries(fieldMapping)
+        .filter(([, target]) => typeof target === 'string' && consentMetaTargets.has(target))
+        .map(([src]) => src.trim().toLowerCase())
+    );
 
     // Collect every explicit answer; when answers conflict an explicit opt-out always wins.
     let firstOptIn: ReturnType<InstagramService['extractConsentEvidence']> = null;
     for (const f of fieldData) {
+      const normalizedName = f.name.trim().toLowerCase();
+      if (
+        consentMetaSources.has(normalizedName) ||
+        /(?:opt[\s_-]?in|consent)[\s_-]*(?:text|timestamp)/i.test(f.name)
+      ) {
+        continue;
+      }
       if (/(opt[\s_-]?in|consent|whatsapp[\s_-]*(updates|messages|contact))/i.test(f.name)) {
         const rawValue = typeof f.values?.[0] === 'string' ? f.values[0].trim() : '';
         const parsed = parseExplicitConsent(rawValue);
@@ -577,7 +598,8 @@ export class InstagramService {
     const consentEvidence = this.extractConsentEvidence(
       mapped,
       details.field_data ?? [],
-      details.created_time
+      details.created_time,
+      target.mapping
     );
 
     const result = await this.ingestService.processInboundEvent({
