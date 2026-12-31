@@ -23,7 +23,7 @@ export const publishRateDtoSchema = z
     customerId: z.string().uuid().optional(),
     metaCost: amount.nullish(),
     margin: amount.nullish(),
-    platformFeeOnly: z.boolean().default(true),
+    platformFeeOnly: z.boolean().optional(),
     isActive: z.boolean().default(true),
     useStandard: z.boolean().optional(),
     effectiveFrom: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'effectiveFrom must be YYYY-MM-DD').optional(),

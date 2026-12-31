@@ -30,6 +30,11 @@ export function createEnforceSubscription(service: SubscriptionService, env?: Ap
         next();
         return;
       }
+      // Allow expired Business Admins to view their subscription quote and pay/submit proof to self-renew.
+      if (req.path === '/wallet/subscription' || req.path.startsWith('/wallet/subscription/')) {
+        next();
+        return;
+      }
       await service.assertWorkspaceActive(claims.customerId);
       next();
     } catch (err) {

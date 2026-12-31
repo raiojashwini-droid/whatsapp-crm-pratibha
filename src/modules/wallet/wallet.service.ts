@@ -1169,8 +1169,8 @@ export class WalletService {
     const prisma = this.getPrisma();
     const quantity = Math.max(1, input.quantity ?? 1);
 
-    const walletCurrency = await currencyOf(prisma, input.customerId);
-    if (walletCurrency.toUpperCase() !== 'INR') {
+    const walletCurrency = (await currencyOf(prisma, input.customerId)).toUpperCase();
+    if (walletCurrency !== 'INR') {
       return { ok: false, reason: 'NO_RATE', required: 0, availableBalance: 0 };
     }
 
