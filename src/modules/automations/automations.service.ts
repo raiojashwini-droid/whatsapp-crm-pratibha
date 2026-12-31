@@ -1738,6 +1738,7 @@ export class AutomationsService {
         });
       }
     } else {
+      execStatus = 'Failed';
       execReason = 'Dispatch service unavailable in current context';
     }
 
@@ -2998,13 +2999,22 @@ export class AutomationsService {
         );
         if (steps.length === 0) continue;
         const { quietHours, timeZone } = await this.resolveQuietWindow(prisma, rule.customerId, rule);
-        if (isWithinQuietHours(quietHours, now, timeZone)) continue;
+        const inQuietHours = isWithinQuietHours(quietHours, now, timeZone);
 
         const context = { rule, now, quietHours, timeZone, since: new Date(recipe.effectiveFrom) };
+        if (recipe.kind === 'appointment') {
+          const runnableSteps = inQuietHours
+            ? steps.filter((step) => step.name === 'confirmation')
+            : steps;
+          if (runnableSteps.length > 0) {
+            await this.runAppointmentRecipe(context, runnableSteps);
+          }
+          continue;
+        }
+        if (inQuietHours) continue;
+
         if (recipe.kind === 'birthday') {
           await this.runBirthdayRecipe(context, recipe.sendTime, steps[0]!);
-        } else if (recipe.kind === 'appointment') {
-          await this.runAppointmentRecipe(context, steps);
         } else if (recipe.kind === 'custom') {
           await this.runCustomRecipe(context, recipe, steps);
         } else {
@@ -3254,15 +3264,23 @@ export class AutomationsService {
       .filter(({ target }) => target >= sinceDay);
     if (targets.length === 0) return;
 
+    const isCustomerSince =
+      recipe.dateField.source === 'builtin' && recipe.dateField.key === 'customer_since';
     const candidates: Candidate[] = [];
     await this.forEachDateRecord(rule.customerId, recipe, undefined, async (record) => {
       const date = record.date;
-      if (!date) return;
+      if (!date || Number.isNaN(date.getTime())) return;
+      const baseDay = isCustomerSince
+        ? (() => {
+            const local = getLocalPartsInTimeZone(date, context.timeZone);
+            return Date.UTC(local.year, local.month - 1, local.day);
+          })()
+        : dayOf(date);
       for (const { step, target } of targets) {
-        if (!occursOn(dayOf(date), target, recipe.repeat)) continue;
+        if (!occursOn(baseDay, target, recipe.repeat)) continue;
         candidates.push({
           id: record.id,
-          date,
+          date: isCustomerSince ? new Date(baseDay) : date,
           mark: importMarkOf(recipe.dateField, record),
           step,
           check: () => this.checkCustomRecord(context, recipe, record.id, target, dateKey),
@@ -3392,12 +3410,22 @@ export class AutomationsService {
       },
     });
     const { source, key } = recipe.dateField;
+    const isCustomerSince = source === 'builtin' && key === 'customer_since';
     const date = record.date;
+    const baseDay =
+      date && !Number.isNaN(date.getTime())
+        ? isCustomerSince
+          ? (() => {
+              const local = getLocalPartsInTimeZone(date, context.timeZone);
+              return Date.UTC(local.year, local.month - 1, local.day);
+            })()
+          : date.getTime()
+        : null;
     const problem =
       record.problem ??
-      (!date || date.getTime() !== dayOf(date)
+      (baseDay === null || (!isCustomerSince && date!.getTime() !== dayOf(date!))
         ? 'date is missing or unclear'
-        : !occursOn(date.getTime(), target, recipe.repeat)
+        : !occursOn(baseDay, target, recipe.repeat)
           ? 'date changed'
           : key === 'appointment_date' && source === 'builtin' && this.isTooLate(context, record, target)
             ? 'too close to the appointment time'

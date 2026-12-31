@@ -1,4 +1,5 @@
 import { applyNewLeadSettings, type NewLead } from '../leads/leadAutomation';
+import type { AutomationsService } from '../automations/automations.service';
 import {
   parseTelegramLinkToken,
   verifyTelegramLinkToken,
@@ -528,6 +529,7 @@ export class WebhooksService {
   }) => Promise<void>;
   private onMetaLeadGen?: (payload: MetaLeadGenHookPayload) => Promise<void>;
   private writeBack?: Pick<WriteBack, 'status' | 'reply'>;
+  private automationsService?: Pick<AutomationsService, 'fireEventTrigger'>;
   private onInstagramComment?: (payload: InstagramCommentHookPayload) => Promise<void>;
   private onInstagramMessage?: (payload: InstagramMessageHookPayload) => Promise<void>;
 
@@ -572,6 +574,10 @@ export class WebhooksService {
 
   setWriteBack(writeBack: Pick<WriteBack, 'status' | 'reply'>): void {
     this.writeBack = writeBack;
+  }
+
+  setAutomationsService(automations: Pick<AutomationsService, 'fireEventTrigger'>): void {
+    this.automationsService = automations;
   }
 
   setMetaLeadGenHandler(handler: (payload: MetaLeadGenHookPayload) => Promise<void>): void {
@@ -918,7 +924,10 @@ export class WebhooksService {
       if (!recorded) {
         // The lead is saved; its new-lead settings must not be lost with the retry
         if (saved.leadCreated) {
-          await applyNewLeadSettings(prisma, saved.lead, { source: 'Click-to-WhatsApp' });
+          await applyNewLeadSettings(prisma, saved.lead, {
+            source: 'Click-to-WhatsApp',
+            automations: this.automationsService,
+          });
         }
         throw new Error('The ad click could not be saved');
       }
@@ -959,7 +968,12 @@ export class WebhooksService {
       where: { id: message.id },
       data: { metadata: metadata as Prisma.InputJsonValue },
     });
-    if (newLead) await applyNewLeadSettings(prisma, newLead, { source: 'Click-to-WhatsApp' });
+    if (newLead) {
+      await applyNewLeadSettings(prisma, newLead, {
+        source: 'Click-to-WhatsApp',
+        automations: this.automationsService,
+      });
+    }
   }
 
   async processMetaWebhook(payload: MetaWebhookPayload) {
@@ -1659,7 +1673,10 @@ export class WebhooksService {
               }).catch(() => {});
             }
             if (newAdLead) {
-              await applyNewLeadSettings(prisma, newAdLead, { source: 'Click-to-WhatsApp' });
+              await applyNewLeadSettings(prisma, newAdLead, {
+                source: 'Click-to-WhatsApp',
+                automations: this.automationsService,
+              });
             }
 
             if (

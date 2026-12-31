@@ -4,6 +4,7 @@ const pdfParse = require('pdf-parse/lib/pdf-parse') as (
   dataBuffer: Buffer
 ) => Promise<{ text?: string; numpages?: number }>;
 import { applyNewLeadSettings } from '../leads/leadAutomation';
+import type { AutomationsService } from '../automations/automations.service';
 import crypto from 'node:crypto';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
@@ -245,6 +246,7 @@ export interface AiActorContext {
 
 export class AiAgentService {
   private readonly providerRegistry: AiProviderRegistry;
+  private automationsService?: Pick<AutomationsService, 'fireEventTrigger'>;
 
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
@@ -256,6 +258,10 @@ export class AiAgentService {
     private readonly appointments?: AppointmentsService
   ) {
     this.providerRegistry = providerRegistry ?? new AiProviderRegistry(this.env.OPENAI_MODEL, fetch, this.env.OPENAI_FALLBACK_MODEL);
+  }
+
+  setAutomationsService(automations: Pick<AutomationsService, 'fireEventTrigger'>): void {
+    this.automationsService = automations;
   }
 
   private resolveCustomerId(dtoCustomerId: string | undefined, actor: AiActorContext): string {
@@ -1176,10 +1182,11 @@ export class AiAgentService {
       let direct: string | null = null;
       let unsure = false;
       for (const call of completion.toolCalls) {
-        const run = this.appointments && call.name.startsWith('propose_') ? runBookingTool : runAiTool;
-        const outcome = await run({ prisma, ...context, call, now }).catch(
-          () => ({ kind: 'handover' }) as const
-        );
+        const outcome = await (
+          this.appointments && call.name.startsWith('propose_')
+            ? runBookingTool({ prisma, ...context, call, now })
+            : runAiTool({ prisma, ...context, call, now, automations: this.automationsService })
+        ).catch(() => ({ kind: 'handover' }) as const);
         if (outcome.kind === 'handover') unsure = true;
         else if (outcome.kind === 'reply') direct = neutralizeUntrustedText(outcome.text);
         else {
@@ -1681,7 +1688,11 @@ export class AiAgentService {
         },
         'merge_preserve'
       )
-        .then((r) => (r.leadCreated ? applyNewLeadSettings(prisma, r.lead) : undefined))
+        .then((r) =>
+          r.leadCreated
+            ? applyNewLeadSettings(prisma, r.lead, { automations: this.automationsService })
+            : undefined
+        )
         .catch(() => {});
     }
 
@@ -1873,7 +1884,11 @@ export class AiAgentService {
         },
         'merge_preserve'
       )
-        .then((r) => (r.leadCreated ? applyNewLeadSettings(prisma, r.lead) : undefined))
+        .then((r) =>
+          r.leadCreated
+            ? applyNewLeadSettings(prisma, r.lead, { automations: this.automationsService })
+            : undefined
+        )
         .catch(() => {});
     }
 

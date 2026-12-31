@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { applyNewLeadSettings } from '../leads/leadAutomation';
+import type { AutomationsService } from '../automations/automations.service';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { isGoogleDataSource, SCRAPER_PLACE_ID_SOURCE } from '../../common/constants/googleData';
@@ -201,6 +202,7 @@ export class GoogleService {
   private readonly dailySearchLimit: number;
   private readonly pollIntervalMs: number;
   private readonly maxPollAttempts: number;
+  private automationsService?: Pick<AutomationsService, 'fireEventTrigger'>;
 
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
@@ -213,6 +215,10 @@ export class GoogleService {
     this.dailySearchLimit = options.dailySearchLimit ?? 25;
     this.pollIntervalMs = options.pollIntervalMs ?? 3_000;
     this.maxPollAttempts = options.maxPollAttempts ?? 120;
+  }
+
+  setAutomationsService(automations: Pick<AutomationsService, 'fireEventTrigger'>): void {
+    this.automationsService = automations;
   }
 
   private getGoScraperClient(): GoScraperClient | null {
@@ -1254,7 +1260,12 @@ export class GoogleService {
           },
           strategy
         );
-        if (result.leadCreated) await applyNewLeadSettings(prisma, result.lead, { source: 'Google Places' });
+        if (result.leadCreated) {
+          await applyNewLeadSettings(prisma, result.lead, {
+            source: 'Google Places',
+            automations: this.automationsService,
+          });
+        }
 
         if (result.action === 'created') {
           imported += 1;

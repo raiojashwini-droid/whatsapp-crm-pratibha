@@ -85,6 +85,9 @@ const googleService = new GoogleService(getPrismaClient, env, { walletService })
 const ingestService = new IngestService(getPrismaClient, env, automationsService);
 const webhooksService = new WebhooksService(getPrismaClient, env);
 webhooksService.setWriteBack(writeBack);
+webhooksService.setAutomationsService(automationsService);
+googleService.setAutomationsService(automationsService);
+aiAgentService.setAutomationsService(automationsService);
 
 webhooksService.setInboundMessageHandler(async (payload) => {
   await aiAgentService.handleInboundWhatsAppMessage(payload);

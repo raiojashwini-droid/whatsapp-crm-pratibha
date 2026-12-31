@@ -11,6 +11,7 @@ import {
   getLocalPartsInTimeZone,
   normalizeTimeZone,
   parseAppointmentDateTime,
+  type AutomationsService,
 } from '../automations/automations.service';
 import { applyNewLeadSettings } from '../leads/leadAutomation';
 import { upsertSharedLeadSafe } from '../leads/sharedLead.utils';
@@ -229,6 +230,7 @@ export async function runAiTool(params: {
   settings: AiToolsSettings;
   call: AiToolCall;
   now: Date;
+  automations?: Pick<AutomationsService, 'fireEventTrigger'>;
 }): Promise<ToolOutcome> {
   const { prisma, customerId, conversationId, settings, call, now } = params;
   let args: Record<string, unknown> = {};
@@ -277,6 +279,8 @@ export async function runAiTool(params: {
     },
     'merge_preserve'
   );
-  if (saved.leadCreated) await applyNewLeadSettings(prisma, saved.lead).catch(() => {});
+  if (saved.leadCreated) {
+    await applyNewLeadSettings(prisma, saved.lead, { automations: params.automations }).catch(() => {});
+  }
   return { kind: 'result', content: 'The interest is saved for the team.', leadCaptured: true };
 }
