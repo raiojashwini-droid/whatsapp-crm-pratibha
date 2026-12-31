@@ -102,6 +102,7 @@ export interface RefundMessageDeductionInput {
   amount: number;
   category?: PricingCategory;
   campaignId?: string | null;
+  messageId?: string | null;
   note?: string;
 }
 
@@ -1582,6 +1583,7 @@ export class WalletService {
         data: {
           customerId: input.customerId,
           campaignId: input.campaignId ?? null,
+          messageId: input.messageId ?? null,
           type: 'Credit',
           entryType: 'Refund',
           category: input.category ?? null,
@@ -1618,7 +1620,7 @@ export class WalletService {
 
       const message = await tx.message.findFirst({
         where: { id: input.messageId, customerId: input.customerId },
-        select: { status: true, externalMessageId: true },
+        select: { status: true, externalMessageId: true, chargeAttempt: true },
       });
       if (!message || message.status !== input.expect.status) return { refunded: 0 };
       if (
@@ -1628,8 +1630,18 @@ export class WalletService {
         return { refunded: 0 };
       }
 
-      const { key, charge } = await findLatestCharge(tx, messageChargeKey(input.messageId));
-      const hold = await tx.messageHold?.findUnique({ where: { chargeKey: key } });
+      const attempt = (message as { chargeAttempt?: number }).chargeAttempt ?? 1;
+      let latest = await findLatestCharge(tx, messageChargeKey(input.messageId, attempt));
+      let hold = await tx.messageHold?.findUnique({ where: { chargeKey: latest.key } });
+      if (!hold && !latest.charge && attempt > 1) {
+        const legacy = await findLatestCharge(tx, messageChargeKey(input.messageId, 1));
+        const legacyHold = await tx.messageHold?.findUnique({ where: { chargeKey: legacy.key } });
+        if (legacyHold || legacy.charge) {
+          latest = legacy;
+          hold = legacyHold;
+        }
+      }
+      const { key, charge } = latest;
       if (hold) {
         // Held: nothing was debited, so release it. Debited: Meta confirmed delivery.
         if (hold.status === 'Held') await this.releaseHeld(tx, hold, 'send_failed');
@@ -1657,6 +1669,7 @@ export class WalletService {
         data: {
           customerId: input.customerId,
           campaignId: charge.campaignId,
+          messageId: input.messageId,
           type: 'Credit',
           entryType: 'Refund',
           category: charge.category,

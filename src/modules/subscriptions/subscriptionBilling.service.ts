@@ -15,6 +15,7 @@ import {
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import { extendSubscription, type SubscriptionActor } from './subscription.service';
+import { addMonthsUtc, startOfTodayUtc } from './subscription.utils';
 
 const SETTING_KEY = 'billing.subscription';
 /** The agreed price. Other currencies have none until the Super Admin sets one. */
@@ -129,8 +130,7 @@ export class SubscriptionBillingService {
       await tx.customer.update({
         where: { id: customerId },
         data: {
-          customSubscriptionPrices:
-            Object.keys(next).length > 0 ? (next as Prisma.InputJsonValue) : undefined,
+          customSubscriptionPrices: next as Prisma.InputJsonValue,
         },
       });
       await tx.auditLog.create({
@@ -595,28 +595,47 @@ export class SubscriptionBillingService {
     actor: SubscriptionActor,
     now = new Date()
   ) {
-    const prisma = this.getPrisma();
-    const existing = await prisma.subscriptionPayment.findUnique({ where: { id: paymentId } });
-    if (!existing) throw new NotFoundError('Subscription payment not found');
-    if (existing.status !== 'Pending') {
-      throw new BadRequestError(`Payment is already ${existing.status}`);
-    }
-    const updated = await prisma.subscriptionPayment.update({
-      where: { id: paymentId },
-      data: {
-        status: 'Rejected',
-        reviewedByUserId: actor.userId,
-        reviewedAt: now,
-        rejectionReason: rejectionReason.trim().slice(0, 500),
-      },
+    return this.getPrisma().$transaction(async (tx) => {
+      const existing = await tx.subscriptionPayment.findUnique({ where: { id: paymentId } });
+      if (!existing) throw new NotFoundError('Subscription payment not found');
+      await tx.$queryRaw`SELECT "id" FROM "Customer" WHERE "id" = ${existing.customerId}::uuid FOR UPDATE`;
+
+      const payment = await tx.subscriptionPayment.findUnique({ where: { id: paymentId } });
+      if (!payment) throw new NotFoundError('Subscription payment not found');
+      if (payment.status !== 'Pending') {
+        throw new BadRequestError(`Payment is already ${payment.status}`);
+      }
+      const cleanReason = rejectionReason.trim().slice(0, 500);
+      const updated = await tx.subscriptionPayment.update({
+        where: { id: paymentId },
+        data: {
+          status: 'Rejected',
+          reviewedByUserId: actor.userId,
+          reviewedAt: now,
+          rejectionReason: cleanReason,
+        },
+      });
+      await tx.auditLog.create({
+        data: {
+          customerId: payment.customerId,
+          actorUserId: actor.userId,
+          action: 'SUBSCRIPTION_PAYMENT_REJECTED',
+          resourceType: 'SubscriptionPayment',
+          resourceId: paymentId,
+          ipAddress: actor.ipAddress?.slice(0, 64),
+          userAgent: actor.userAgent?.slice(0, 255),
+          beforeState: { status: payment.status },
+          afterState: { status: 'Rejected', rejectionReason: cleanReason },
+        },
+      });
+      return {
+        ...updated,
+        unitPrice: Number(updated.unitPrice),
+        grossAmount: Number(updated.grossAmount),
+        discountAmount: Number(updated.discountAmount),
+        netAmount: Number(updated.netAmount),
+      };
     });
-    return {
-      ...updated,
-      unitPrice: Number(updated.unitPrice),
-      grossAmount: Number(updated.grossAmount),
-      discountAmount: Number(updated.discountAmount),
-      netAmount: Number(updated.netAmount),
-    };
   }
 
   /** Records money already received (Super Admin direct entry), counts coupon once and extends subscription. */
@@ -679,7 +698,7 @@ export class SubscriptionBillingService {
   private async price(db: Db, customerId: string, months: number, couponCode: string | undefined, now: Date) {
     const customer = await db.customer.findFirst({
       where: { id: customerId, deletedAt: null },
-      select: { currency: true, customSubscriptionPrices: true },
+      select: { currency: true, customSubscriptionPrices: true, subscriptionExpiresAt: true },
     });
     if (!customer) throw new NotFoundError('Customer workspace not found');
     const { currency } = customer;
@@ -708,6 +727,8 @@ export class SubscriptionBillingService {
       const value = Number(coupon.value);
       discountAmount = round2(Math.min(grossAmount, coupon.type === 'PERCENT' ? (grossAmount * value) / 100 : value));
     }
+    const currentExpiresAt = customer.subscriptionExpiresAt ?? null;
+    const newExpiresAt = addMonthsUtc(startOfTodayUtc(now), months);
     return {
       coupon,
       currency,
@@ -717,6 +738,8 @@ export class SubscriptionBillingService {
       grossAmount,
       discountAmount,
       netAmount: round2(grossAmount - discountAmount),
+      currentExpiresAt,
+      newExpiresAt,
     };
   }
 }

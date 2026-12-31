@@ -63,7 +63,8 @@ export const updateWalletAutomationDtoSchema = z
 
 export const rechargeIntentDtoSchema = z
   .object({
-    amount: z.coerce.number().positive('Amount must be greater than 0').max(100000),
+    // Razorpay's smallest order is 1.00; the wallet screen states the same 1 to 100,000 range.
+    amount: z.coerce.number().min(1, 'Minimum recharge amount is 1.00').max(100000),
     paymentMethod: z.string().trim().min(2).max(64).default('Razorpay'),
     // Defaults to the wallet's own currency.
     currency: z.string().trim().min(3).max(8).optional(),

@@ -33,10 +33,10 @@ const settingsSchema = z
 
 const detailsSchema = z
   .object({
-    legalName: z.string().trim().max(191).optional(),
+    legalName: z.string().trim().min(2, 'Legal name is required').max(191),
     gstin: z.union([z.literal(''), gstin]).optional(),
-    address: z.string().trim().max(500).optional(),
-    stateCode: z.union([z.literal(''), stateCode]).optional(),
+    address: z.string().trim().min(5, 'Billing address is required').max(500),
+    stateCode,
   })
   .strict();
 

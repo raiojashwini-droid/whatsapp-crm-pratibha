@@ -39,7 +39,7 @@ export function createWalletRouter(options: CreateWalletRouterOptions = {}): Rou
     enforceTenantScope()
   );
 
-  addSubscriptionWorkspaceRoutes(router, new SubscriptionBillingService(getPrismaClient));
+  addSubscriptionWorkspaceRoutes(router, new SubscriptionBillingService(getPrismaClient, env));
   addTaxWorkspaceRoutes(router, new TaxDocumentService(getPrismaClient));
   addRefundWorkspaceRoutes(router, refundService);
   router.get('/', asyncHandler(controller.getWallet));
