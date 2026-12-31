@@ -103,11 +103,17 @@ export class OpenAiProvider implements AiProvider {
     }
 
     if (!response.ok) {
+      const errMsg = String(payload?.error?.message || '').toLowerCase();
+      const errParam = String(payload?.error?.param || '').toLowerCase();
+      const reasoningEffortRejected =
+        response.status === 400 &&
+        (errParam === 'reasoning_effort' || errMsg.includes('reasoning_effort'));
       const unavailable =
         response.status === 429 ||
         response.status === 404 ||
         response.status >= 500 ||
-        payload?.error?.code === 'model_not_found';
+        payload?.error?.code === 'model_not_found' ||
+        reasoningEffortRejected;
       const ErrorType = unavailable ? ModelUnavailableError : BadRequestError;
       throw new ErrorType(
         payload?.error?.message || `OpenAI API request failed (${response.status})`
