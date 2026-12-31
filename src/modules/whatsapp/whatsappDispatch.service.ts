@@ -37,6 +37,7 @@ export interface SendDirectWhatsAppParams {
   campaignId?: string | null;
   /** Stored on the message so an inbox retry can keep the recipient in step. */
   campaignRecipientId?: string;
+  senderType?: 'Agent' | 'AI';
   note?: string;
 }
 
@@ -457,7 +458,7 @@ export class WhatsAppDispatchService {
       data: {
         customerId: params.customerId,
         conversationId: conversation.id,
-        senderType: 'Agent',
+        senderType: params.senderType ?? 'Agent',
         origin: 'CRM_API',
         messageType: params.type === 'template' ? 'template' : 'text',
         body: params.body,

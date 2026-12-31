@@ -9,6 +9,9 @@ import { resetInMemoryRateLimiters } from '../../src/middleware/rateLimit';
 import { AiAgentService, HANDOVER_LIMIT_REPLY, isExplicitHumanHandoverRequest } from '../../src/modules/ai-agent/aiAgent.service';
 import { AiProviderRegistry } from '../../src/modules/ai-agent/providers/aiProvider.registry';
 import { encryptSecret } from '../../src/common/utils/crypto';
+import { ConversationsService } from '../../src/modules/conversations/conversations.service';
+import { ReportsService } from '../../src/modules/reports/reports.service';
+import { WhatsAppDispatchService } from '../../src/modules/whatsapp/whatsappDispatch.service';
 import {
   AI_FAILURE_THRESHOLD,
   AI_UNRESOLVED_THRESHOLD,
@@ -223,6 +226,25 @@ describe('handover API (RBAC + tenant isolation)', () => {
     expect(m.notifications.some((n) => n.type === 'HANDOVER_ASSIGNED' && n.targetRole === 'CUSTOMER_ADMIN')).toBe(true);
   });
 
+  it('allows an AGENT to resume AI when unassigned and handoverStatus is None, but still forbids Pending', async () => {
+    // Manual reply paused AI on an unassigned conversation without creating a handover
+    conv().aiPaused = true;
+    conv().assignedTo = null;
+    conv().handoverStatus = 'None';
+    conv().aiFailureCount = 2;
+
+    const ok = await post(`${CONV_A}/handover/resume-ai`, agentA1());
+    expect(ok.status).toBe(200);
+    expect(conv()).toMatchObject({ aiPaused: false, handoverStatus: 'None', aiFailureCount: 0 });
+
+    // Unassigned Pending handover remains forbidden for an AGENT until taken over or assigned
+    await post(`${CONV_A}/handover`, adminA());
+    expect(conv()).toMatchObject({ handoverStatus: 'Pending', assignedTo: null, aiPaused: true });
+    const denied = await post(`${CONV_A}/handover/resume-ai`, agentA1());
+    expect(denied.status).toBe(403);
+    expect(conv().aiPaused).toBe(true);
+  });
+
   it('rejects assignees from another workspace and inactive users', async () => {
     const cross = await post(`${CONV_A}/handover/assign`, adminA(), { assignedTo: AGENT_B });
     expect(cross.status).toBe(400);
@@ -360,7 +382,12 @@ describe('AI stops replying after handover', () => {
     await inbound('Another unrelated question');
     expect(generateCompletion).toHaveBeenCalledTimes(6);
     expect(conv()).toMatchObject({ handoverStatus: 'Pending', handoverReason: 'ai_unresolved', aiPaused: true });
-    expect(sendDirectMessage).toHaveBeenLastCalledWith(expect.objectContaining({ body: HANDOVER_LIMIT_REPLY }));
+    expect(sendDirectMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ body: HANDOVER_LIMIT_REPLY, senderType: 'AI' })
+    );
+    expect(sendDirectMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ body: expect.stringContaining('Our hours are 9-5.'), senderType: 'AI' })
+    );
     expect(sendDirectMessage).toHaveBeenCalledTimes(7);
 
     // Resume AI -> count starts from 0
@@ -368,6 +395,219 @@ describe('AI stops replying after handover', () => {
       userId: ADMIN_A, role: ACTIVE_ROLES.CUSTOMER_ADMIN, dashboardTier: DASHBOARD_TIERS.CUSTOMER_ADMIN, tenantCustomerId: CUST_A,
     });
     expect(conv().aiFailureCount).toBe(0);
+  });
+
+  it('keeps greeting/thanks neutral via isGreetingOrThanksMessage even when the model omits [GREETING]', async () => {
+    const m = createMock();
+    const conv = () => m.conversations.find((c) => c.id === CONV_A)!;
+    const prisma: any = {
+      ...m.prisma,
+      aiAgentConfig: { findUnique: async () => ({ customerId: CUST_A, agentEnabled: true, selectedProvider: 'chatgpt', monthlySpendCapUsd: 50, settings: {} }) },
+      aiKnowledgeItem: { findMany: async () => [{ type: 'faq', title: 'Hours', content: 'Open 9-5' }] },
+      customer: { findFirst: async () => ({ companyName: 'Acme', industry: 'SaaS' }) },
+      message: { findMany: async () => [] },
+      aiActivityLog: { findFirst: async () => null, findMany: async () => [], create: async () => ({}) },
+    };
+    const replies = [
+      'I can only help with Acme questions. [OFF_TOPIC]',
+      'You are welcome! Let me know if you have any questions.', // intentionally omits [GREETING]
+      'Hello! How can I assist you today?', // intentionally omits [GREETING]
+      'Our hours are 9-5.',
+    ];
+    const generateCompletion = vi.fn(async () => ({
+      reply: replies.shift()!,
+      model: 'gpt-4o-mini',
+      provider: 'chatgpt' as const,
+      promptTokens: 10,
+      completionTokens: 10,
+      estimatedCostUsd: 0.0001,
+    }));
+    const registry = new AiProviderRegistry('gpt-4o-mini');
+    registry.register({ id: 'chatgpt', generateCompletion });
+    const sendDirectMessage = vi.fn(async () => ({ ok: true, messageId: 'm-out' }));
+    const ai = new AiAgentService(() => prisma, { ...testEnv, OPENAI_API_KEY: 'sk-test-123' }, registry, { sendDirectMessage } as never);
+
+    const inbound = (bodyText: string) =>
+      ai.handleInboundWhatsAppMessage({
+        customerId: CUST_A,
+        conversationId: CONV_A,
+        fromPhone: '+15550100001',
+        bodyText,
+        aiPaused: conv().aiPaused,
+        optedOut: false,
+      } as never);
+
+    await inbound('Who won the match?');
+    expect(conv().aiFailureCount).toBe(1);
+
+    await inbound('Thanks!');
+    expect(conv().aiFailureCount).toBe(1);
+
+    await inbound('Hi there');
+    expect(conv().aiFailureCount).toBe(1);
+
+    await inbound('What are your hours?');
+    expect(conv().aiFailureCount).toBe(0);
+  });
+
+  it('does not run unresolved-limit handover when agentEnabled is false (WhatsApp and Telegram)', async () => {
+    const m = createMock();
+    const conv = () => m.conversations.find((c) => c.id === CONV_A)!;
+    conv().aiFailureCount = AI_UNRESOLVED_THRESHOLD;
+    const prisma: any = {
+      ...m.prisma,
+      aiAgentConfig: { findUnique: async () => ({ customerId: CUST_A, agentEnabled: false, selectedProvider: 'chatgpt', monthlySpendCapUsd: 50, settings: {} }) },
+      aiKnowledgeItem: { findMany: async () => [] },
+      customer: { findFirst: async () => ({ companyName: 'Acme', industry: 'SaaS' }) },
+      channelAccount: { findFirst: async () => ({ botTokenEncrypted: encryptSecret('123456:ABC-DEF', testEnv) }) },
+      message: { findMany: async () => [], create: async () => ({}) },
+      aiActivityLog: { findFirst: async () => null, findMany: async () => [], create: async () => ({}) },
+    };
+    const generateCompletion = vi.fn();
+    const registry = new AiProviderRegistry('gpt-4o-mini');
+    registry.register({ id: 'chatgpt', generateCompletion });
+    const sendDirectMessage = vi.fn();
+    const tgSend = vi.fn();
+    const ai = new AiAgentService(
+      () => prisma,
+      { ...testEnv, OPENAI_API_KEY: 'sk-test-123' },
+      registry,
+      { sendDirectMessage } as never,
+      { sendMessage: tgSend } as never
+    );
+
+    await ai.handleInboundWhatsAppMessage({
+      customerId: CUST_A,
+      conversationId: CONV_A,
+      fromPhone: '+15550100001',
+      bodyText: 'Another off-topic message',
+      aiPaused: false,
+      optedOut: false,
+    } as never);
+    expect(conv()).toMatchObject({ handoverStatus: 'None', aiPaused: false, aiFailureCount: AI_UNRESOLVED_THRESHOLD });
+    expect(sendDirectMessage).not.toHaveBeenCalled();
+    expect(generateCompletion).not.toHaveBeenCalled();
+
+    conv().channel = 'Telegram';
+    await ai.handleInboundTelegramMessage({
+      customerId: CUST_A,
+      channelAccountId: 'chan-tg-1',
+      conversationId: CONV_A,
+      chatId: '998877',
+      bodyText: 'Another off-topic message',
+      aiPaused: false,
+      optedOut: false,
+    });
+    expect(conv()).toMatchObject({ handoverStatus: 'None', aiPaused: false, aiFailureCount: AI_UNRESOLVED_THRESHOLD });
+    expect(tgSend).not.toHaveBeenCalled();
+    expect(generateCompletion).not.toHaveBeenCalled();
+  });
+
+  it('sendDirectMessage defaults senderType to Agent, supports AI, reports include AI, and lastAgentReplyAt stays human-only', async () => {
+    const createdMessages: Row[] = [];
+    const dispatchPrisma: any = {
+      channelAccount: {
+        findFirst: async () => ({
+          id: 'ch-1',
+          customerId: CUST_A,
+          channelType: 'WhatsApp',
+          status: 'connected',
+          phoneNumberId: 'pn-1',
+          wabaId: 'waba-1',
+          accessTokenEncrypted: encryptSecret('wa-token', testEnv),
+        }),
+      },
+      conversation: {
+        upsert: async () => ({ id: CONV_A, customerId: CUST_A, optedOut: false }),
+      },
+      message: {
+        create: async ({ data }: any) => {
+          const rec = { id: `m-${createdMessages.length + 1}`, ...data };
+          createdMessages.push(rec);
+          return rec;
+        },
+        update: async ({ where, data }: any) => {
+          const rec = createdMessages.find((r) => r.id === where.id)!;
+          Object.assign(rec, data);
+          return rec;
+        },
+      },
+    };
+    const metaClient: any = {
+      sendWhatsAppMessage: vi.fn(async () => ({ externalMessageId: 'wamid.1' })),
+    };
+    const walletService: any = {
+      deductForMessage: vi.fn(async () => ({ ok: true, deducted: 0, held: 0 })),
+    };
+    const quotaService: any = {
+      reserve: vi.fn(async () => ({ ok: true })),
+      consume: vi.fn(async () => {}),
+      release: vi.fn(async () => {}),
+    };
+    const dispatch = new WhatsAppDispatchService(
+      () => dispatchPrisma,
+      { ...testEnv, ENCRYPTION_KEY: 'test-encryption-key-with-at-least-32-chars' },
+      metaClient,
+      walletService,
+      {},
+      quotaService
+    );
+    // Match the encryption key used to encrypt accessTokenEncrypted above
+    dispatchPrisma.channelAccount.findFirst = async () => ({
+      id: 'ch-1',
+      customerId: CUST_A,
+      channelType: 'WhatsApp',
+      status: 'connected',
+      phoneNumberId: 'pn-1',
+      wabaId: 'waba-1',
+      accessTokenEncrypted: encryptSecret('wa-token', {
+        ...testEnv,
+        ENCRYPTION_KEY: 'test-encryption-key-with-at-least-32-chars',
+      }),
+    });
+
+    await dispatch.sendDirectMessage({ customerId: CUST_A, phone: '+15550100001', type: 'text', body: 'Human/default send' });
+    await dispatch.sendDirectMessage({ customerId: CUST_A, phone: '+15550100001', type: 'text', body: 'AI reply', senderType: 'AI' });
+    expect(createdMessages[0]!.senderType).toBe('Agent');
+    expect(createdMessages[1]!.senderType).toBe('AI');
+
+    // Reports overview outboundMessages must include both Agent and AI
+    const countWheres: Row[] = [];
+    const reportsPrisma: any = {
+      message: {
+        count: async ({ where }: any) => {
+          countWheres.push(where);
+          return where.senderType?.in?.includes('AI') ? 5 : 10;
+        },
+      },
+      campaign: { findMany: async () => [] },
+      automation: { findMany: async () => [] },
+      automationExecution: { findMany: async () => [] },
+      lead: { findMany: async () => [] },
+      walletTransaction: { findMany: async () => [] },
+      customer: { findMany: async () => [] },
+    };
+    const overview = await new ReportsService(() => reportsPrisma).getOverviewReports(CUST_A);
+    expect(overview.messageUsage.outboundMessages).toBe(5);
+    expect(countWheres[1]).toMatchObject({ customerId: CUST_A, senderType: { in: ['Agent', 'AI'] }, isInternalNote: false });
+
+    // ConversationsService.list must keep lastAgentReplyAt scoped to human senderType: 'Agent' only
+    let capturedInclude: any = null;
+    const convPrisma: any = {
+      conversation: {
+        findMany: async ({ include }: any) => {
+          capturedInclude = include;
+          return [{ id: CONV_A, customerId: CUST_A, externalContactId: '15550100001', messages: [] }];
+        },
+        count: async () => 1,
+      },
+    };
+    const listed = await new ConversationsService(() => convPrisma, testEnv).list(
+      { page: 1, limit: 20 } as never,
+      { userId: ADMIN_A, role: ACTIVE_ROLES.CUSTOMER_ADMIN, dashboardTier: DASHBOARD_TIERS.CUSTOMER_ADMIN, tenantCustomerId: CUST_A }
+    );
+    expect(capturedInclude.messages.where).toEqual({ senderType: 'Agent', isInternalNote: false });
+    expect(listed.items[0]!.lastAgentReplyAt).toBeNull();
   });
 
   it('Telegram: allows 3 off-topic/unresolved replies and hands over on 4th message without calling AI', async () => {

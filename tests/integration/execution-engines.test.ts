@@ -767,7 +767,7 @@ describe('Execution Engines Integration (WhatsApp, Wallet, OpenAI, Automations, 
     // Allow microtask/async inbound AI reply handler to complete
     await new Promise((r) => setTimeout(r, 30));
 
-    expect(store.messages.some((m) => m.senderType === 'Agent' && m.status === 'sent')).toBe(true);
+    expect(store.messages.some((m) => m.senderType === 'AI' && m.status === 'sent')).toBe(true);
     expect(store.walletTransactions.some((t) => t.type === 'Deduction' && t.status === 'Success')).toBe(true);
     expect(Number(store.customers[0].walletBalance)).toBe(9.5);
   });

@@ -125,7 +125,7 @@ describe('AI failed turns and grounding', () => {
     failProvider();
     await turn();
     reply = () => 'We open at 9.';
-    await turn();
+    await turn('What are your hours?');
     failProvider();
     await turn();
     expect(handover).not.toHaveBeenCalled();

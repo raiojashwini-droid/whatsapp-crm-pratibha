@@ -1092,7 +1092,8 @@ export class AiAgentService {
       .replace(/\[LEAD_QUALIFIED:[^\]]*\]/gi, '')
       .trim();
 
-    const isGreetingOrThanks = /\[GREETING\]/i.test(rawReply);
+    const isGreetingOrThanks =
+      /\[GREETING\]/i.test(rawReply) || isGreetingOrThanksMessage(params.userMessage);
     const offTopic = /\[OFF_TOPIC\]/i.test(rawReply);
     const unresolved =
       /\[UNRESOLVED\]/i.test(rawReply) ||
@@ -1543,6 +1544,14 @@ export class AiAgentService {
     if (typeof prisma.conversation?.findFirst !== 'function') {
       return { handled: false, shouldNotify: false };
     }
+    if (typeof prisma.aiAgentConfig?.findUnique === 'function') {
+      const config = await prisma.aiAgentConfig
+        .findUnique({ where: { customerId }, select: { agentEnabled: true } })
+        .catch(() => null);
+      if (!config?.agentEnabled) {
+        return { handled: false, shouldNotify: false };
+      }
+    }
     const conv = await prisma.conversation
       .findFirst({
         where: { id: conversationId, customerId },
@@ -1621,6 +1630,7 @@ export class AiAgentService {
             type: 'text',
             body: HANDOVER_LIMIT_REPLY,
             pricingCategory: 'Service',
+            senderType: 'AI',
             note: 'AI Handover Notice',
           })
           .catch(() => {});
@@ -1691,6 +1701,7 @@ export class AiAgentService {
         type: 'text',
         body: reply,
         pricingCategory: 'Service',
+        senderType: 'AI',
         note: `AI Auto-Reply (${generated.provider})`,
       });
       // The dispatcher reports most failures in the result instead of throwing.

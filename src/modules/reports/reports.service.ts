@@ -186,7 +186,7 @@ export class ReportsService {
       customers,
     ] = await Promise.all([
       prisma.message.count({ where: tenantWhere }),
-      prisma.message.count({ where: { ...tenantWhere, senderType: 'Agent', isInternalNote: false } }),
+      prisma.message.count({ where: { ...tenantWhere, senderType: { in: ['Agent', 'AI'] }, isInternalNote: false } }),
       prisma.message.count({ where: { ...tenantWhere, senderType: 'Customer' } }),
       prisma.message.count({ where: { ...tenantWhere, status: 'failed' } }),
       prisma.campaign.findMany({

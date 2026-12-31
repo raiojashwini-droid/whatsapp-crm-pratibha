@@ -293,7 +293,8 @@ export class HandoverService {
   /** Hands the conversation back to the AI. Admin/Manager, or the currently assigned agent. */
   async resumeAi(conversationId: string, actor: HandoverActor) {
     const conv = await this.findScoped(conversationId, actor);
-    if (!isAdminTier(actor) && conv.assignedTo !== actor.userId) {
+    const isUnassignedNonHandover = !conv.assignedTo && conv.handoverStatus === 'None';
+    if (!isAdminTier(actor) && conv.assignedTo !== actor.userId && !isUnassignedNonHandover) {
       throw new ForbiddenError('Only an Admin or the assigned agent can resume AI');
     }
     const updated = await this.getPrisma().conversation.update({
