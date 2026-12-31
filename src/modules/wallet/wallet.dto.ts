@@ -51,8 +51,10 @@ export const updateWalletAutomationDtoSchema = z
   .object({
     monthlySpendCap: z.coerce.number().min(0).max(1000000).optional(),
     autoPauseOnZero: z.boolean().optional(),
-    // null turns the low-balance alert off
-    lowBalanceThreshold: z.union([z.null(), z.coerce.number().positive().max(100000)]).optional(),
+    // null turns the low-balance alert off; minimum custom threshold is 100
+    lowBalanceThreshold: z
+      .union([z.null(), z.coerce.number().min(100, 'Minimum low-balance alert threshold is 100').max(100000)])
+      .optional(),
   })
   .strict()
   .refine((val) => Object.keys(val).length > 0, {

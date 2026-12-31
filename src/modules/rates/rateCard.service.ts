@@ -114,7 +114,7 @@ export class RateCardService {
     const { category, currency } = input;
     const customerId = input.customerId ?? null;
     const countryCode = normalizeCountryCode(input.countryCode);
-    const platformFeeOnly = input.platformFeeOnly ?? true;
+    const platformFeeOnly = input.platformFeeOnly ?? false;
     const isActive = input.isActive ?? true;
     const useStandard = Boolean(input.useStandard);
 
@@ -158,7 +158,11 @@ export class RateCardService {
     let effectiveFrom = now;
     if (input.effectiveFrom) effectiveFrom = dateStartIst(input.effectiveFrom);
     if (Number.isNaN(effectiveFrom.getTime())) throw new BadRequestError('Invalid effective date');
-    if (existing && (!countryCode || existing.countryCode === countryCode)) {
+    const requiresNotice =
+      Boolean(existing) &&
+      !(platformFeeOnly && existing?.source === 'legacy') &&
+      (!countryCode || existing?.countryCode === countryCode);
+    if (requiresNotice) {
       const earliest = this.earliestDate(now);
       if (!input.effectiveFrom || input.effectiveFrom < earliest) {
         throw new BadRequestError(
