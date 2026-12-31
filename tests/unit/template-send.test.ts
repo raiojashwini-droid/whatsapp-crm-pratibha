@@ -28,6 +28,43 @@ describe('buildTemplateSendComponents', () => {
     });
   });
 
+  it.each([
+    ['IMAGE', 'image'],
+    ['VIDEO', 'video'],
+    ['DOCUMENT', 'document'],
+  ])('sends the %s header as a Meta media ID', (format, type) => {
+    const id = '123456789012345';
+    expect(build({ header: { format } }, { header_media: id })).toEqual({
+      ok: true,
+      components: [{ type: 'header', parameters: [{ type, [type]: { id } }] }],
+    });
+  });
+
+  it('includes filename for DOCUMENT headers sent by Meta media ID when available', () => {
+    const id = '9876543210';
+    expect(
+      build(
+        { header: { format: 'DOCUMENT' } },
+        { header_media: id, header_media_filename: 'brochure.pdf' }
+      )
+    ).toEqual({
+      ok: true,
+      components: [
+        { type: 'header', parameters: [{ type: 'document', document: { id, filename: 'brochure.pdf' } }] },
+      ],
+    });
+  });
+
+  it('rejects non-digit non-https values for media headers', () => {
+    expect(build({ header: { format: 'IMAGE' } }, { header_media: 'abc123' })).toMatchObject({
+      ok: false,
+      errorReason: expect.stringContaining('https://'),
+    });
+    expect(build({ header: { format: 'DOCUMENT' } }, { header_media: 'media:12345' })).toMatchObject({
+      ok: false,
+    });
+  });
+
   it('sends header text, body and dynamic buttons with their own index', () => {
     const result = build(
       {

@@ -45,6 +45,7 @@ export const ALLOWED_WHATSAPP_MEDIA_MIMES = [
 
 export const uploadMediaDtoSchema = z
   .object({
+    customerId: z.string().uuid().optional(),
     fileName: z.string().trim().min(1).max(191),
     mimeType: z.enum(ALLOWED_WHATSAPP_MEDIA_MIMES),
     dataBase64: z.string().trim().min(4).max(22_000_000),

@@ -815,7 +815,7 @@ export class MetaGraphClient {
 
     const response = await this.fetchImpl(this.buildUrl(`/${params.phoneNumberId}/media`), {
       method: 'POST',
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(60_000),
       headers: {
         Authorization: `Bearer ${params.accessToken}`,
       },

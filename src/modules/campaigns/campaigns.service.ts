@@ -39,6 +39,7 @@ import type {
 import {
   buildTemplateSendComponents,
   getBodyPlaceholderKeys,
+  isMetaMediaId,
   type SendableTemplate,
   type TemplateValueMapping,
 } from '../templates/templateSend';
@@ -927,6 +928,7 @@ export class CampaignsService {
   async create(dto: CreateCampaignDto, actor: CampaignActorContext) {
     const prisma = this.getPrisma();
     const customerId = this.resolveCustomerId(dto.customerId, actor);
+    this.assertMediaIdScheduleWithinWindow(dto.scheduledFor, dto.variableMappings);
     let recipients = dto.recipients ?? [];
     let resolvedGroupNames: string[] = [];
 
@@ -1134,6 +1136,7 @@ export class CampaignsService {
       if (!(options.scheduledFor > new Date())) {
         throw new BadRequestError('Choose a time in the future.');
       }
+      this.assertMediaIdScheduleWithinWindow(options.scheduledFor, campaign.variableMappings);
       scheduledFor = options.scheduledFor;
     } else if (
       action === 'resume' &&
@@ -1270,11 +1273,17 @@ export class CampaignsService {
           ? { customerId: actor.tenantCustomerId }
           : {}),
       },
-      select: { id: true },
+      select: { id: true, scheduledFor: true, variableMappings: true },
     });
     if (!existing) {
       throw new NotFoundError('Campaign not found');
     }
+
+    const nextScheduledFor =
+      dto.scheduledFor !== undefined ? dto.scheduledFor : existing.scheduledFor;
+    const nextVariableMappings =
+      dto.variableMappings !== undefined ? dto.variableMappings : existing.variableMappings;
+    this.assertMediaIdScheduleWithinWindow(nextScheduledFor, nextVariableMappings);
 
     return prisma.campaign.update({
       where: { id: existing.id },
@@ -1344,6 +1353,35 @@ export class CampaignsService {
     }
 
     throw new NotFoundError('Audience record not found');
+  }
+
+  private assertMediaIdScheduleWithinWindow(
+    scheduledFor: Date | null | undefined,
+    variableMappings: unknown
+  ): void {
+    if (!scheduledFor) return;
+    const mappings = this.extractVariableMappingsList(variableMappings);
+    const headerMediaMapping = mappings.find((m) => String(m.key) === 'header_media');
+    const mappedValue = headerMediaMapping?.customValue?.trim() ?? '';
+    const directObj =
+      !mappedValue && variableMappings && typeof variableMappings === 'object'
+        ? (variableMappings as Record<string, unknown>).header_media
+        : undefined;
+    const directValue =
+      typeof directObj === 'string'
+        ? directObj.trim()
+        : directObj && typeof directObj === 'object'
+          ? String((directObj as { customValue?: unknown }).customValue ?? '').trim()
+          : '';
+    const value = mappedValue || directValue;
+    if (!value || !isMetaMediaId(value)) return;
+
+    const maxAllowedAt = new Date(Date.now() + 29 * 24 * 60 * 60 * 1000);
+    if (scheduledFor.getTime() > maxAllowedAt.getTime()) {
+      throw new BadRequestError(
+        'Uploaded header media expires after 30 days on Meta. Schedule this campaign within 29 days or use an https:// link instead.'
+      );
+    }
   }
 
   private extractVariableMappingsList(raw: unknown): Array<{

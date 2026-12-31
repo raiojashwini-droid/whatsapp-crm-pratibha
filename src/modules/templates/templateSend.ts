@@ -9,7 +9,11 @@ export interface TemplateValueMapping {
  * Values a template needs besides its body placeholders. They are saved next to the body ones in
  * variableMappings under these keys: `header_text`, `header_media` and `button_<index>`.
  */
-export type TemplateExtraKey = 'header_text' | 'header_media' | `button_${number}`;
+export type TemplateExtraKey =
+  | 'header_text'
+  | 'header_media'
+  | 'header_media_filename'
+  | `button_${number}`;
 
 export interface SendableTemplate {
   category?: string | null;
@@ -44,6 +48,10 @@ export function isHttpsUrl(value: string): boolean {
   }
 }
 
+export function isMetaMediaId(value: string): boolean {
+  return /^\d+$/.test(value.trim());
+}
+
 /**
  * Builds the `components` Meta expects when sending a template. Meta rejects the message when a
  * header or button value is missing, so that is reported here instead of being sent.
@@ -66,15 +74,33 @@ export function buildTemplateSendComponents(params: {
     const format = String(header.format ?? header.type ?? 'TEXT').toUpperCase();
     const mediaType = MEDIA_HEADERS[format];
     if (mediaType) {
-      const link = valueOf('header_media');
-      if (!link) return { ok: false, errorReason: `Missing ${mediaType} link for the template header` };
-      if (!isHttpsUrl(link)) {
-        return { ok: false, errorReason: `Template header ${mediaType} link must start with https://` };
+      const value = valueOf('header_media');
+      if (!value) return { ok: false, errorReason: `Missing ${mediaType} link for the template header` };
+      if (isHttpsUrl(value)) {
+        components.push({
+          type: 'header',
+          parameters: [{ type: mediaType, [mediaType]: { link: value } }],
+        });
+      } else if (isMetaMediaId(value)) {
+        const filename = mediaType === 'document' ? valueOf('header_media_filename') : '';
+        components.push({
+          type: 'header',
+          parameters: [
+            {
+              type: mediaType,
+              [mediaType]: {
+                id: value,
+                ...(filename ? { filename } : {}),
+              },
+            },
+          ],
+        });
+      } else {
+        return {
+          ok: false,
+          errorReason: `Template header ${mediaType} must be an https:// link or Meta media ID`,
+        };
       }
-      components.push({
-        type: 'header',
-        parameters: [{ type: mediaType, [mediaType]: { link } }],
-      });
     } else if (format === 'TEXT') {
       if (hasPlaceholder(header.text)) {
         const text = valueOf('header_text');

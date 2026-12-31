@@ -2,7 +2,7 @@ import { buildTemplateSendComponents, getBodyPlaceholderKeys } from '../template
 import { WhatsAppDispatchService, readStoredTemplate } from '../whatsapp/whatsappDispatch.service';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { ACTIVE_ROLES, DASHBOARD_TIERS, type ActiveRole, type DashboardTier } from '../../common/constants/roles';
-import { BadRequestError, NotFoundError, QuotaExceededError } from '../../common/errors/AppError';
+import { BadRequestError, ForbiddenError, NotFoundError, QuotaExceededError } from '../../common/errors/AppError';
 import { buildPaginationMeta, type paginationQuerySchema } from '../../common/utils/pagination';
 import { MetaGraphClient, normalizeWhatsAppRecipient } from '../../common/services/metaGraphClient';
 import { decryptSecret } from '../../common/utils/crypto';
@@ -81,19 +81,36 @@ export class ConversationsService {
   }
 
   async uploadWhatsAppMedia(dto: UploadMediaDto, actor: ConversationActorContext) {
-    if (!actor.tenantCustomerId) {
+    if (
+      dto.customerId &&
+      actor.role !== ACTIVE_ROLES.SUPER_ADMIN &&
+      dto.customerId !== actor.tenantCustomerId
+    ) {
+      throw new ForbiddenError('Cannot upload media for another workspace');
+    }
+    const targetCustomerId =
+      actor.role === ACTIVE_ROLES.SUPER_ADMIN
+        ? (dto.customerId ?? actor.tenantCustomerId)
+        : actor.tenantCustomerId;
+    if (!targetCustomerId) {
       throw new BadRequestError('Tenant workspace context is required to upload media');
     }
     const cleanBase64 = dto.dataBase64.replace(/^data:[^;]+;base64,/i, '');
     const fileBuffer = Buffer.from(cleanBase64, 'base64');
-    if (!fileBuffer.length || fileBuffer.length > 16 * 1024 * 1024) {
-      throw new BadRequestError('Media file must be between 1 byte and 16 MB');
+    const isImage = dto.mimeType.startsWith('image/');
+    const maxBytes = isImage ? 5 * 1024 * 1024 : 16 * 1024 * 1024;
+    if (!fileBuffer.length || fileBuffer.length > maxBytes) {
+      throw new BadRequestError(
+        isImage
+          ? 'Image files must be between 1 byte and 5 MB'
+          : 'Media file must be between 1 byte and 16 MB'
+      );
     }
 
     const prisma = this.getPrisma();
     const account = await prisma.channelAccount.findFirst({
       where: {
-        customerId: actor.tenantCustomerId,
+        customerId: targetCustomerId,
         channelType: 'WhatsApp',
         status: 'connected',
       },

@@ -483,8 +483,14 @@ export class TemplatesService {
   ) {
     const customerId = this.resolveCustomerId(dto.customerId, actor);
     const data = Buffer.from(dto.dataBase64, 'base64');
-    if (!data.length || data.length > 16 * 1024 * 1024) {
-      throw new BadRequestError('Sample file must be between 1 byte and 16 MB');
+    const isImage = dto.mimeType.startsWith('image/');
+    const maxBytes = isImage ? 5 * 1024 * 1024 : 16 * 1024 * 1024;
+    if (!data.length || data.length > maxBytes) {
+      throw new BadRequestError(
+        isImage
+          ? 'Image sample must be between 1 byte and 5 MB'
+          : 'Sample file must be between 1 byte and 16 MB'
+      );
     }
     const { accessToken } = await this.requireMetaCredentials(customerId);
     try {
